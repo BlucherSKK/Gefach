@@ -14,6 +14,7 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 //! Alt-Tab window cycling state and classic OSD renderer.
 
+use crate::config::keybind::Modifiers;
 use crate::types::{Fourcc, Logical, PixelBuffer, Size, Transform};
 use tiny_skia::Pixmap;
 
@@ -32,6 +33,8 @@ pub struct CycleState {
     pub entries: Vec<CycleEntry>,
     pub selected: usize,
     pub osd_buffer: Option<(PixelBuffer, Size<i32, Logical>)>,
+    /// Alt and/or Super that opened the cycle. It commits when those are released.
+    pub held_mods: Modifiers,
 }
 
 impl CycleState {
@@ -71,6 +74,7 @@ impl CycleState {
             entries,
             selected,
             osd_buffer: None,
+            held_mods: Modifiers::empty(),
         };
         st.rebuild_osd(theme, font, font_size);
         Some(st)

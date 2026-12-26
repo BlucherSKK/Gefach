@@ -14,16 +14,16 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 //! Central compositor state (`GefachState`) and action execution logic.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use tracing::{debug, info};
 use wayland_protocols::xdg::shell::server::xdg_toplevel::ResizeEdge as XdgResizeEdge;
 use wayland_protocols_wlr::layer_shell::v1::server::zwlr_layer_shell_v1::Layer;
-use wayland_server::{DisplayHandle, Resource};
 use wayland_server::backend::ClientData;
 use wayland_server::protocol::wl_surface::WlSurface;
+use wayland_server::{DisplayHandle, Resource};
 
 use crate::types::{CursorIcon, Logical, Point, Rectangle, Size, next_serial};
 use crate::wayland::compositor::{CompositorState, SurfaceData};
@@ -34,7 +34,9 @@ use crate::wayland::output::{OutputHandle, OutputManagerState};
 use crate::wayland::seat::SeatState;
 use crate::wayland::session_lock::{LockSurfaceHandle, SessionLockState};
 use crate::wayland::shm::ShmState;
-use crate::wayland::xdg_shell::{ToplevelHandle, XdgShellState};
+use crate::wayland::xdg_shell::{
+    ToplevelHandle, XdgShellState, announce_foreign_toplevel, close_foreign_toplevel,
+};
 
 use crate::actions::Action;
 use crate::config::keybind::Modifiers;
@@ -52,6 +54,7 @@ use crate::output::layout::{clamp_pointer_to_outputs, layout_bounding_box, outpu
 use crate::output::wlr_output_mgmt::{
     OutputManagementState, PendingHeadConfig, notify_output_managers,
 };
+use crate::protocols::image_copy_capture::ImageCopyCaptureState;
 use crate::protocols::screencopy::ScreencopyState;
 use crate::theme::Theme;
 use crate::theme::font::FontRenderer;
@@ -136,6 +139,9 @@ pub struct GefachState {
     pub active_layout_index: usize,
     pub mod_chord_peak: Modifiers,
     pub mod_chord_dirty: bool,
+    /// Evdev keycodes currently held. Repeats are ignored so XKB modifier
+    /// refcounts cannot stick after a single physical release.
+    pub keys_down: HashSet<u32>,
     pub layout_ipc: Option<LayoutIpcServer>,
 
     // Interactive grabs & pointer state
@@ -177,6 +183,7 @@ pub struct GefachState {
     pub dmabuf_state: Option<DmabufState>,
     pub output_mgmt: OutputManagementState,
     pub screencopy: ScreencopyState,
+    pub image_copy: ImageCopyCaptureState,
 
     pub clock_start: Instant,
 }
@@ -221,6 +228,7 @@ impl GefachState {
         let session_lock_state = SessionLockState::new(&display_handle);
         let output_mgmt = OutputManagementState::new(&display_handle);
         let screencopy = ScreencopyState::new(&display_handle);
+        let image_copy = ImageCopyCaptureState::new(&display_handle);
 
         Self {
             display_handle,
@@ -246,6 +254,7 @@ impl GefachState {
             active_layout_index: 0,
             mod_chord_peak: Modifiers::empty(),
             mod_chord_dirty: false,
+            keys_down: HashSet::new(),
             layout_ipc: None,
             cursor_pos: Point::from((640.0, 360.0)),
             cursor_icon: CursorIcon::Default,
@@ -274,6 +283,7 @@ impl GefachState {
             dmabuf_state: None,
             output_mgmt,
             screencopy,
+            image_copy,
             clock_start: Instant::now(),
         }
     }
@@ -352,6 +362,13 @@ impl GefachState {
         self.output_index_at_point(self.cursor_pos).or_else(|| self.primary_output_index())
     }
 
+    /// Alt and Super still held when a window-switcher cycle is opened.
+    /// Shift is omitted so Shift+Alt+Tab can reverse without committing.
+    pub fn switcher_opener_mods(&self) -> Modifiers {
+        Modifiers::from_state(&self.seat.keyboard.modifier_state()).normalized()
+            & (Modifiers::ALT | Modifiers::SUPER)
+    }
+
     pub fn should_show_switcher_osd_on_output(&self, output_index: usize) -> bool {
         if !self.rc.switcher_osd_show {
             return false;
@@ -365,7 +382,9 @@ impl GefachState {
                 target == Some(output_index)
             }
             WindowSwitcherOutputFilter::Focused => self.active_output_index() == Some(output_index),
-            WindowSwitcherOutputFilter::Primary => self.primary_output_index() == Some(output_index),
+            WindowSwitcherOutputFilter::Primary => {
+                self.primary_output_index() == Some(output_index)
+            }
             WindowSwitcherOutputFilter::Named(name) => {
                 let target = self
                     .outputs
@@ -567,6 +586,7 @@ impl GefachState {
         }
         self.views.push(view);
         self.place_view_if_needed(id);
+        announce_foreign_toplevel(self, id);
         self.focus_view(Some(id));
         for action in matched_actions {
             self.execute_action(&action, Some(id));
@@ -615,9 +635,13 @@ impl GefachState {
     }
 
     pub fn prune_dead_views(&mut self) -> bool {
-        let dead_ids: Vec<u64> = self.views.iter().filter(|v| !v.is_alive()).map(|v| v.id).collect();
+        let dead_ids: Vec<u64> =
+            self.views.iter().filter(|v| !v.is_alive()).map(|v| v.id).collect();
         if dead_ids.is_empty() {
             return false;
+        }
+        for &id in &dead_ids {
+            close_foreign_toplevel(self, id);
         }
         self.views.retain(|v| v.is_alive());
         for &id in &dead_ids {
@@ -633,12 +657,8 @@ impl GefachState {
         if self.active_view_id.is_some_and(|id| dead_ids.contains(&id)) {
             self.active_view_id = None;
             let ws = self.workspaces.current;
-            let next = self
-                .views
-                .iter()
-                .rev()
-                .find(|v| v.is_visible_on_workspace(ws))
-                .map(|v| v.id);
+            let next =
+                self.views.iter().rev().find(|v| v.is_visible_on_workspace(ws)).map(|v| v.id);
             self.focus_view(next);
         }
         true
@@ -710,11 +730,9 @@ impl GefachState {
         let mut has_active_first = false;
 
         if let Some(active_id) = self.active_view_id {
-            if self
-                .views
-                .iter()
-                .any(|v| v.id == active_id && v.is_on_workspace(ws) && !v.minimized && !v.skip_taskbar)
-            {
+            if self.views.iter().any(|v| {
+                v.id == active_id && v.is_on_workspace(ws) && !v.minimized && !v.skip_taskbar
+            }) {
                 ordered_ids.push(active_id);
                 has_active_first = true;
             }
@@ -846,7 +864,10 @@ impl GefachState {
         Some((root_vid, Point::new(win_origin.x - geom_loc.x, win_origin.y - geom_loc.y)))
     }
 
-    pub fn popup_under(&self, pt: Point<f64, Logical>) -> Option<(u64, WlSurface, Point<f64, Logical>)> {
+    pub fn popup_under(
+        &self,
+        pt: Point<f64, Logical>,
+    ) -> Option<(u64, WlSurface, Point<f64, Logical>)> {
         for p in self.xdg_shell_state.popups.iter().rev() {
             if !p.wl_surface.is_alive() {
                 continue;
@@ -855,7 +876,9 @@ impl GefachState {
                 continue;
             };
             let rel = Point::new(pt.x - surf_origin.x as f64, pt.y - surf_origin.y as f64);
-            if let Some((surf, local)) = crate::wayland::compositor::surface_hit_test(&p.wl_surface, rel) {
+            if let Some((surf, local)) =
+                crate::wayland::compositor::surface_hit_test(&p.wl_surface, rel)
+            {
                 return Some((root_vid, surf, local));
             }
         }
@@ -1416,7 +1439,9 @@ impl GefachState {
                                 .views
                                 .iter()
                                 .rev()
-                                .find(|v| v.id != id && v.is_visible_on_workspace(self.workspaces.current))
+                                .find(|v| {
+                                    v.id != id && v.is_visible_on_workspace(self.workspaces.current)
+                                })
                                 .map(|v| v.id);
                             self.focus_view(next);
                         }
@@ -1798,9 +1823,7 @@ impl GefachState {
                     }
                     let target = saved_active
                         .filter(|&id| {
-                            self.views
-                                .iter()
-                                .any(|v| v.id == id && v.is_visible_on_workspace(ws))
+                            self.views.iter().any(|v| v.id == id && v.is_visible_on_workspace(ws))
                         })
                         .or_else(|| {
                             self.views
@@ -1819,6 +1842,7 @@ impl GefachState {
                     c.step(forward, &self.theme, &self.font, font_sz);
                 } else {
                     let (entries, has_active_first) = self.switcher_entries_for_current_workspace();
+                    let opener = self.switcher_opener_mods();
                     self.cycle = CycleState::start_with_active(
                         entries,
                         forward,
@@ -1827,6 +1851,9 @@ impl GefachState {
                         &self.font,
                         font_sz,
                     );
+                    if let Some(ref mut c) = self.cycle {
+                        c.held_mods = opener;
+                    }
                 }
             }
             Action::NextWindowImmediate | Action::PreviousWindowImmediate => {

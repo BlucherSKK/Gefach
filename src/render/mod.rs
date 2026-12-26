@@ -171,10 +171,12 @@ pub fn collect_output_render_items(
         }
 
         if !shaded {
-            let win_geo = view.toplevel.geometry();
-            let origin =
-                to_local(Point::new(view_loc.x - win_geo.loc.x, view_loc.y - win_geo.loc.y));
-            push_surface_tree(&mut items, &view.toplevel.wl_surface(), origin);
+            if let Some(surface) = view.toplevel.try_wl_surface() {
+                let win_geo = view.toplevel.geometry();
+                let origin =
+                    to_local(Point::new(view_loc.x - win_geo.loc.x, view_loc.y - win_geo.loc.y));
+                push_surface_tree(&mut items, &surface, origin);
+            }
         }
     }
 
@@ -218,7 +220,10 @@ pub fn collect_output_render_items(
         });
     }
 
-    // 11. Alt-Tab cycle OSD
+    // 11. Window-switcher outline on every output the selected window intersects.
+    push_switcher_outline(&mut items, state, out_loc, out_geo.size);
+
+    // 12. Alt-Tab cycle OSD
     if state.should_show_switcher_osd_on_output(out_idx) {
         if let Some(ref cycle) = state.cycle {
             if let Some((ref buf, sz)) = cycle.osd_buffer {
@@ -232,12 +237,62 @@ pub fn collect_output_render_items(
         }
     }
 
-    // 12. Software cursor (always topmost)
+    // 13. Software cursor (always topmost)
     if show_cursor && !state.cursor_hidden {
         push_cursor(&mut items, state, out_loc);
     }
 
     items
+}
+
+fn push_switcher_outline(
+    items: &mut Vec<RenderItem>,
+    state: &GefachState,
+    out_loc: Point<i32, Logical>,
+    out_size: Size<i32, Logical>,
+) {
+    if !state.rc.switcher_outlines {
+        return;
+    }
+    let Some(cycle) = state.cycle.as_ref() else {
+        return;
+    };
+    let Some(vid) = cycle.selected_view_id() else {
+        return;
+    };
+    let Some(view) = state.views.iter().find(|v| v.id == vid && !v.minimized) else {
+        return;
+    };
+    let outer = view.outer_geometry(&state.theme, &state.rc);
+    let out_rect = Rectangle::new(out_loc, out_size);
+    let Some(hit) = outer.intersection(out_rect) else {
+        return;
+    };
+    let x = hit.loc.x - out_loc.x;
+    let y = hit.loc.y - out_loc.y;
+    let w = hit.size.w;
+    let h = hit.size.h;
+    if w <= 0 || h <= 0 {
+        return;
+    }
+    let t = state.theme.osd_border_width.max(3).min(w).min(h);
+    let color = state.theme.osd_border_color.to_color32f();
+    items.push(RenderItem::Solid {
+        rect: Rectangle::new(Point::new(x, y), Size::new(w, t)),
+        color,
+    });
+    items.push(RenderItem::Solid {
+        rect: Rectangle::new(Point::new(x, y + h - t), Size::new(w, t)),
+        color,
+    });
+    items.push(RenderItem::Solid {
+        rect: Rectangle::new(Point::new(x, y), Size::new(t, h)),
+        color,
+    });
+    items.push(RenderItem::Solid {
+        rect: Rectangle::new(Point::new(x + w - t, y), Size::new(t, h)),
+        color,
+    });
 }
 
 fn push_cursor(items: &mut Vec<RenderItem>, state: &mut GefachState, out_loc: Point<i32, Logical>) {

@@ -767,7 +767,10 @@ fn modifier_chord_fires_on_first_press_after_typing_and_alt_tab() {
     // First Alt+Shift press (Alt -> Shift) fires immediately on first release, and only once.
     chord.on_key_press(Some(Modifiers::ALT), Modifiers::ALT);
     chord.on_key_press(Some(Modifiers::SHIFT), Modifiers::ALT | Modifiers::SHIFT);
-    assert_eq!(chord.candidate_on_modifier_release(false, false), Some(Modifiers::ALT | Modifiers::SHIFT));
+    assert_eq!(
+        chord.candidate_on_modifier_release(false, false),
+        Some(Modifiers::ALT | Modifiers::SHIFT)
+    );
     chord.finish_modifier_release(true, Modifiers::SHIFT);
     assert_eq!(chord.candidate_on_modifier_release(false, false), None);
     chord.finish_modifier_release(false, Modifiers::empty());
@@ -777,7 +780,10 @@ fn modifier_chord_fires_on_first_press_after_typing_and_alt_tab() {
     chord.on_key_press(None, Modifiers::empty());
     chord.on_key_press(Some(Modifiers::SHIFT), Modifiers::SHIFT);
     chord.on_key_press(Some(Modifiers::ALT), Modifiers::ALT | Modifiers::SHIFT);
-    assert_eq!(chord.candidate_on_modifier_release(false, false), Some(Modifiers::ALT | Modifiers::SHIFT));
+    assert_eq!(
+        chord.candidate_on_modifier_release(false, false),
+        Some(Modifiers::ALT | Modifiers::SHIFT)
+    );
     chord.finish_modifier_release(true, Modifiers::ALT);
     chord.finish_modifier_release(false, Modifiers::empty());
 
@@ -792,7 +798,10 @@ fn modifier_chord_fires_on_first_press_after_typing_and_alt_tab() {
 
     chord.on_key_press(Some(Modifiers::ALT), Modifiers::ALT);
     chord.on_key_press(Some(Modifiers::SHIFT), Modifiers::ALT | Modifiers::SHIFT);
-    assert_eq!(chord.candidate_on_modifier_release(false, false), Some(Modifiers::ALT | Modifiers::SHIFT));
+    assert_eq!(
+        chord.candidate_on_modifier_release(false, false),
+        Some(Modifiers::ALT | Modifiers::SHIFT)
+    );
     chord.finish_modifier_release(true, Modifiers::SHIFT);
     chord.finish_modifier_release(false, Modifiers::empty());
 
@@ -805,7 +814,10 @@ fn modifier_chord_fires_on_first_press_after_typing_and_alt_tab() {
 
     chord.on_key_press(Some(Modifiers::ALT), Modifiers::ALT);
     chord.on_key_press(Some(Modifiers::SHIFT), Modifiers::ALT | Modifiers::SHIFT);
-    assert_eq!(chord.candidate_on_modifier_release(false, false), Some(Modifiers::ALT | Modifiers::SHIFT));
+    assert_eq!(
+        chord.candidate_on_modifier_release(false, false),
+        Some(Modifiers::ALT | Modifiers::SHIFT)
+    );
     chord.finish_modifier_release(true, Modifiers::SHIFT);
     chord.finish_modifier_release(false, Modifiers::empty());
 
@@ -814,7 +826,10 @@ fn modifier_chord_fires_on_first_press_after_typing_and_alt_tab() {
     assert!(!chord.dirty);
     chord.on_key_press(Some(Modifiers::ALT), Modifiers::ALT);
     chord.on_key_press(Some(Modifiers::SHIFT), Modifiers::ALT | Modifiers::SHIFT);
-    assert_eq!(chord.candidate_on_modifier_release(false, false), Some(Modifiers::ALT | Modifiers::SHIFT));
+    assert_eq!(
+        chord.candidate_on_modifier_release(false, false),
+        Some(Modifiers::ALT | Modifiers::SHIFT)
+    );
     chord.finish_modifier_release(true, Modifiers::SHIFT);
     chord.finish_modifier_release(false, Modifiers::empty());
 
@@ -1042,7 +1057,12 @@ fn dmabuf_v4_feedback_wayland_roundtrip() {
 
 fn make_headless_state_with_views(
     specs: &[(&str, &str, usize)],
-) -> (wayland_server::Display<gefach::state::GefachState>, gefach::state::GefachState, tempfile::TempDir, Vec<u64>) {
+) -> (
+    wayland_server::Display<gefach::state::GefachState>,
+    gefach::state::GefachState,
+    tempfile::TempDir,
+    Vec<u64>,
+) {
     use gefach::state::GefachState;
     use gefach::view::View;
     use gefach::wayland::xdg_shell::ToplevelHandle;
@@ -1112,10 +1132,8 @@ fn toggle_show_desktop_minimizes_and_restores_without_closing() {
 
 #[test]
 fn alt_tab_includes_minimized_and_restores_single_window_after_show_desktop() {
-    let (_display, mut state, _tmp, ids) = make_headless_state_with_views(&[
-        ("app-a", "Window A", 0),
-        ("app-b", "Window B", 0),
-    ]);
+    let (_display, mut state, _tmp, ids) =
+        make_headless_state_with_views(&[("app-a", "Window A", 0), ("app-b", "Window B", 0)]);
     let (a, b) = (ids[0], ids[1]);
     state.focus_view(Some(b));
 
@@ -1210,10 +1228,8 @@ fn single_minimized_window_and_new_window_after_show_desktop() {
 fn client_list_combined_menu_targets_and_restores_minimized_window() {
     use gefach::menu::MenuItem;
 
-    let (_display, mut state, _tmp, ids) = make_headless_state_with_views(&[
-        ("app-a", "Alpha", 0),
-        ("app-b", "Beta", 0),
-    ]);
+    let (_display, mut state, _tmp, ids) =
+        make_headless_state_with_views(&[("app-a", "Alpha", 0), ("app-b", "Beta", 0)]);
     let a = ids[0];
     state.focus_view(Some(a));
     state.execute_action(&Action::ToggleShowDesktop, None);
@@ -1256,8 +1272,8 @@ fn firefox_subsurface_empty_input_region_passes_clicks_to_parent() {
     use gefach::output::{OutputModeInfo, OutputState};
     use gefach::state::{GefachClientState, GefachState};
     use wayland_client::protocol::{
-        wl_buffer, wl_compositor, wl_pointer, wl_region, wl_registry, wl_seat, wl_shm,
-        wl_shm_pool, wl_subcompositor, wl_subsurface, wl_surface,
+        wl_buffer, wl_compositor, wl_pointer, wl_region, wl_registry, wl_seat, wl_shm, wl_shm_pool,
+        wl_subcompositor, wl_subsurface, wl_surface,
     };
     use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
     use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
@@ -1316,56 +1332,170 @@ fn firefox_subsurface_empty_input_region_passes_clicks_to_parent() {
     }
 
     impl Dispatch<wl_compositor::WlCompositor, ()> for CData {
-        fn event(_: &mut Self, _: &wl_compositor::WlCompositor, _: wl_compositor::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+        fn event(
+            _: &mut Self,
+            _: &wl_compositor::WlCompositor,
+            _: wl_compositor::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
     }
     impl Dispatch<wl_subcompositor::WlSubcompositor, ()> for CData {
-        fn event(_: &mut Self, _: &wl_subcompositor::WlSubcompositor, _: wl_subcompositor::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+        fn event(
+            _: &mut Self,
+            _: &wl_subcompositor::WlSubcompositor,
+            _: wl_subcompositor::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
     }
     impl Dispatch<wl_surface::WlSurface, ()> for CData {
-        fn event(_: &mut Self, _: &wl_surface::WlSurface, _: wl_surface::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+        fn event(
+            _: &mut Self,
+            _: &wl_surface::WlSurface,
+            _: wl_surface::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
     }
     impl Dispatch<wl_subsurface::WlSubsurface, ()> for CData {
-        fn event(_: &mut Self, _: &wl_subsurface::WlSubsurface, _: wl_subsurface::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+        fn event(
+            _: &mut Self,
+            _: &wl_subsurface::WlSubsurface,
+            _: wl_subsurface::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
     }
     impl Dispatch<wl_region::WlRegion, ()> for CData {
-        fn event(_: &mut Self, _: &wl_region::WlRegion, _: wl_region::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+        fn event(
+            _: &mut Self,
+            _: &wl_region::WlRegion,
+            _: wl_region::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
     }
     impl Dispatch<wl_shm::WlShm, ()> for CData {
-        fn event(_: &mut Self, _: &wl_shm::WlShm, _: wl_shm::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+        fn event(
+            _: &mut Self,
+            _: &wl_shm::WlShm,
+            _: wl_shm::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
     }
     impl Dispatch<wl_shm_pool::WlShmPool, ()> for CData {
-        fn event(_: &mut Self, _: &wl_shm_pool::WlShmPool, _: wl_shm_pool::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+        fn event(
+            _: &mut Self,
+            _: &wl_shm_pool::WlShmPool,
+            _: wl_shm_pool::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
     }
     impl Dispatch<wl_buffer::WlBuffer, ()> for CData {
-        fn event(_: &mut Self, _: &wl_buffer::WlBuffer, _: wl_buffer::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+        fn event(
+            _: &mut Self,
+            _: &wl_buffer::WlBuffer,
+            _: wl_buffer::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
     }
     impl Dispatch<xdg_wm_base::XdgWmBase, ()> for CData {
-        fn event(_: &mut Self, wm: &xdg_wm_base::XdgWmBase, ev: xdg_wm_base::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
-            if let xdg_wm_base::Event::Ping { serial } = ev {
+        fn event(
+            _: &mut Self,
+            wm: &xdg_wm_base::XdgWmBase,
+            ev: xdg_wm_base::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let xdg_wm_base::Event::Ping {
+                serial,
+            } = ev
+            {
                 wm.pong(serial);
             }
         }
     }
     impl Dispatch<xdg_surface::XdgSurface, ()> for CData {
-        fn event(_: &mut Self, xs: &xdg_surface::XdgSurface, ev: xdg_surface::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
-            if let xdg_surface::Event::Configure { serial } = ev {
+        fn event(
+            _: &mut Self,
+            xs: &xdg_surface::XdgSurface,
+            ev: xdg_surface::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let xdg_surface::Event::Configure {
+                serial,
+            } = ev
+            {
                 xs.ack_configure(serial);
             }
         }
     }
     impl Dispatch<xdg_toplevel::XdgToplevel, ()> for CData {
-        fn event(_: &mut Self, _: &xdg_toplevel::XdgToplevel, _: xdg_toplevel::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+        fn event(
+            _: &mut Self,
+            _: &xdg_toplevel::XdgToplevel,
+            _: xdg_toplevel::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
     }
     impl Dispatch<wl_seat::WlSeat, ()> for CData {
-        fn event(_: &mut Self, _: &wl_seat::WlSeat, _: wl_seat::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+        fn event(
+            _: &mut Self,
+            _: &wl_seat::WlSeat,
+            _: wl_seat::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
     }
     impl Dispatch<wl_pointer::WlPointer, ()> for CData {
-        fn event(state: &mut Self, _: &wl_pointer::WlPointer, ev: wl_pointer::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        fn event(
+            state: &mut Self,
+            _: &wl_pointer::WlPointer,
+            ev: wl_pointer::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
             match ev {
-                wl_pointer::Event::Enter { surface, .. } => {
+                wl_pointer::Event::Enter {
+                    surface,
+                    ..
+                } => {
                     state.enter_surfaces.push(surface.id());
                 }
-                wl_pointer::Event::Button { button, state: WEnum::Value(st), .. } => {
+                wl_pointer::Event::Button {
+                    button,
+                    state: WEnum::Value(st),
+                    ..
+                } => {
                     state.buttons.push((button, st));
                 }
                 wl_pointer::Event::Frame => {
@@ -1376,7 +1506,11 @@ fn firefox_subsurface_empty_input_region_passes_clicks_to_parent() {
         }
     }
 
-    let pump = |conn: &Connection, display: &mut Display<GefachState>, state: &mut GefachState, eq: &mut wayland_client::EventQueue<CData>, cdata: &mut CData| {
+    let pump = |conn: &Connection,
+                display: &mut Display<GefachState>,
+                state: &mut GefachState,
+                eq: &mut wayland_client::EventQueue<CData>,
+                cdata: &mut CData| {
         for _ in 0..4 {
             conn.flush().unwrap();
             display.dispatch_clients(state).unwrap();
@@ -1399,7 +1533,12 @@ fn firefox_subsurface_empty_input_region_passes_clicks_to_parent() {
         Some(tmp_cfg.path().to_path_buf()),
         false,
     );
-    let mode = OutputModeInfo { width: 1280, height: 720, refresh_mhz: 60_000, preferred: true };
+    let mode = OutputModeInfo {
+        width: 1280,
+        height: 720,
+        refresh_mhz: 60_000,
+        preferred: true,
+    };
     state.outputs.push(OutputState::new(
         &dh,
         "TEST-1".to_string(),
@@ -1470,18 +1609,40 @@ fn firefox_subsurface_empty_input_region_passes_clicks_to_parent() {
     // Move cursor into client area and click.
     let cx = (view_loc.x + 100) as f64 / 1280.0;
     let cy = (view_loc.y + 100) as f64 / 720.0;
-    handle_input_event(&mut state, InputEvent::PointerMotionAbsolute { norm_x: cx, norm_y: cy, time_msec: 10 });
-    handle_input_event(&mut state, InputEvent::PointerButton { button_code: 0x110, state: ButtonState::Pressed, time_msec: 11 });
-    handle_input_event(&mut state, InputEvent::PointerButton { button_code: 0x110, state: ButtonState::Released, time_msec: 12 });
+    handle_input_event(
+        &mut state,
+        InputEvent::PointerMotionAbsolute {
+            norm_x: cx,
+            norm_y: cy,
+            time_msec: 10,
+        },
+    );
+    handle_input_event(
+        &mut state,
+        InputEvent::PointerButton {
+            button_code: 0x110,
+            state: ButtonState::Pressed,
+            time_msec: 11,
+        },
+    );
+    handle_input_event(
+        &mut state,
+        InputEvent::PointerButton {
+            button_code: 0x110,
+            state: ButtonState::Released,
+            time_msec: 12,
+        },
+    );
     pump(&conn, &mut display, &mut state, &mut eq, &mut cdata);
 
-    assert_eq!(cdata.enter_surfaces, vec![parent.id()], "click must reach parent surface, not WebRender subsurface");
+    assert_eq!(
+        cdata.enter_surfaces,
+        vec![parent.id()],
+        "click must reach parent surface, not WebRender subsurface"
+    );
     assert_eq!(
         cdata.buttons,
-        vec![
-            (0x110, wl_pointer::ButtonState::Pressed),
-            (0x110, wl_pointer::ButtonState::Released),
-        ]
+        vec![(0x110, wl_pointer::ButtonState::Pressed), (0x110, wl_pointer::ButtonState::Released),]
     );
     assert!(cdata.frames >= 3);
 
@@ -1525,8 +1686,7 @@ fn xdg_popup_anchor_gravity_hit_test_and_click_delivery() {
     use gefach::state::{GefachClientState, GefachState};
     use gefach::wayland::xdg_shell::PositionerState;
     use wayland_client::protocol::{
-        wl_buffer, wl_compositor, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool,
-        wl_surface,
+        wl_buffer, wl_compositor, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface,
     };
     use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
     use wayland_protocols::xdg::shell::client::{
@@ -1567,9 +1727,16 @@ fn xdg_popup_anchor_gravity_hit_test_and_click_delivery() {
             _: &Connection,
             qh: &QueueHandle<Self>,
         ) {
-            if let wl_registry::Event::Global { name, interface, version } = ev {
+            if let wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } = ev
+            {
                 match interface.as_str() {
-                    "wl_compositor" => state.compositor = Some(reg.bind(name, version.min(6), qh, ())),
+                    "wl_compositor" => {
+                        state.compositor = Some(reg.bind(name, version.min(6), qh, ()))
+                    }
                     "wl_shm" => state.shm = Some(reg.bind(name, version.min(2), qh, ())),
                     "xdg_wm_base" => state.wm_base = Some(reg.bind(name, version.min(5), qh, ())),
                     "wl_seat" => {
@@ -1584,61 +1751,170 @@ fn xdg_popup_anchor_gravity_hit_test_and_click_delivery() {
     }
 
     impl Dispatch<wl_compositor::WlCompositor, ()> for CData {
-        fn event(_: &mut Self, _: &wl_compositor::WlCompositor, _: wl_compositor::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+        fn event(
+            _: &mut Self,
+            _: &wl_compositor::WlCompositor,
+            _: wl_compositor::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
     }
     impl Dispatch<wl_surface::WlSurface, ()> for CData {
-        fn event(_: &mut Self, _: &wl_surface::WlSurface, _: wl_surface::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+        fn event(
+            _: &mut Self,
+            _: &wl_surface::WlSurface,
+            _: wl_surface::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
     }
     impl Dispatch<wl_shm::WlShm, ()> for CData {
-        fn event(_: &mut Self, _: &wl_shm::WlShm, _: wl_shm::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+        fn event(
+            _: &mut Self,
+            _: &wl_shm::WlShm,
+            _: wl_shm::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
     }
     impl Dispatch<wl_shm_pool::WlShmPool, ()> for CData {
-        fn event(_: &mut Self, _: &wl_shm_pool::WlShmPool, _: wl_shm_pool::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+        fn event(
+            _: &mut Self,
+            _: &wl_shm_pool::WlShmPool,
+            _: wl_shm_pool::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
     }
     impl Dispatch<wl_buffer::WlBuffer, ()> for CData {
-        fn event(_: &mut Self, _: &wl_buffer::WlBuffer, _: wl_buffer::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+        fn event(
+            _: &mut Self,
+            _: &wl_buffer::WlBuffer,
+            _: wl_buffer::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
     }
     impl Dispatch<xdg_wm_base::XdgWmBase, ()> for CData {
-        fn event(_: &mut Self, wm: &xdg_wm_base::XdgWmBase, ev: xdg_wm_base::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
-            if let xdg_wm_base::Event::Ping { serial } = ev {
+        fn event(
+            _: &mut Self,
+            wm: &xdg_wm_base::XdgWmBase,
+            ev: xdg_wm_base::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let xdg_wm_base::Event::Ping {
+                serial,
+            } = ev
+            {
                 wm.pong(serial);
             }
         }
     }
     impl Dispatch<xdg_positioner::XdgPositioner, ()> for CData {
-        fn event(_: &mut Self, _: &xdg_positioner::XdgPositioner, _: xdg_positioner::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+        fn event(
+            _: &mut Self,
+            _: &xdg_positioner::XdgPositioner,
+            _: xdg_positioner::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
     }
     impl Dispatch<xdg_surface::XdgSurface, ()> for CData {
-        fn event(_: &mut Self, xs: &xdg_surface::XdgSurface, ev: xdg_surface::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
-            if let xdg_surface::Event::Configure { serial } = ev {
+        fn event(
+            _: &mut Self,
+            xs: &xdg_surface::XdgSurface,
+            ev: xdg_surface::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let xdg_surface::Event::Configure {
+                serial,
+            } = ev
+            {
                 xs.ack_configure(serial);
             }
         }
     }
     impl Dispatch<xdg_toplevel::XdgToplevel, ()> for CData {
-        fn event(_: &mut Self, _: &xdg_toplevel::XdgToplevel, _: xdg_toplevel::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+        fn event(
+            _: &mut Self,
+            _: &xdg_toplevel::XdgToplevel,
+            _: xdg_toplevel::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
     }
     impl Dispatch<xdg_popup::XdgPopup, ()> for CData {
-        fn event(state: &mut Self, _: &xdg_popup::XdgPopup, ev: xdg_popup::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        fn event(
+            state: &mut Self,
+            _: &xdg_popup::XdgPopup,
+            ev: xdg_popup::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
             if let xdg_popup::Event::PopupDone = ev {
                 state.popup_done = true;
             }
         }
     }
     impl Dispatch<wl_seat::WlSeat, ()> for CData {
-        fn event(_: &mut Self, _: &wl_seat::WlSeat, _: wl_seat::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+        fn event(
+            _: &mut Self,
+            _: &wl_seat::WlSeat,
+            _: wl_seat::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
     }
     impl Dispatch<wl_pointer::WlPointer, ()> for CData {
-        fn event(state: &mut Self, _: &wl_pointer::WlPointer, ev: wl_pointer::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        fn event(
+            state: &mut Self,
+            _: &wl_pointer::WlPointer,
+            ev: wl_pointer::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
             match ev {
-                wl_pointer::Event::Enter { surface, .. } => state.enter_surfaces.push(surface.id()),
-                wl_pointer::Event::Button { button, state: WEnum::Value(st), .. } => state.buttons.push((button, st)),
+                wl_pointer::Event::Enter {
+                    surface,
+                    ..
+                } => state.enter_surfaces.push(surface.id()),
+                wl_pointer::Event::Button {
+                    button,
+                    state: WEnum::Value(st),
+                    ..
+                } => state.buttons.push((button, st)),
                 _ => {}
             }
         }
     }
 
-    let pump = |conn: &Connection, display: &mut Display<GefachState>, state: &mut GefachState, eq: &mut wayland_client::EventQueue<CData>, cdata: &mut CData| {
+    let pump = |conn: &Connection,
+                display: &mut Display<GefachState>,
+                state: &mut GefachState,
+                eq: &mut wayland_client::EventQueue<CData>,
+                cdata: &mut CData| {
         for _ in 0..4 {
             conn.flush().unwrap();
             display.dispatch_clients(state).unwrap();
@@ -1661,7 +1937,12 @@ fn xdg_popup_anchor_gravity_hit_test_and_click_delivery() {
         Some(tmp_cfg.path().to_path_buf()),
         false,
     );
-    let mode = OutputModeInfo { width: 1280, height: 720, refresh_mhz: 60_000, preferred: true };
+    let mode = OutputModeInfo {
+        width: 1280,
+        height: 720,
+        refresh_mhz: 60_000,
+        preferred: true,
+    };
     state.outputs.push(OutputState::new(
         &dh,
         "TEST-1".to_string(),
@@ -1722,10 +2003,16 @@ fn xdg_popup_anchor_gravity_hit_test_and_click_delivery() {
     let expected_popup_loc: Point<i32, gefach::types::Logical> =
         Point::new(view_loc.x + 130, view_loc.y + 130);
     let server_popup_wl = state.xdg_shell_state.popups[0].wl_surface.clone();
-    assert_eq!(state.xdg_shell_state.popups[0].geometry, Rectangle::new(Point::new(130, 130), Size::new(120, 80)));
+    assert_eq!(
+        state.xdg_shell_state.popups[0].geometry,
+        Rectangle::new(Point::new(130, 130), Size::new(120, 80))
+    );
     assert_eq!(
         state
-            .surface_under(Point::from(((expected_popup_loc.x + 20) as f64, (expected_popup_loc.y + 20) as f64)))
+            .surface_under(Point::from((
+                (expected_popup_loc.x + 20) as f64,
+                (expected_popup_loc.y + 20) as f64
+            )))
             .map(|(s, _)| s),
         Some(server_popup_wl)
     );
@@ -1733,26 +2020,58 @@ fn xdg_popup_anchor_gravity_hit_test_and_click_delivery() {
     // Move and click inside popup.
     let px = (expected_popup_loc.x + 20) as f64 / 1280.0;
     let py = (expected_popup_loc.y + 20) as f64 / 720.0;
-    handle_input_event(&mut state, InputEvent::PointerMotionAbsolute { norm_x: px, norm_y: py, time_msec: 20 });
-    handle_input_event(&mut state, InputEvent::PointerButton { button_code: 0x110, state: ButtonState::Pressed, time_msec: 21 });
-    handle_input_event(&mut state, InputEvent::PointerButton { button_code: 0x110, state: ButtonState::Released, time_msec: 22 });
+    handle_input_event(
+        &mut state,
+        InputEvent::PointerMotionAbsolute {
+            norm_x: px,
+            norm_y: py,
+            time_msec: 20,
+        },
+    );
+    handle_input_event(
+        &mut state,
+        InputEvent::PointerButton {
+            button_code: 0x110,
+            state: ButtonState::Pressed,
+            time_msec: 21,
+        },
+    );
+    handle_input_event(
+        &mut state,
+        InputEvent::PointerButton {
+            button_code: 0x110,
+            state: ButtonState::Released,
+            time_msec: 22,
+        },
+    );
     pump(&conn, &mut display, &mut state, &mut eq, &mut cdata);
 
     assert_eq!(cdata.enter_surfaces.last(), Some(&popup_surf.id()));
     assert_eq!(
         cdata.buttons,
-        vec![
-            (0x110, wl_pointer::ButtonState::Pressed),
-            (0x110, wl_pointer::ButtonState::Released),
-        ]
+        vec![(0x110, wl_pointer::ButtonState::Pressed), (0x110, wl_pointer::ButtonState::Released),]
     );
     assert!(!cdata.popup_done);
 
     // Click outside popup -> dismisses grabbed popup with PopupDone.
     let ox = 10.0 / 1280.0;
     let oy = 10.0 / 720.0;
-    handle_input_event(&mut state, InputEvent::PointerMotionAbsolute { norm_x: ox, norm_y: oy, time_msec: 30 });
-    handle_input_event(&mut state, InputEvent::PointerButton { button_code: 0x110, state: ButtonState::Pressed, time_msec: 31 });
+    handle_input_event(
+        &mut state,
+        InputEvent::PointerMotionAbsolute {
+            norm_x: ox,
+            norm_y: oy,
+            time_msec: 30,
+        },
+    );
+    handle_input_event(
+        &mut state,
+        InputEvent::PointerButton {
+            button_code: 0x110,
+            state: ButtonState::Pressed,
+            time_msec: 31,
+        },
+    );
     pump(&conn, &mut display, &mut state, &mut eq, &mut cdata);
     assert!(cdata.popup_done);
 }
@@ -1765,7 +2084,10 @@ fn window_switcher_osd_config_parsing_and_output_filtering() {
 
     // 1. Config parsing variants
     let mut rc = RcXml::default();
-    rc.merge_xml(r#"<gefach_config><windowSwitcher><osd show="no" /></windowSwitcher></gefach_config>"#).unwrap();
+    rc.merge_xml(
+        r#"<gefach_config><windowSwitcher><osd show="no" /></windowSwitcher></gefach_config>"#,
+    )
+    .unwrap();
     assert!(!rc.switcher_osd_show);
 
     let mut rc = RcXml::default();
@@ -1798,12 +2120,15 @@ fn window_switcher_osd_config_parsing_and_output_filtering() {
     assert!(!rc.switcher_osd_show);
 
     // 2. Multi-monitor render filtering
-    let (_display, mut state, _tmp, ids) = make_headless_state_with_views(&[
-        ("app-a", "Window A", 0),
-        ("app-b", "Window B", 0),
-    ]);
+    let (_display, mut state, _tmp, ids) =
+        make_headless_state_with_views(&[("app-a", "Window A", 0), ("app-b", "Window B", 0)]);
     let dh = state.display_handle.clone();
-    let mode = OutputModeInfo { width: 1280, height: 720, refresh_mhz: 60_000, preferred: true };
+    let mode = OutputModeInfo {
+        width: 1280,
+        height: 720,
+        refresh_mhz: 60_000,
+        preferred: true,
+    };
     state.outputs.push(OutputState::new(
         &dh,
         "DP-1".to_string(),
@@ -1845,7 +2170,10 @@ fn window_switcher_osd_config_parsing_and_output_filtering() {
 
     let has_osd = |st: &mut gefach::state::GefachState, out: &str| -> bool {
         collect_output_render_items(st, out, false).iter().any(|item| match item {
-            RenderItem::Pixel { buffer, .. } => buffer.id == osd_buf_id,
+            RenderItem::Pixel {
+                buffer,
+                ..
+            } => buffer.id == osd_buf_id,
             _ => false,
         })
     };
@@ -1881,4 +2209,153 @@ fn window_switcher_osd_config_parsing_and_output_filtering() {
     state.rc.switcher_output_filter = WindowSwitcherOutputFilter::Named("HDMI-A-1".to_string());
     assert!(!has_osd(&mut state, "DP-1"));
     assert!(has_osd(&mut state, "HDMI-A-1"));
+}
+
+fn tap_key(state: &mut gefach::state::GefachState, keycode: u32, pressed: bool) {
+    use gefach::input::{InputEvent, KeyState, handle_input_event};
+    handle_input_event(
+        state,
+        InputEvent::Keyboard {
+            keycode,
+            state: if pressed {
+                KeyState::Pressed
+            } else {
+                KeyState::Released
+            },
+            time_msec: 1,
+        },
+    );
+}
+
+fn chord(state: &mut gefach::state::GefachState, first: u32, second: u32) {
+    tap_key(state, first, true);
+    tap_key(state, second, true);
+    tap_key(state, second, false);
+    tap_key(state, first, false);
+}
+
+#[test]
+fn alt_shift_switches_us_ru_once_per_gesture() {
+    let (_display, mut state, _tmp, _ids) = make_headless_state_with_views(&[]);
+    state
+        .rc
+        .merge_xml(
+            r#"<gefach_config><keyboard>
+            <layouts>
+              <layout code="us" short="US" name="English (US)" />
+              <layout code="ru" short="RU" name="Russian" />
+            </layouts>
+            <default/>
+            <keybind key="A-Shift"><action name="NextLayout"/></keybind>
+            </keyboard></gefach_config>"#,
+        )
+        .unwrap();
+    state.seat.keyboard.reload_keymap("us,ru");
+    state.active_layout_index = 0;
+    state.seat.keyboard.set_layout(0, 1);
+
+    let alt = 56u32;
+    let shift = 42u32;
+    chord(&mut state, alt, shift);
+    assert_eq!(state.active_layout_index, 1, "Alt then Shift switches once");
+    chord(&mut state, shift, alt);
+    assert_eq!(state.active_layout_index, 0, "Shift then Alt on the Russian group switches once");
+
+    tap_key(&mut state, alt, true);
+    tap_key(&mut state, alt, true);
+    tap_key(&mut state, shift, true);
+    tap_key(&mut state, shift, false);
+    tap_key(&mut state, alt, false);
+    assert_eq!(state.active_layout_index, 1, "a repeated Alt press still switches once");
+}
+
+#[test]
+fn super_tab_holds_switcher_until_super_release() {
+    use gefach::render::{RenderItem, collect_output_render_items};
+
+    let (_display, mut state, _tmp, ids) =
+        make_headless_state_with_views(&[("app-a", "Window A", 0), ("app-b", "Window B", 0)]);
+    state
+        .rc
+        .merge_xml(
+            r#"<gefach_config><keyboard>
+            <default/>
+            <keybind key="W-Tab"><action name="NextWindow"/></keybind>
+            <keybind key="A-Tab"><action name="NextWindow"/></keybind>
+            </keyboard>
+            <windowSwitcher><osd output="cursor" /></windowSwitcher>
+            </gefach_config>"#,
+        )
+        .unwrap();
+
+    let dh = state.display_handle.clone();
+    let mode = gefach::output::OutputModeInfo {
+        width: 800,
+        height: 600,
+        refresh_mhz: 60_000,
+        preferred: true,
+    };
+    state.outputs.push(gefach::output::OutputState::new(
+        &dh,
+        "DP-1".into(),
+        "primary".into(),
+        (300, 170),
+        gefach::types::Subpixel::Unknown,
+        vec![mode],
+        mode,
+        Point::from((0, 0)),
+        Transform::Normal,
+        1.0,
+        true,
+    ));
+    state.outputs.push(gefach::output::OutputState::new(
+        &dh,
+        "HDMI-A-1".into(),
+        "secondary".into(),
+        (300, 170),
+        gefach::types::Subpixel::Unknown,
+        vec![mode],
+        mode,
+        Point::from((800, 0)),
+        Transform::Normal,
+        1.0,
+        false,
+    ));
+    state.views.iter_mut().find(|v| v.id == ids[1]).unwrap().location = Point::from((900, 40));
+    state.views.iter_mut().find(|v| v.id == ids[1]).unwrap().placed = true;
+    state.focus_view(Some(ids[0]));
+    state.cursor_pos = Point::from((100.0, 100.0));
+
+    let super_l = 125u32;
+    let tab = 15u32;
+    tap_key(&mut state, super_l, true);
+    tap_key(&mut state, tab, true);
+    tap_key(&mut state, tab, false);
+    assert!(state.cycle.is_some(), "Super+Tab stays open after Tab is released");
+    let osd_id = state.cycle.as_ref().unwrap().osd_buffer.as_ref().unwrap().0.id;
+    let osd_on = |st: &mut gefach::state::GefachState, name: &str| {
+        collect_output_render_items(st, name, false).iter().any(|item| match item {
+            RenderItem::Pixel {
+                buffer,
+                ..
+            } => buffer.id == osd_id,
+            _ => false,
+        })
+    };
+    let outline_on_other = collect_output_render_items(&mut state, "HDMI-A-1", false)
+        .iter()
+        .any(|item| matches!(item, RenderItem::Solid { .. }));
+    assert!(osd_on(&mut state, "DP-1"), "cursor output shows the switcher OSD");
+    assert!(!osd_on(&mut state, "HDMI-A-1"), "cursor filter hides the OSD on the other monitor");
+    assert!(outline_on_other, "the other monitor outlines the selected window");
+    tap_key(&mut state, super_l, false);
+    assert!(state.cycle.is_none(), "releasing Super commits the switcher");
+
+    let alt = 56u32;
+    tap_key(&mut state, alt, true);
+    tap_key(&mut state, tab, true);
+    tap_key(&mut state, tab, false);
+    assert!(state.cycle.is_some(), "Alt+Tab stays open after Tab is released");
+    tap_key(&mut state, alt, false);
+    assert!(state.cycle.is_none(), "releasing Alt commits the switcher");
 }

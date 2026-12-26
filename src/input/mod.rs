@@ -200,10 +200,28 @@ impl ModifierChordState {
     }
 }
 
+fn evdev_modifier_bit(keycode: u32) -> Option<Modifiers> {
+    match keycode {
+        42 | 54 => Some(Modifiers::SHIFT),
+        29 | 97 => Some(Modifiers::CTRL),
+        56 | 100 => Some(Modifiers::ALT),
+        125 | 126 => Some(Modifiers::SUPER),
+        _ => None,
+    }
+}
+
 fn handle_keyboard(state: &mut GefachState, keycode: u32, key_state: KeyState, time: u32) {
     let serial = next_serial();
     let is_release = key_state == KeyState::Released;
+    if is_release {
+        if !state.keys_down.remove(&keycode) {
+            return;
+        }
+    } else if !state.keys_down.insert(keycode) {
+        return;
+    }
     let cycle_active = state.cycle.is_some();
+    let cycle_open_mods = state.cycle.as_ref().map(|c| c.held_mods).unwrap_or_default();
     let menu_active = state.open_menu.is_some();
     let session_locked = state.session_locked;
     let keybinds_inhibited = state.keybinds_inhibited;
@@ -227,7 +245,7 @@ fn handle_keyboard(state: &mut GefachState, keycode: u32, key_state: KeyState, t
         let latin_sym = info.latin_sym;
         let lab_mods = Modifiers::from_state(&mods);
         let norm_mods = lab_mods.normalized();
-        let mod_bit = modifier_bit_for_keysym(base_sym);
+        let mod_bit = modifier_bit_for_keysym(base_sym).or_else(|| evdev_modifier_bit(keycode));
 
         if !is_release {
             chord.on_key_press(mod_bit, norm_mods);
@@ -241,12 +259,15 @@ fn handle_keyboard(state: &mut GefachState, keycode: u32, key_state: KeyState, t
             }
         }
 
-        // Release Alt commits Alt-Tab window switcher cycle
+        // Commit when the modifier that opened the cycle (Alt or Super) is released.
         if cycle_active {
-            if is_release && !mods.alt {
-                chord.finish_modifier_release(true, norm_mods);
-                commit_cycle = true;
-                return KeyFilterResult::Intercept;
+            if is_release {
+                let still = Modifiers::from_state(&mods).normalized();
+                if !cycle_open_mods.is_empty() && (still & cycle_open_mods).is_empty() {
+                    chord.finish_modifier_release(true, norm_mods);
+                    commit_cycle = true;
+                    return KeyFilterResult::Intercept;
+                }
             }
             if !is_release {
                 match raw_sym.raw() {

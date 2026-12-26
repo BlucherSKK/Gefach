@@ -281,6 +281,14 @@ impl PopupHandle {
     }
 }
 
+pub struct ForeignToplevel {
+    pub view_id: u64,
+    pub identifier: String,
+    pub handles: Vec<ExtForeignToplevelHandleV1>,
+    sent_title: String,
+    sent_app_id: String,
+}
+
 pub struct XdgShellState {
     _wm_base_global: GlobalId,
     _xdg_deco_global: GlobalId,
@@ -289,6 +297,7 @@ pub struct XdgShellState {
     _foreign_toplevel_global: GlobalId,
     pub popups: Vec<PopupHandle>,
     pub foreign_lists: Vec<ExtForeignToplevelListV1>,
+    pub foreign: Vec<ForeignToplevel>,
 }
 
 impl XdgShellState {
@@ -305,6 +314,7 @@ impl XdgShellState {
                 .create_global::<GefachState, ExtForeignToplevelListV1, ()>(1, ()),
             popups: Vec::new(),
             foreign_lists: Vec::new(),
+            foreign: Vec::new(),
         }
     }
 
@@ -528,12 +538,18 @@ impl Dispatch<XdgToplevel, ToplevelHandle> for GefachState {
                 data.inner.lock().unwrap().title = title;
                 if let Some(idx) = state.view_index_by_surface(&wl) {
                     state.views[idx].mark_ssd_dirty();
+                    let id = state.views[idx].id;
+                    sync_foreign_toplevel(state, id);
                 }
             }
             xdg_toplevel::Request::SetAppId {
                 app_id,
             } => {
                 data.inner.lock().unwrap().app_id = app_id;
+                if let Some(idx) = state.view_index_by_surface(&wl) {
+                    let id = state.views[idx].id;
+                    sync_foreign_toplevel(state, id);
+                }
             }
             xdg_toplevel::Request::Move {
                 ..
@@ -915,7 +931,11 @@ impl GlobalDispatch<ExtForeignToplevelListV1, ()> for GefachState {
     ) {
         let list = data_init.init(resource, ());
         state.xdg_shell_state.foreign_lists.retain(Resource::is_alive);
-        state.xdg_shell_state.foreign_lists.push(list);
+        state.xdg_shell_state.foreign_lists.push(list.clone());
+        let ids: Vec<u64> = state.xdg_shell_state.foreign.iter().map(|r| r.view_id).collect();
+        for id in ids {
+            attach_foreign_handle(state, &list, id);
+        }
     }
 }
 
@@ -936,16 +956,130 @@ impl Dispatch<ExtForeignToplevelListV1, ()> for GefachState {
     }
 }
 
-impl Dispatch<ExtForeignToplevelHandleV1, ()> for GefachState {
+impl Dispatch<ExtForeignToplevelHandleV1, u64> for GefachState {
     fn request(
-        _state: &mut Self,
+        state: &mut Self,
         _client: &Client,
-        _resource: &ExtForeignToplevelHandleV1,
-        _request: ext_foreign_toplevel_handle_v1::Request,
-        _data: &(),
+        resource: &ExtForeignToplevelHandleV1,
+        request: ext_foreign_toplevel_handle_v1::Request,
+        data: &u64,
         _dhandle: &DisplayHandle,
         _data_init: &mut DataInit<'_, Self>,
     ) {
+        if let ext_foreign_toplevel_handle_v1::Request::Destroy = request {
+            let view_id = *data;
+            if let Some(rec) =
+                state.xdg_shell_state.foreign.iter_mut().find(|r| r.view_id == view_id)
+            {
+                rec.handles.retain(|h| h.is_alive() && h != resource);
+            }
+        }
+    }
+}
+
+/// Publish `view_id` on every bound `ext_foreign_toplevel_list_v1`.
+pub fn announce_foreign_toplevel(state: &mut GefachState, view_id: u64) {
+    if !state.views.iter().any(|v| v.id == view_id) {
+        return;
+    }
+    if !state.xdg_shell_state.foreign.iter().any(|r| r.view_id == view_id) {
+        state.xdg_shell_state.foreign.push(ForeignToplevel {
+            view_id,
+            identifier: format!("gf{view_id:x}"),
+            handles: Vec::new(),
+            sent_title: String::new(),
+            sent_app_id: String::new(),
+        });
+    }
+    let lists: Vec<_> = state.xdg_shell_state.foreign_lists.clone();
+    for list in lists {
+        attach_foreign_handle(state, &list, view_id);
+    }
+}
+
+pub fn sync_foreign_toplevel(state: &mut GefachState, view_id: u64) {
+    let Some(view) = state.views.iter().find(|v| v.id == view_id) else {
+        return;
+    };
+    let title = view.title();
+    let app_id = view.app_id();
+    let Some(rec) = state.xdg_shell_state.foreign.iter_mut().find(|r| r.view_id == view_id) else {
+        return;
+    };
+    if rec.sent_title == title && rec.sent_app_id == app_id {
+        return;
+    }
+    rec.handles.retain(|h| h.is_alive());
+    for handle in &rec.handles {
+        if rec.sent_title != title {
+            handle.title(title.clone());
+        }
+        if rec.sent_app_id != app_id {
+            handle.app_id(app_id.clone());
+        }
+        handle.done();
+    }
+    rec.sent_title = title;
+    rec.sent_app_id = app_id;
+}
+
+pub fn close_foreign_toplevel(state: &mut GefachState, view_id: u64) {
+    let Some(pos) = state.xdg_shell_state.foreign.iter().position(|r| r.view_id == view_id) else {
+        return;
+    };
+    let rec = state.xdg_shell_state.foreign.remove(pos);
+    for handle in rec.handles {
+        if handle.is_alive() {
+            handle.closed();
+        }
+    }
+}
+
+fn attach_foreign_handle(state: &mut GefachState, list: &ExtForeignToplevelListV1, view_id: u64) {
+    if !list.is_alive() {
+        return;
+    }
+    let Some(client) = list.client() else {
+        return;
+    };
+    let client_id = client.id();
+    let already = state.xdg_shell_state.foreign.iter().any(|r| {
+        r.view_id == view_id
+            && r.handles
+                .iter()
+                .any(|h| h.is_alive() && h.client().is_some_and(|c| c.id() == client_id))
+    });
+    if already {
+        return;
+    }
+    let Some(view) = state.views.iter().find(|v| v.id == view_id) else {
+        return;
+    };
+    let title = view.title();
+    let app_id = view.app_id();
+    let identifier = state
+        .xdg_shell_state
+        .foreign
+        .iter()
+        .find(|r| r.view_id == view_id)
+        .map(|r| r.identifier.clone())
+        .unwrap_or_else(|| format!("gf{view_id:x}"));
+    let Ok(handle) = client.create_resource::<ExtForeignToplevelHandleV1, u64, GefachState>(
+        &state.display_handle,
+        list.version(),
+        view_id,
+    ) else {
+        return;
+    };
+    list.toplevel(&handle);
+    handle.identifier(identifier);
+    handle.title(title.clone());
+    handle.app_id(app_id.clone());
+    handle.done();
+    if let Some(rec) = state.xdg_shell_state.foreign.iter_mut().find(|r| r.view_id == view_id) {
+        rec.sent_title = title;
+        rec.sent_app_id = app_id;
+        rec.handles.push(handle);
     }
 }
 

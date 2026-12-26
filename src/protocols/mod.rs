@@ -12,6 +12,8 @@
 //
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
-//! Extra Wayland protocol extensions (screencopy). Core Wayland protocols live in `crate::wayland`.
+//! Extra Wayland protocol extensions (screencopy, image copy capture).
+//! Core Wayland protocols live in `crate::wayland`.
 
+pub mod image_copy_capture;
 pub mod screencopy;

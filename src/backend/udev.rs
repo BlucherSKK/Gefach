@@ -47,6 +47,7 @@ use crate::config::rcxml::OutputConfig;
 use crate::input::{AxisSource, ButtonState, InputEvent, KeyState, handle_input_event};
 use crate::output::layout::select_best_mode_index;
 use crate::output::{OutputModeInfo, OutputState};
+use crate::protocols::image_copy_capture::finish_image_copy;
 use crate::protocols::screencopy::finish_screencopy;
 use crate::render::egl::{EGLSurface, EglDevice};
 use crate::render::gles::GlesRenderer;
@@ -881,6 +882,46 @@ fn render_output_surface(data: &mut UdevData, gpu_idx: usize, crtc_h: crtc::Hand
         let dur = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
         for copy in take {
             finish_screencopy(copy, &pixels, out_w, out_h, dur.as_secs(), dur.subsec_nanos());
+        }
+    }
+
+    let icon = data.state.cursor_icon;
+    let (cursor_bytes, cursor_w, cursor_h) = {
+        let img = data.state.cursor_manager.get(icon);
+        (img.buffer.bytes.clone(), img.buffer.width.max(1) as u32, img.buffer.height.max(1) as u32)
+    };
+    let mut ic_keep = Vec::new();
+    let mut ic_take = Vec::new();
+    for p in data.state.image_copy.pending.drain(..) {
+        if p.output_name == out_name {
+            ic_take.push(p);
+        } else {
+            ic_keep.push(p);
+        }
+    }
+    data.state.image_copy.pending = ic_keep;
+    if !ic_take.is_empty() {
+        let dur = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+        let fb = if ic_take.iter().any(|p| !p.cursor) {
+            Some(gpu.renderer.read_pixels_xrgb(width, height, transform))
+        } else {
+            None
+        };
+        let empty = Vec::new();
+        let (fb_px, fb_w, fb_h) =
+            fb.as_ref().map(|(p, w, h)| (p.as_slice(), *w, *h)).unwrap_or((empty.as_slice(), 0, 0));
+        for copy in ic_take {
+            finish_image_copy(
+                copy,
+                fb_px,
+                fb_w,
+                fb_h,
+                &cursor_bytes,
+                cursor_w,
+                cursor_h,
+                dur.as_secs(),
+                dur.subsec_nanos(),
+            );
         }
     }
 

@@ -24,6 +24,7 @@ use wayland_server::Display;
 
 use crate::output::layout::select_best_mode_index;
 use crate::output::{OutputModeInfo, OutputState};
+use crate::protocols::image_copy_capture::finish_image_copy;
 use crate::protocols::screencopy::finish_screencopy;
 use crate::render::software::SoftwareRenderer;
 use crate::render::{backdrop_color, collect_output_render_items};
@@ -97,6 +98,17 @@ pub fn run_headless(
     }
 
     state.refresh_outputs_and_notify();
+    // TEMP-TEST-DMABUF
+    if std::env::var_os("GEFACH_TEST_DMABUF").is_some() {
+        use std::os::unix::fs::MetadataExt;
+        let dev = std::fs::metadata("/dev/dri/renderD128").map(|m| m.rdev()).unwrap_or(0);
+        let fmts = vec![crate::wayland::dmabuf::DmabufFormatEntry {
+            format: drm_fourcc::DrmFourcc::Xrgb8888 as u32,
+            modifier: 0,
+        }];
+        state.dmabuf_state =
+            Some(crate::wayland::dmabuf::DmabufState::new(&state.display_handle, fmts, dev));
+    }
     on_ready(&mut state);
     info!(
         "Headless backend initialized with {} output(s) (pure-Rust software renderer)",
@@ -154,6 +166,42 @@ pub fn run_headless(
                         &renderer.pixels,
                         renderer.width as u32,
                         renderer.height as u32,
+                        dur.as_secs(),
+                        dur.subsec_nanos(),
+                    );
+                }
+            }
+
+            let icon = data.state.cursor_icon;
+            let (cursor_bytes, cursor_w, cursor_h) = {
+                let img = data.state.cursor_manager.get(icon);
+                (
+                    img.buffer.bytes.clone(),
+                    img.buffer.width.max(1) as u32,
+                    img.buffer.height.max(1) as u32,
+                )
+            };
+            let mut ic_keep = Vec::new();
+            let mut ic_take = Vec::new();
+            for p in data.state.image_copy.pending.drain(..) {
+                if p.output_name == name {
+                    ic_take.push(p);
+                } else {
+                    ic_keep.push(p);
+                }
+            }
+            data.state.image_copy.pending = ic_keep;
+            if !ic_take.is_empty() {
+                let dur = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+                for copy in ic_take {
+                    finish_image_copy(
+                        copy,
+                        &renderer.pixels,
+                        renderer.width as u32,
+                        renderer.height as u32,
+                        &cursor_bytes,
+                        cursor_w,
+                        cursor_h,
                         dur.as_secs(),
                         dur.subsec_nanos(),
                     );

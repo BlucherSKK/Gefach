@@ -158,9 +158,12 @@ pub fn generate_keymap_text(layouts: &[&'static BuiltinLayout]) -> String {
     }
     out.push('\n');
 
-    // Common keys (shared across all groups)
+    // Common keys (shared across all groups). Clients look up the active group,
+    // so modifier symbols have to exist on every group or Alt/Shift/Super stop
+    // working after the layout changes.
+    let group_count = layouts.len().max(1);
     for k in COMMON_KEYS {
-        emit_common_key(&mut out, k);
+        emit_common_key(&mut out, k, group_count);
     }
 
     // Layout-specific keys
@@ -211,20 +214,17 @@ pub fn generate_keymap_text(layouts: &[&'static BuiltinLayout]) -> String {
     out
 }
 
-fn emit_common_key(out: &mut String, k: &KeyDef) {
-    match k.kind {
-        KeyKind::OneLevel => {
-            let _ = writeln!(out, "    key <{}> {{ [ {} ] }};", k.xkb_name, k.sym_normal);
-        }
-        KeyKind::TwoLevel | KeyKind::Alphabetic | KeyKind::Keypad => {
-            let _ = writeln!(
-                out,
-                "    key <{}> {{ type= \"{}\", symbols[Group1]= [ {}, {} ] }};",
-                k.xkb_name,
-                k.kind.xkb_type_name(),
-                k.sym_normal,
-                k.sym_shift
-            );
+fn emit_common_key(out: &mut String, k: &KeyDef, groups: usize) {
+    let _ = write!(out, "    key <{}> {{ type= \"{}\"", k.xkb_name, k.kind.xkb_type_name());
+    for gi in 1..=groups.max(1) {
+        match k.kind {
+            KeyKind::OneLevel => {
+                let _ = write!(out, ", symbols[Group{gi}]= [ {} ]", k.sym_normal);
+            }
+            KeyKind::TwoLevel | KeyKind::Alphabetic | KeyKind::Keypad => {
+                let _ = write!(out, ", symbols[Group{gi}]= [ {}, {} ]", k.sym_normal, k.sym_shift);
+            }
         }
     }
+    out.push_str(" };\n");
 }
