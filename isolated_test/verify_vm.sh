@@ -65,6 +65,9 @@ if ldd /usr/local/bin/gefach | grep -i xkb; then
     exit 1
 fi
 echo "  OK: ZERO libxkbcommon linkage in /usr/local/bin/gefach"
+test -x /usr/local/bin/gefach-auto-outputs
+/usr/local/bin/gefach-auto-outputs --help >/dev/null
+echo "  OK: /usr/local/bin/gefach-auto-outputs installed"
 '
 
 echo "=== 1. Checking DRM connectors & kernel modes ==="

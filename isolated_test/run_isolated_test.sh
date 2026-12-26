@@ -118,6 +118,10 @@ copy_artifacts() {
         cp -f "${REPO_ROOT}/clients/gefach-sensible-terminal" "${SHARE_DIR}/bin/gefach-sensible-terminal"
         chmod +x "${SHARE_DIR}/bin/gefach-sensible-terminal"
     fi
+    if [[ -f "${REPO_ROOT}/clients/gefach-auto-outputs" ]]; then
+        cp -f "${REPO_ROOT}/clients/gefach-auto-outputs" "${SHARE_DIR}/bin/gefach-auto-outputs"
+        chmod +x "${SHARE_DIR}/bin/gefach-auto-outputs"
+    fi
     cp -rf "${SCRIPT_DIR}/configs/." "${SHARE_DIR}/configs/"
     mkdir -p "${SHARE_DIR}/edid"
     cp -f "${EDID_DIR}"/*.bin "${SHARE_DIR}/edid/"
@@ -253,6 +257,10 @@ write_files:
               sudo cp -f /mnt/gefach-host/bin/gefach-sensible-terminal /usr/local/bin/gefach-sensible-terminal
               sudo chmod +x /usr/local/bin/gefach-sensible-terminal
           fi
+          if [ -f /mnt/gefach-host/bin/gefach-auto-outputs ]; then
+              sudo cp -f /mnt/gefach-host/bin/gefach-auto-outputs /usr/local/bin/gefach-auto-outputs
+              sudo chmod +x /usr/local/bin/gefach-auto-outputs
+          fi
           mkdir -p "\$HOME/.config/gefach"
           cp -rf /mnt/gefach-host/configs/. "\$HOME/.config/gefach/"
           rm -f "\$HOME/.config/gefach/autostart" "\$HOME/.config/gefach/environment"
@@ -292,7 +300,7 @@ write_files:
           seatd libseat1 libinput10 libgbm1 libdrm2 \
           libwayland-server0 libwayland-client0 libpixman-1-0 \
           libegl1 libegl-mesa0 libgles2 libgl1-mesa-dri \
-          fonts-dejavu-core \
+          fonts-dejavu-core python3 \
           waybar socat foot wlr-randr wayland-utils grim dbus-user-session psmisc procps
 
       echo "=== Writing custom EDID firmware files ==="
