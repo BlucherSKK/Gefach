@@ -94,7 +94,7 @@ impl LibinputInterface for SeatLibinputInterface {
         if dup < 0 {
             return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO));
         }
-        self.devices.lock().unwrap().insert(raw, dev);
+        self.devices.lock().unwrap().insert(dup, dev);
         Ok(unsafe { OwnedFd::from_raw_fd(dup) })
     }
 
