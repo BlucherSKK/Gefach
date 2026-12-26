@@ -4,7 +4,7 @@ version = "0.8.0"
 edition = "2024"
 rust-version = "1.95"
 authors = ["BlucherSKK <rus.bondarenko2007@gmail.com>"]
-license = "MIT"
+license = "GPL-3.0-only"
 description = "Pure-Rust drop-in xkbcommon implementation for Gefach (zero libxkbcommon C dependency)"
 
 [dependencies]
