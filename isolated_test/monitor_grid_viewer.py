@@ -683,7 +683,7 @@ class MonitorGridWindow(Gtk.Window):
     ROT_MODES = [("cw", "Virtual-3: 90° CW"), ("ccw", "Virtual-3: 90° CCW"), ("raw", "Virtual-3: Raw 720x360")]
 
     def __init__(self, slots: List[MonitorSlot]):
-        super().__init__(title="Gefach (Rust/Smithay) — 3-Monitor Grid")
+        super().__init__(title="Gefach (Pure-Rust Stack) — 3-Monitor Grid")
         self.slots = slots
         self.rot_idx = 0
         self.last_transform = (1.0, 0.0, 0.0)
@@ -703,7 +703,7 @@ class MonitorGridWindow(Gtk.Window):
 
         header = Gtk.HeaderBar()
         header.set_show_close_button(True)
-        header.set_title("Gefach (Rust/Smithay) — 3-Monitor Grid")
+        header.set_title("Gefach (Pure-Rust Stack) — 3-Monitor Grid")
         header.set_subtitle("Left: 720x480@75Hz  •  Primary: 1280x720@60Hz  •  Right: 720x360@30Hz (vertical)")
         self.set_titlebar(header)
 

@@ -239,7 +239,7 @@ fn create_gbm_and_egl_surface(
         .create_surface::<()>(
             w.max(1),
             h.max(1),
-            GbmFormat::Xrgb8888,
+            egl.gbm_format,
             BufferObjectFlags::SCANOUT | BufferObjectFlags::RENDERING,
         )
         .context("gbm create_surface failed")?;
@@ -534,17 +534,11 @@ fn render_output_surface(data: &mut UdevData, crtc_h: crtc::Handle) {
     }
     data.state.screencopy.pending = keep;
     if !take.is_empty() {
-        let pixels = gpu.renderer.read_pixels_xrgb(surf.width, surf.height);
+        let (pixels, out_w, out_h) =
+            gpu.renderer.read_pixels_xrgb(surf.width, surf.height, surf.transform);
         let dur = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
         for copy in take {
-            finish_screencopy(
-                copy,
-                &pixels,
-                surf.width as u32,
-                surf.height as u32,
-                dur.as_secs(),
-                dur.subsec_nanos(),
-            );
+            finish_screencopy(copy, &pixels, out_w, out_h, dur.as_secs(), dur.subsec_nanos());
         }
     }
 
@@ -563,7 +557,18 @@ fn render_output_surface(data: &mut UdevData, crtc_h: crtc::Handle) {
         }
     };
 
-    let fb = match gpu.card.add_framebuffer(&bo, 24, 32) {
+    let depth = if gpu.egl.gbm_format == GbmFormat::Argb8888 {
+        32
+    } else {
+        24
+    };
+    let fb = match gpu.card.add_framebuffer(&bo, depth, 32).or_else(|e| {
+        if depth == 32 {
+            gpu.card.add_framebuffer(&bo, 24, 32)
+        } else {
+            Err(e)
+        }
+    }) {
         Ok(h) => h,
         Err(err) => {
             warn!("add_framebuffer failed on {}: {err:?}", out_name);

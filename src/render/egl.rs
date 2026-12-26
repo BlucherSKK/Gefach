@@ -16,8 +16,11 @@
 
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use std::ptr;
+use std::sync::OnceLock;
 
 use anyhow::{Result, bail};
+use gbm::Format as GbmFormat;
+use tracing::{info, warn};
 
 use crate::wayland::dmabuf::{DmabufData, DmabufFormatEntry};
 
@@ -47,6 +50,7 @@ pub const EGL_RED_SIZE: EGLint = 0x3024;
 pub const EGL_GREEN_SIZE: EGLint = 0x3023;
 pub const EGL_BLUE_SIZE: EGLint = 0x3022;
 pub const EGL_ALPHA_SIZE: EGLint = 0x3021;
+pub const EGL_NATIVE_VISUAL_ID: EGLint = 0x302E;
 pub const EGL_RENDERABLE_TYPE: EGLint = 0x3040;
 pub const EGL_OPENGL_ES2_BIT: EGLint = 0x0004;
 pub const EGL_CONTEXT_CLIENT_VERSION: EGLint = 0x3098;
@@ -97,6 +101,12 @@ unsafe extern "C" {
         config_size: EGLint,
         num_config: *mut EGLint,
     ) -> EGLBoolean;
+    fn eglGetConfigAttrib(
+        dpy: EGLDisplay,
+        config: EGLConfig,
+        attribute: EGLint,
+        value: *mut EGLint,
+    ) -> EGLBoolean;
     fn eglCreateContext(
         dpy: EGLDisplay,
         config: EGLConfig,
@@ -127,21 +137,77 @@ unsafe extern "C" {
 #[link(name = "GLESv2")]
 unsafe extern "C" {}
 
-#[link(name = "wayland-egl")]
-unsafe extern "C" {
-    pub fn wl_egl_window_create(surface: *mut c_void, width: c_int, height: c_int) -> *mut c_void;
-    pub fn wl_egl_window_resize(
-        egl_window: *mut c_void,
-        width: c_int,
-        height: c_int,
-        dx: c_int,
-        dy: c_int,
-    );
-    pub fn wl_egl_window_destroy(egl_window: *mut c_void);
+struct WaylandEglLib {
+    create: unsafe extern "C" fn(*mut c_void, c_int, c_int) -> *mut c_void,
+    resize: unsafe extern "C" fn(*mut c_void, c_int, c_int, c_int, c_int),
+    destroy: unsafe extern "C" fn(*mut c_void),
+}
+
+fn wayland_egl_lib() -> Option<&'static WaylandEglLib> {
+    static LIB: OnceLock<Option<WaylandEglLib>> = OnceLock::new();
+    LIB.get_or_init(|| unsafe {
+        let handle = libc::dlopen(c"libwayland-egl.so.1".as_ptr(), libc::RTLD_LAZY);
+        if handle.is_null() {
+            warn!("Failed to dlopen libwayland-egl.so.1");
+            return None;
+        }
+        let create = libc::dlsym(handle, c"wl_egl_window_create".as_ptr());
+        let resize = libc::dlsym(handle, c"wl_egl_window_resize".as_ptr());
+        let destroy = libc::dlsym(handle, c"wl_egl_window_destroy".as_ptr());
+        if create.is_null() || resize.is_null() || destroy.is_null() {
+            warn!("Missing expected symbol(s) in libwayland-egl.so.1");
+            return None;
+        }
+        Some(WaylandEglLib {
+            create: std::mem::transmute::<
+                *mut c_void,
+                unsafe extern "C" fn(*mut c_void, c_int, c_int) -> *mut c_void,
+            >(create),
+            resize: std::mem::transmute::<
+                *mut c_void,
+                unsafe extern "C" fn(*mut c_void, c_int, c_int, c_int, c_int),
+            >(resize),
+            destroy: std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut c_void)>(destroy),
+        })
+    })
+    .as_ref()
+}
+
+pub unsafe fn wl_egl_window_create(
+    surface: *mut c_void,
+    width: c_int,
+    height: c_int,
+) -> *mut c_void {
+    match wayland_egl_lib() {
+        Some(lib) => unsafe { (lib.create)(surface, width, height) },
+        None => ptr::null_mut(),
+    }
+}
+
+pub unsafe fn wl_egl_window_resize(
+    egl_window: *mut c_void,
+    width: c_int,
+    height: c_int,
+    dx: c_int,
+    dy: c_int,
+) {
+    if let Some(lib) = wayland_egl_lib() {
+        unsafe { (lib.resize)(egl_window, width, height, dx, dy) };
+    }
+}
+
+pub unsafe fn wl_egl_window_destroy(egl_window: *mut c_void) {
+    if let Some(lib) = wayland_egl_lib() {
+        unsafe { (lib.destroy)(egl_window) };
+    }
 }
 
 type EglGetPlatformDisplayFn =
     unsafe extern "C" fn(EGLenum, *mut c_void, *const EGLAttrib) -> EGLDisplay;
+type EglCreatePlatformWindowSurfaceFn =
+    unsafe extern "C" fn(EGLDisplay, EGLConfig, *mut c_void, *const EGLAttrib) -> EGLSurface;
+type EglCreatePlatformWindowSurfaceExtFn =
+    unsafe extern "C" fn(EGLDisplay, EGLConfig, *mut c_void, *const EGLint) -> EGLSurface;
 type EglCreateImageKhrFn = unsafe extern "C" fn(
     EGLDisplay,
     EGLContext,
@@ -162,7 +228,15 @@ type EglQueryDmaBufModifiersExtFn = unsafe extern "C" fn(
 ) -> EGLBoolean;
 type GlEglImageTargetTexture2DOesFn = unsafe extern "C" fn(c_uint, EGLImageKHR);
 
-/// Load an EGL/GLES2 symbol via `eglGetProcAddress` with `dlsym(RTLD_DEFAULT)` fallback.
+fn glesv2_handle() -> usize {
+    static HANDLE: OnceLock<usize> = OnceLock::new();
+    *HANDLE.get_or_init(|| unsafe {
+        libc::dlopen(c"libGLESv2.so.2".as_ptr(), libc::RTLD_LAZY | libc::RTLD_GLOBAL) as usize
+    })
+}
+
+/// Load an EGL/GLES2 symbol via `eglGetProcAddress`, `dlsym(RTLD_DEFAULT)`,
+/// and finally a lazy `dlopen("libGLESv2.so.2")` fallback.
 pub fn load_gl_proc(name: &str) -> *const c_void {
     let Ok(cstr) = CString::new(name) else {
         return ptr::null();
@@ -172,7 +246,17 @@ pub fn load_gl_proc(name: &str) -> *const c_void {
         return p.cast_const();
     }
     let dl = unsafe { libc::dlsym(libc::RTLD_DEFAULT, cstr.as_ptr()) };
-    dl.cast_const()
+    if !dl.is_null() {
+        return dl.cast_const();
+    }
+    let gles = glesv2_handle() as *mut c_void;
+    if !gles.is_null() {
+        let gp = unsafe { libc::dlsym(gles, cstr.as_ptr()) };
+        if !gp.is_null() {
+            return gp.cast_const();
+        }
+    }
+    ptr::null()
 }
 
 /// Create a `glow::Context` bound to the current EGL GLES2 context.
@@ -184,6 +268,8 @@ pub struct EglDevice {
     pub display: EGLDisplay,
     pub config: EGLConfig,
     pub context: EGLContext,
+    pub gbm_format: GbmFormat,
+    platform: EGLenum,
     pub extensions: String,
     create_image: Option<EglCreateImageKhrFn>,
     destroy_image: Option<EglDestroyImageKhrFn>,
@@ -195,17 +281,17 @@ pub struct EglDevice {
 impl EglDevice {
     pub fn from_gbm(gbm_ptr: *mut c_void) -> Result<Self> {
         let dpy = get_platform_display(EGL_PLATFORM_GBM_KHR, gbm_ptr)?;
-        Self::init_display(dpy, true)
+        Self::init_display(dpy, EGL_PLATFORM_GBM_KHR, true)
     }
 
     pub fn from_wayland(wl_display_ptr: *mut c_void) -> Result<Self> {
         let dpy = get_platform_display(EGL_PLATFORM_WAYLAND_KHR, wl_display_ptr)?;
-        Self::init_display(dpy, false)
+        Self::init_display(dpy, EGL_PLATFORM_WAYLAND_KHR, false)
     }
 
     pub fn from_x11(x11_display_ptr: *mut c_void) -> Result<Self> {
         let dpy = get_platform_display(EGL_PLATFORM_X11_KHR, x11_display_ptr)?;
-        Self::init_display(dpy, false)
+        Self::init_display(dpy, EGL_PLATFORM_X11_KHR, false)
     }
 
     pub fn surfaceless() -> Result<Self> {
@@ -217,10 +303,35 @@ impl EglDevice {
                 }
                 Ok(d)
             })?;
-        Self::init_display(dpy, false)
+        Self::init_display(dpy, EGL_PLATFORM_SURFACELESS_MESA, false)
     }
 
-    fn init_display(display: EGLDisplay, need_window_alpha: bool) -> Result<Self> {
+    fn choose_configs(display: EGLDisplay, attribs: &[EGLint]) -> Vec<EGLConfig> {
+        let mut total: EGLint = 0;
+        if unsafe { eglChooseConfig(display, attribs.as_ptr(), ptr::null_mut(), 0, &mut total) }
+            != EGL_TRUE
+            || total <= 0
+        {
+            return Vec::new();
+        }
+        let mut configs: Vec<EGLConfig> = vec![ptr::null_mut(); total as usize];
+        let mut num_cfg: EGLint = 0;
+        if unsafe {
+            eglChooseConfig(display, attribs.as_ptr(), configs.as_mut_ptr(), total, &mut num_cfg)
+        } != EGL_TRUE
+            || num_cfg <= 0
+        {
+            return Vec::new();
+        }
+        configs.truncate(num_cfg as usize);
+        configs
+    }
+
+    fn init_display(
+        display: EGLDisplay,
+        platform: EGLenum,
+        match_gbm_visual: bool,
+    ) -> Result<Self> {
         let mut major = 0;
         let mut minor = 0;
         if unsafe { eglInitialize(display, &mut major, &mut minor) } != EGL_TRUE {
@@ -230,12 +341,12 @@ impl EglDevice {
             bail!("eglBindAPI(EGL_OPENGL_ES_API) failed");
         }
 
-        let alpha = if need_window_alpha {
+        let alpha = if match_gbm_visual {
             0
         } else {
             8
         };
-        let attribs = [
+        let primary_attribs = [
             EGL_SURFACE_TYPE,
             EGL_WINDOW_BIT,
             EGL_RENDERABLE_TYPE,
@@ -250,33 +361,95 @@ impl EglDevice {
             alpha,
             EGL_NONE,
         ];
+        let fallback_attribs = [
+            EGL_SURFACE_TYPE,
+            EGL_WINDOW_BIT,
+            EGL_RENDERABLE_TYPE,
+            EGL_OPENGL_ES2_BIT,
+            EGL_RED_SIZE,
+            8,
+            EGL_GREEN_SIZE,
+            8,
+            EGL_BLUE_SIZE,
+            8,
+            EGL_NONE,
+        ];
+
         let mut config: EGLConfig = ptr::null_mut();
-        let mut num_cfg: EGLint = 0;
-        if unsafe { eglChooseConfig(display, attribs.as_ptr(), &mut config, 1, &mut num_cfg) }
-            != EGL_TRUE
-            || num_cfg == 0
-        {
-            // Fallback without strict alpha requirement
-            let fallback_attribs = [
-                EGL_SURFACE_TYPE,
-                EGL_WINDOW_BIT,
-                EGL_RENDERABLE_TYPE,
-                EGL_OPENGL_ES2_BIT,
-                EGL_RED_SIZE,
-                8,
-                EGL_GREEN_SIZE,
-                8,
-                EGL_BLUE_SIZE,
-                8,
-                EGL_NONE,
-            ];
-            if unsafe {
-                eglChooseConfig(display, fallback_attribs.as_ptr(), &mut config, 1, &mut num_cfg)
-            } != EGL_TRUE
-                || num_cfg == 0
-            {
+        let mut gbm_format = GbmFormat::Xrgb8888;
+
+        if match_gbm_visual {
+            let xrgb = drm_fourcc::DrmFourcc::Xrgb8888 as u32;
+            let argb = drm_fourcc::DrmFourcc::Argb8888 as u32;
+            let mut matched_vis: Option<u32> = None;
+            let mut fallback_argb: Option<(EGLConfig, u32)> = None;
+            let mut first_cfg: Option<(EGLConfig, u32)> = None;
+
+            for attribs in [&primary_attribs[..], &fallback_attribs[..]] {
+                let configs = Self::choose_configs(display, attribs);
+                for cfg in configs {
+                    let mut vis: EGLint = 0;
+                    let ok =
+                        unsafe { eglGetConfigAttrib(display, cfg, EGL_NATIVE_VISUAL_ID, &mut vis) }
+                            == EGL_TRUE;
+                    let vis_u32 = if ok {
+                        vis as u32
+                    } else {
+                        0
+                    };
+                    if first_cfg.is_none() {
+                        first_cfg = Some((cfg, vis_u32));
+                    }
+                    if vis_u32 == xrgb {
+                        config = cfg;
+                        gbm_format = GbmFormat::Xrgb8888;
+                        matched_vis = Some(vis_u32);
+                        break;
+                    } else if vis_u32 == argb && fallback_argb.is_none() {
+                        fallback_argb = Some((cfg, vis_u32));
+                    }
+                }
+                if matched_vis.is_some() {
+                    break;
+                }
+            }
+
+            if let Some(vis) = matched_vis {
+                info!(
+                    "Selected EGL config with visual ID {} (0x{:08x}) for GBM {:?}",
+                    crate::types::Fourcc(vis),
+                    vis,
+                    gbm_format
+                );
+            } else if let Some((cfg, vis)) = fallback_argb {
+                config = cfg;
+                gbm_format = GbmFormat::Argb8888;
+                info!(
+                    "Selected EGL config with visual ID {} (0x{:08x}) for GBM {:?}",
+                    crate::types::Fourcc(vis),
+                    vis,
+                    gbm_format
+                );
+            } else if let Some((cfg, vis)) = first_cfg {
+                config = cfg;
+                gbm_format = GbmFormat::Xrgb8888;
+                warn!(
+                    "No XRGB8888/ARGB8888 EGL config found; falling back to visual {} (0x{:08x})",
+                    crate::types::Fourcc(vis),
+                    vis
+                );
+            } else {
                 bail!("eglChooseConfig failed (err=0x{:x})", unsafe { eglGetError() });
             }
+        } else {
+            let mut configs = Self::choose_configs(display, &primary_attribs);
+            if configs.is_empty() {
+                configs = Self::choose_configs(display, &fallback_attribs);
+            }
+            if configs.is_empty() {
+                bail!("eglChooseConfig failed (err=0x{:x})", unsafe { eglGetError() });
+            }
+            config = configs[0];
         }
 
         let ctx_attribs = [EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE];
@@ -321,6 +494,8 @@ impl EglDevice {
             display,
             config,
             context,
+            gbm_format,
+            platform,
             extensions,
             create_image,
             destroy_image,
@@ -331,6 +506,28 @@ impl EglDevice {
     }
 
     pub fn create_window_surface(&self, native_window: usize) -> Result<EGLSurface> {
+        if self.platform != EGL_PLATFORM_X11_KHR {
+            let p = load_gl_proc("eglCreatePlatformWindowSurface");
+            if !p.is_null() {
+                let f: EglCreatePlatformWindowSurfaceFn = unsafe { std::mem::transmute(p) };
+                let surf = unsafe {
+                    f(self.display, self.config, native_window as *mut c_void, ptr::null())
+                };
+                if surf != EGL_NO_SURFACE {
+                    return Ok(surf);
+                }
+            }
+            let p_ext = load_gl_proc("eglCreatePlatformWindowSurfaceEXT");
+            if !p_ext.is_null() {
+                let f: EglCreatePlatformWindowSurfaceExtFn = unsafe { std::mem::transmute(p_ext) };
+                let surf = unsafe {
+                    f(self.display, self.config, native_window as *mut c_void, ptr::null())
+                };
+                if surf != EGL_NO_SURFACE {
+                    return Ok(surf);
+                }
+            }
+        }
         let surf = unsafe {
             eglCreateWindowSurface(self.display, self.config, native_window, ptr::null())
         };

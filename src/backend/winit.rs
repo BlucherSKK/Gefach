@@ -367,17 +367,11 @@ pub fn run_winit(
                 }
                 data.state.screencopy.pending = keep;
                 if !take.is_empty() {
-                    let pixels = renderer.read_pixels_xrgb(app.width, app.height);
+                    let (pixels, rw, rh) =
+                        renderer.read_pixels_xrgb(app.width, app.height, Transform::Normal);
                     let dur = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
                     for copy in take {
-                        finish_screencopy(
-                            copy,
-                            &pixels,
-                            app.width as u32,
-                            app.height as u32,
-                            dur.as_secs(),
-                            dur.subsec_nanos(),
-                        );
+                        finish_screencopy(copy, &pixels, rw, rh, dur.as_secs(), dur.subsec_nanos());
                     }
                 }
 

@@ -252,38 +252,54 @@ impl GlesRenderer {
         }
     }
 
-    /// Capture the current framebuffer into RGBA/BGRA bytes (top-to-bottom) for `zwlr_screencopy`.
-    pub fn read_pixels_xrgb(&self, width: i32, height: i32) -> Vec<u8> {
-        let w = width.max(1) as usize;
-        let h = height.max(1) as usize;
-        let mut rgba = vec![0u8; w * h * 4];
+    /// Capture the current framebuffer into XRGB8888 (BGRX LE, top-to-bottom) bytes,
+    /// un-transforming rotated/flipped outputs into logical upright orientation for `zwlr_screencopy`.
+    pub fn read_pixels_xrgb(
+        &self,
+        fb_width: i32,
+        fb_height: i32,
+        transform: Transform,
+    ) -> (Vec<u8>, u32, u32) {
+        let fw = fb_width.max(1) as usize;
+        let fh = fb_height.max(1) as usize;
+        let mut rgba = vec![0u8; fw * fh * 4];
         unsafe {
             self.gl.read_pixels(
                 0,
                 0,
-                width.max(1),
-                height.max(1),
+                fb_width.max(1),
+                fb_height.max(1),
                 glow::RGBA,
                 glow::UNSIGNED_BYTE,
                 glow::PixelPackData::Slice(Some(&mut rgba)),
             );
         }
-        // Flip vertically (GL bottom-up -> Wayland top-down) and swizzle RGBA -> XRGB (BGRX LE).
-        let row_bytes = w * 4;
-        let mut out = vec![0u8; w * h * 4];
-        for y in 0..h {
-            let src_y = h - 1 - y;
-            let src_row = &rgba[src_y * row_bytes..(src_y + 1) * row_bytes];
-            let dst_row = &mut out[y * row_bytes..(y + 1) * row_bytes];
-            for x in 0..w {
-                let i = x * 4;
-                dst_row[i] = src_row[i + 2]; // B
-                dst_row[i + 1] = src_row[i + 1]; // G
-                dst_row[i + 2] = src_row[i]; // R
-                dst_row[i + 3] = 255; // X
+        let (lw_i, lh_i) = transform.transform_size(fb_width.max(1), fb_height.max(1));
+        let lw = lw_i as usize;
+        let lh = lh_i as usize;
+        let mut out = vec![0u8; lw * lh * 4];
+        // Map each logical upright pixel (lx, ly) (top-left origin) to its GL bottom-up pixel (fx, fy).
+        for ly in 0..lh {
+            for lx in 0..lw {
+                let (fx, fy) = match transform {
+                    Transform::Normal => (lx, fh - 1 - ly),
+                    Transform::_90 => (ly, lx),
+                    Transform::_180 => (fw - 1 - lx, ly),
+                    Transform::_270 => (fw - 1 - ly, fh - 1 - lx),
+                    Transform::Flipped => (fw - 1 - lx, fh - 1 - ly),
+                    Transform::Flipped90 => (ly, fh - 1 - lx),
+                    Transform::Flipped180 => (lx, ly),
+                    Transform::Flipped270 => (fw - 1 - ly, lx),
+                };
+                let src_i = (fy * fw + fx) * 4;
+                let dst_i = (ly * lw + lx) * 4;
+                out[dst_i] = rgba[src_i + 2]; // B
+                out[dst_i + 1] = rgba[src_i + 1]; // G
+                out[dst_i + 2] = rgba[src_i]; // R
+                out[dst_i + 3] = 255; // X
             }
         }
-        out
+        (out, lw as u32, lh as u32)
     }
 
     fn delete_cached_texture(&self, egl: &EglDevice, entry: CachedTexture) {
