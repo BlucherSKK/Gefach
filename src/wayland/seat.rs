@@ -16,7 +16,7 @@
 //! `wl_pointer`, `wl_touch`, `wp_cursor_shape_manager_v1`,
 //! `zwp_relative_pointer_manager_v1`, and `zwp_pointer_constraints_v1`.
 
-use std::io::Write;
+use std::io::{Seek, SeekFrom, Write};
 use std::os::unix::io::AsFd;
 
 use wayland_protocols::wp::cursor_shape::v1::server::{
@@ -281,6 +281,8 @@ impl KeyboardState {
             let bytes = text.as_bytes();
             let _ = file.write_all(bytes);
             let _ = file.write_all(&[0u8]);
+            let _ = file.flush();
+            let _ = file.seek(SeekFrom::Start(0));
             kb.keymap(KeymapFormat::XkbV1, file.as_fd(), (bytes.len() + 1) as u32);
         }
     }

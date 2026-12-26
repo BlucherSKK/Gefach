@@ -491,13 +491,17 @@ impl GefachState {
                         crate::output::layout::select_best_mode_index(&modes_tuple, w, h, r)
                     {
                         let chosen = out.available_modes[mi];
-                        out.current_mode = Some(chosen);
-                        out.pending_mode_change = Some(chosen);
+                        if out.current_mode != Some(chosen) {
+                            out.current_mode = Some(chosen);
+                            out.pending_mode_change = Some(chosen);
+                        }
                     }
                 }
             }
         }
-        self.pending_output_reconfig = true;
+        if !self.rc.outputs.is_empty() {
+            self.pending_output_reconfig = true;
+        }
         self.refresh_outputs_and_notify();
     }
 

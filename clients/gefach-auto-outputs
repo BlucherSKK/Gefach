@@ -31,6 +31,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -742,6 +743,66 @@ def probe_outputs(
     return [], "none"
 
 
+def reload_running_gefach() -> bool:
+    """Send SIGHUP to a running gefach compositor belonging to the current user."""
+    pid_env = os.environ.get("GEFACH_PID", "").strip()
+    if pid_env:
+        try:
+            pid = int(pid_env)
+            if pid > 0:
+                os.kill(pid, signal.SIGHUP)
+                return True
+        except (ValueError, OSError):
+            pass
+
+    if not os.environ.get("WAYLAND_DISPLAY"):
+        return False
+
+    uid = os.getuid()
+    pids: list[int] = []
+    if shutil.which("pgrep"):
+        res = subprocess.run(
+            ["pgrep", "-u", str(uid), "-x", "gefach"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode == 0:
+            for line in res.stdout.splitlines():
+                try:
+                    pid = int(line.strip())
+                    if pid > 0:
+                        pids.append(pid)
+                except ValueError:
+                    pass
+    else:
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            try:
+                comm = Path(f"/proc/{entry}/comm").read_text(encoding="utf-8").strip()
+                if comm != "gefach":
+                    continue
+                status_text = Path(f"/proc/{entry}/status").read_text(encoding="utf-8")
+                uid_line = next(
+                    (ln for ln in status_text.splitlines() if ln.startswith("Uid:")), ""
+                )
+                parts = uid_line.split()
+                if len(parts) >= 2 and int(parts[1]) == uid:
+                    pids.append(int(entry))
+            except (OSError, ValueError):
+                continue
+
+    reloaded = False
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGHUP)
+            reloaded = True
+        except OSError:
+            pass
+    return reloaded
+
+
 def build_wlr_randr_command(outputs: list[OutputInfo]) -> list[str]:
     cmd = ["wlr-randr"]
     for o in outputs:
@@ -826,6 +887,11 @@ def main() -> int:
         "--dry-run",
         action="store_true",
         help="Print generated XML and wlr-randr command without applying or writing files.",
+    )
+    parser.add_argument(
+        "--no-reload",
+        action="store_true",
+        help="Do not send SIGHUP to reload a running gefach compositor after writing rc.xml.",
     )
     parser.add_argument(
         "--wlr-randr-json-file",
@@ -930,6 +996,9 @@ def main() -> int:
             sw = switch_key if switch_key is not None else "later"
             parts_msg.append(f"layouts=[{codes}] switch={sw}")
         print(f"gefach-auto-outputs: saved {', '.join(parts_msg)} to {rc_path}")
+        if not args.no_reload and rc_path.resolve() == default_rc_xml_path().resolve():
+            if reload_running_gefach():
+                print("gefach-auto-outputs: reloaded running gefach (SIGHUP)")
 
     return 0
 

@@ -462,9 +462,13 @@ fn handle_pending_output_reconfig(data: &mut UdevData) {
                 let drm_mode = surf.drm_modes[mi];
                 let w = drm_mode.size().0 as i32;
                 let h = drm_mode.size().1 as i32;
+                if drm_mode == surf.current_mode && w == surf.width && h == surf.height {
+                    continue;
+                }
                 if let Ok((new_gbm, new_egl)) =
                     create_gbm_and_egl_surface(&gpu.gbm, &gpu.egl, w as u32, h as u32)
                 {
+                    let _ = gpu.egl.make_current(new_egl);
                     if let Some(fb) = surf.pending_front.take() {
                         let _ = gpu.card.destroy_framebuffer(fb.fb);
                     }
