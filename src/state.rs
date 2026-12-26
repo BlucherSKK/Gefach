@@ -733,6 +733,8 @@ impl GefachState {
                             cursor.x.round() as i32 - nat.size.w / 2,
                             cursor.y.round() as i32,
                         ));
+                        mv.start_cursor = cursor;
+                        self.views[idx].location = mv.start_location;
                     }
                     self.views[idx].mark_ssd_dirty();
                 } else if !is_max {
@@ -1181,7 +1183,25 @@ impl GefachState {
             }
             Action::Resize => {
                 if let Some(id) = vid {
-                    let edge = if let Some(v) = self.views.iter().find(|v| v.id == id) {
+                    let edge = if let Some((hit_vid, SsdPart::Border(e))) =
+                        self.view_under(self.cursor_pos)
+                    {
+                        if hit_vid == id && e != ResizeEdge::None {
+                            e
+                        } else if let Some(v) = self.views.iter().find(|v| v.id == id) {
+                            let g = v.client_geometry();
+                            let cx = g.loc.x as f64 + g.size.w as f64 * 0.5;
+                            let cy = g.loc.y as f64 + g.size.h as f64 * 0.5;
+                            match (self.cursor_pos.x < cx, self.cursor_pos.y < cy) {
+                                (true, true) => ResizeEdge::TopLeft,
+                                (false, true) => ResizeEdge::TopRight,
+                                (true, false) => ResizeEdge::BottomLeft,
+                                (false, false) => ResizeEdge::BottomRight,
+                            }
+                        } else {
+                            ResizeEdge::BottomRight
+                        }
+                    } else if let Some(v) = self.views.iter().find(|v| v.id == id) {
                         let g = v.client_geometry();
                         let cx = g.loc.x as f64 + g.size.w as f64 * 0.5;
                         let cy = g.loc.y as f64 + g.size.h as f64 * 0.5;

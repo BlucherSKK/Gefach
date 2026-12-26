@@ -26,7 +26,7 @@ use crate::config::mousebind::{MouseAction, MouseButton, MouseContext};
 use crate::menu::MenuItem;
 use crate::state::{GefachState, PendingButtonPress};
 use crate::types::{Logical, Point, next_serial};
-use crate::view::ssd::SsdPart;
+use crate::view::ssd::{ResizeEdge, SsdPart};
 use crate::wayland::seat::KeyFilterResult;
 
 /// Keyboard key state.
@@ -415,14 +415,23 @@ fn handle_pointer_motion(state: &mut GefachState, pos: Point<f64, Logical>, time
             let dy = pos.y - press.press_pos.y;
             if dx * dx + dy * dy >= 16.0 {
                 press.drag_started = true;
-                let (btn, mods, ctx, vid) =
-                    (press.button, press.modifiers, press.context, press.view_id);
+                let (btn, mods, ctx, vid, press_pos) =
+                    (press.button, press.modifiers, press.context, press.view_id, press.press_pos);
                 if let Some(mb) = find_matching_mousebinds(state, ctx, btn, mods, MouseAction::Drag)
                 {
                     let actions = mb.actions.clone();
                     state.pending_press = None;
                     for act in actions {
                         state.execute_action(&act, vid);
+                    }
+                    if let Some(ref mut mv) = state.interactive_move {
+                        mv.start_cursor = press_pos;
+                    }
+                    if let Some(ref mut rz) = state.interactive_resize {
+                        rz.start_cursor = press_pos;
+                    }
+                    if state.interactive_move.is_some() || state.interactive_resize.is_some() {
+                        state.update_interactive_grab(pos);
                     }
                     return;
                 }
@@ -581,8 +590,24 @@ fn handle_pointer_button(
         for act in actions {
             state.execute_action(&act, target_view_id);
         }
-        if !is_client {
-            return;
+    }
+
+    if state.interactive_move.is_some()
+        || state.interactive_resize.is_some()
+        || state.open_menu.is_some()
+    {
+        return;
+    }
+
+    if let Some(vid) = target_view_id {
+        if let Some(SsdPart::Border(edge)) = part {
+            if mouse_btn == MouseButton::Left
+                && mods.normalized().is_empty()
+                && edge != ResizeEdge::None
+            {
+                state.start_resize(vid, edge);
+                return;
+            }
         }
     }
 
@@ -596,12 +621,21 @@ fn handle_pointer_button(
         drag_started: false,
     });
 
-    if let Some(vid) = target_view_id {
-        if matches!(part, Some(SsdPart::Title | SsdPart::Titlebar | SsdPart::Border(_))) {
-            state.raise_view(vid);
-            state.focus_view(Some(vid));
+    if !is_client {
+        if let Some(vid) = target_view_id {
+            if matches!(part, Some(SsdPart::Title | SsdPart::Titlebar | SsdPart::Border(_))) {
+                state.raise_view(vid);
+                state.focus_view(Some(vid));
+            }
             return;
         }
+    }
+
+    if is_client
+        && !mods.normalized().is_empty()
+        && find_matching_mousebinds(state, ctx, mouse_btn, mods, MouseAction::Drag).is_some()
+    {
+        return;
     }
 
     if is_client || target_view_id.is_none() {
