@@ -1,0 +1,93 @@
+<gefach_config>
+  <core>
+    <decoration>server</decoration>
+    <gap>0</gap>
+    <autoEnableOutputs>yes</autoEnableOutputs>
+    <primarySelection>yes</primarySelection>
+  </core>
+
+  <environment>
+    <var name="XCURSOR_THEME" value="Adwaita" />
+    <var name="XCURSOR_SIZE" value="24" />
+    <var name="MOZ_ENABLE_WAYLAND" value="1" />
+    <var name="LIBGL_ALWAYS_SOFTWARE" value="1" />
+    <var name="WLR_NO_HARDWARE_CURSORS" value="1" />
+  </environment>
+
+  <autostart>
+    <exec delay="1000">wlr-randr &gt;/tmp/wlr-randr.txt 2&gt;&amp;1 || true</exec>
+    <exec delay="1000">waybar &gt;/tmp/waybar.log 2&gt;&amp;1</exec>
+    <exec delay="1000">gefnag -e bottom -m "Gefach (Rust/Smithay) | Primary: 1280x720@60 | Left: 720x480@75 | Right: 720x360@30 (90deg)" -b "OK"</exec>
+    <exec delay="1000">foot -T "Gefach 3-Monitor Status" sh -c 'echo "=== Gefach (Rust/Smithay, pure-Rust XKB) ==="; echo; wlr-randr 2&gt;&amp;1; echo; exec sh'</exec>
+  </autostart>
+
+  <placement>
+    <policy>center</policy>
+  </placement>
+
+  <theme>
+    <cornerRadius>6</cornerRadius>
+    <keepBorder>yes</keepBorder>
+    <maximizedDecoration>titlebar</maximizedDecoration>
+    <titlebar>
+      <layout>icon:iconify,max,close</layout>
+      <showTitle>yes</showTitle>
+    </titlebar>
+    <font place="ActiveWindow">
+      <name>DejaVu Sans</name>
+      <size>10</size>
+    </font>
+    <font place="InactiveWindow">
+      <name>DejaVu Sans</name>
+      <size>10</size>
+    </font>
+    <font place="MenuItem">
+      <name>DejaVu Sans</name>
+      <size>10</size>
+    </font>
+    <font place="OnScreenDisplay">
+      <name>DejaVu Sans</name>
+      <size>10</size>
+    </font>
+  </theme>
+
+  <desktops number="4" popupTime="1000" prefix="Workspace" />
+
+  <!--
+    3-Monitor layout:
+      Left:    Virtual-2  720x480@75Hz  at (0, 120)    normal
+      Primary: Virtual-1 1280x720@60Hz  at (720, 0)    normal (primary)
+      Right:   Virtual-3  720x360@30Hz  at (2000, 0)   rotated 90° (vertical 360x720 logical)
+  -->
+  <outputs>
+    <output name="Virtual-1" mode="1280x720@60" pos="720,0" transform="normal" scale="1" primary="yes" />
+    <output name="Virtual-2" mode="720x480@75" pos="0,120" transform="normal" scale="1" />
+    <output name="Virtual-3" mode="720x360@30" pos="2000,0" transform="90" scale="1" />
+  </outputs>
+
+  <keyboard>
+    <default />
+    <layouts>
+      <layout code="us" short="US" name="English (US)" />
+      <layout code="ru" short="RU" name="Russian" />
+    </layouts>
+    <keybind key="A-Shift">
+      <action name="NextLayout" />
+    </keybind>
+    <keybind key="W-Return">
+      <action name="Execute" command="foot" />
+    </keybind>
+    <keybind key="C-A-q">
+      <action name="Exit" />
+    </keybind>
+  </keyboard>
+
+  <mouse>
+    <default />
+    <context name="Root">
+      <mousebind button="Right" action="Click">
+        <action name="ShowMenu" menu="root-menu" />
+      </mousebind>
+    </context>
+  </mouse>
+</gefach_config>

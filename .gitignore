@@ -1,0 +1,13 @@
+/target
+/target-debian
+/isolated_test/.cache
+/isolated_test/.runtime
+*.qcow2
+*.iso
+__pycache__/
+*.pyc
+*.swp
+*~
+.DS_Store
+.git*
+!.git*/

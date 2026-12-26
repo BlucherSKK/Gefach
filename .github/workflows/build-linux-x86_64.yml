@@ -1,0 +1,192 @@
+name: Build & Release Linux x86_64
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag & version (e.g. v0.1.0 or 0.1.0)"
+        required: true
+        type: string
+      prerelease:
+        description: "Mark GitHub Release as pre-release"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-linux-x86_64:
+    name: Build, Test & Release (x86_64-unknown-linux-gnu)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Prepare version from tag
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          TAG="${INPUT_TAG//[[:space:]]/}"
+          if [[ -z "${TAG}" || ! "${TAG}" =~ ^[A-Za-z0-9._+-]+$ ]]; then
+            echo "ERROR: Invalid tag '${INPUT_TAG}'. Allowed characters: A-Z a-z 0-9 . _ + -" >&2
+            exit 1
+          fi
+          VERSION="${TAG#v}"
+          echo "Release tag: ${TAG}"
+          echo "Version: ${VERSION}"
+          {
+            echo "TAG=${TAG}"
+            echo "VERSION=${VERSION}"
+            echo "GEFACH_VERSION=${VERSION}"
+          } >> "${GITHUB_ENV}"
+
+          if [[ "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.+][0-9A-Za-z.-]+)?$ ]]; then
+            python3 - "${VERSION}" <<'PY'
+          import re, sys
+
+          ver = sys.argv[1]
+
+          with open("Cargo.toml", "r", encoding="utf-8") as f:
+              toml = f.read()
+          toml_new, n = re.subn(
+              r'(?m)^(\s*name\s*=\s*"gefach"\s*\nversion\s*=\s*")[^"]+(")',
+              rf'\g<1>{ver}\g<2>',
+              toml,
+              count=1,
+          )
+          assert n == 1, "Failed to update gefach version in Cargo.toml"
+          with open("Cargo.toml", "w", encoding="utf-8") as f:
+              f.write(toml_new)
+
+          with open("Cargo.lock", "r", encoding="utf-8") as f:
+              lock = f.read()
+          lock_new, n = re.subn(
+              r'(?m)^(\[\[package\]\]\nname\s*=\s*"gefach"\nversion\s*=\s*")[^"]+(")',
+              rf'\g<1>{ver}\g<2>',
+              lock,
+              count=1,
+          )
+          assert n == 1, "Failed to update gefach version in Cargo.lock"
+          with open("Cargo.lock", "w", encoding="utf-8") as f:
+              f.write(lock_new)
+          print(f"Updated Cargo.toml and Cargo.lock to version {ver}")
+          PY
+          else
+            echo "NOTE: '${VERSION}' is not strict SemVer; keeping Cargo.toml version and overriding binary version via GEFACH_VERSION=${VERSION}."
+          fi
+
+      - name: Install Linux build dependencies (no libxkbcommon-dev)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libudev-dev \
+            libinput-dev \
+            libseat-dev \
+            libgbm-dev \
+            libdrm-dev \
+            libwayland-dev \
+            libpixman-1-dev \
+            libegl-dev \
+            libgles-dev \
+            libclang-dev
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+          components: rustfmt
+
+      - name: Check formatting
+        run: |
+          cargo fmt -- --check
+          cargo fmt --manifest-path crates/xkbcommon/Cargo.toml -- --check
+
+      - name: Cache Cargo registry and build output
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run tests
+        run: cargo test --locked --target x86_64-unknown-linux-gnu
+
+      - name: Build release binaries
+        run: cargo build --release --locked --target x86_64-unknown-linux-gnu --bins
+
+      - name: Verify version and zero libxkbcommon linkage
+        run: |
+          set -euo pipefail
+          BIN="target/x86_64-unknown-linux-gnu/release/gefach"
+          OUT_VER="$("${BIN}" --version)"
+          echo "Binary version: ${OUT_VER}"
+          echo "${OUT_VER}" | grep -Fq "${VERSION}"
+          echo "=== ldd gefach ==="
+          ldd "${BIN}"
+          echo "=== ldd gefnag ==="
+          ldd target/x86_64-unknown-linux-gnu/release/gefnag
+          ! ldd "${BIN}" | grep -i xkb
+          ! ldd target/x86_64-unknown-linux-gnu/release/gefnag | grep -i xkb
+
+      - name: Package release archive
+        run: |
+          set -euo pipefail
+          PKG="gefach-${TAG}-linux-x86_64"
+          STAGE="dist/${PKG}"
+          mkdir -p \
+            "${STAGE}/bin" \
+            "${STAGE}/share/wayland-sessions" \
+            "${STAGE}/share/xdg-desktop-portal" \
+            "${STAGE}/lib/systemd/user" \
+            "${STAGE}/share/icons/hicolor/scalable/apps" \
+            "${STAGE}/share/pixmaps"
+
+          install -m 0755 target/x86_64-unknown-linux-gnu/release/gefach "${STAGE}/bin/gefach"
+          install -m 0755 target/x86_64-unknown-linux-gnu/release/gefnag "${STAGE}/bin/gefnag"
+          install -m 0755 clients/gefach-sensible-terminal "${STAGE}/bin/gefach-sensible-terminal"
+
+          install -m 0644 data/gefach.desktop "${STAGE}/share/wayland-sessions/gefach.desktop"
+          install -m 0644 data/gefach-portals.conf "${STAGE}/share/xdg-desktop-portal/gefach-portals.conf"
+          install -m 0644 data/gefach-session.target "${STAGE}/lib/systemd/user/gefach-session.target"
+          install -m 0644 data/gefach.svg "${STAGE}/share/icons/hicolor/scalable/apps/gefach.svg"
+          install -m 0644 data/gefach-symbolic.svg "${STAGE}/share/icons/hicolor/scalable/apps/gefach-symbolic.svg"
+          install -m 0644 data/gefach-logo.png "${STAGE}/share/pixmaps/gefach-logo.png"
+          install -m 0644 README.md "${STAGE}/README.md"
+          install -m 0644 README.ru.md "${STAGE}/README.ru.md"
+          install -m 0644 README.de.md "${STAGE}/README.de.md"
+          install -m 0644 LICENSE "${STAGE}/LICENSE"
+
+          tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
+          (cd dist && sha256sum "${PKG}.tar.gz" > "${PKG}.tar.gz.sha256")
+          ls -lh dist/
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: gefach-${{ env.TAG }}-linux-x86_64
+          path: |
+            dist/gefach-${{ env.TAG }}-linux-x86_64.tar.gz
+            dist/gefach-${{ env.TAG }}-linux-x86_64.tar.gz.sha256
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IS_PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          EXTRA_ARGS=()
+          if [[ "${IS_PRERELEASE}" == "true" ]]; then
+            EXTRA_ARGS+=(--prerelease)
+          fi
+          gh release create "${TAG}" \
+            "dist/gefach-${TAG}-linux-x86_64.tar.gz" \
+            "dist/gefach-${TAG}-linux-x86_64.tar.gz.sha256" \
+            --target "${{ github.sha }}" \
+            --title "Gefach ${TAG}" \
+            --generate-notes \
+            "${EXTRA_ARGS[@]}"

@@ -1,0 +1,72 @@
+[package]
+name = "gefach"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+authors = ["BlucherSKK <rus.bondarenko2007@gmail.com>"]
+license = "GPL-3.0-only"
+repository = "https://github.com/BlucherSKK/Gefach"
+description = "Gefach — lightweight pure-Rust Wayland stacking compositor powered by Smithay"
+
+[lib]
+name = "gefach"
+path = "src/lib.rs"
+
+[[bin]]
+name = "gefach"
+path = "src/main.rs"
+
+[[bin]]
+name = "gefnag"
+path = "src/bin/gefnag.rs"
+
+[dependencies]
+smithay = { version = "0.7.1", default-features = false, features = [
+    "backend_drm",
+    "backend_egl",
+    "backend_gbm",
+    "backend_libinput",
+    "backend_session_libseat",
+    "backend_udev",
+    "backend_winit",
+    "desktop",
+    "renderer_glow",
+    "renderer_pixman",
+    "renderer_multi",
+    "wayland_frontend",
+    "use_system_lib",
+] }
+calloop = { version = "0.14", features = ["signals"] }
+wayland-server = "0.31"
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["server", "client", "staging", "unstable"] }
+wayland-protocols-wlr = { version = "0.3", features = ["server", "client"] }
+wayland-protocols-misc = { version = "0.3", features = ["server"] }
+roxmltree = "0.21"
+tiny-skia = "0.11"
+ab_glyph = "0.2"
+fontdb = "0.23"
+xcursor = "0.3"
+clap = { version = "4", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+input = "0.9"
+drm = "0.14"
+gbm = "0.18"
+libc = "0.2"
+bitflags = "2"
+thiserror = "2"
+anyhow = "1"
+tempfile = "3"
+rustix = { version = "1", features = ["event", "fs", "mm", "process", "shm", "time"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[patch.crates-io]
+xkbcommon = { path = "crates/xkbcommon" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+opt-level = 2

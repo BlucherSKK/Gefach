@@ -1,0 +1,11 @@
+# Gefach default theme override example (~/.config/gefach/themerc-override)
+border.width: 1
+padding.height: 4
+window.button.height: 26
+
+window.active.title.bg.color: #2e3440
+window.inactive.title.bg.color: #242933
+window.active.label.text.color: #eceff4
+window.inactive.label.text.color: #9aa5b1
+window.active.border.color: #5e81ac
+window.inactive.border.color: #3b4252

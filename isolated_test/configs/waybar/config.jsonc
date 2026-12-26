@@ -1,0 +1,16 @@
+{
+  "layer": "top",
+  "position": "top",
+  "output": "Virtual-1",
+  "height": 30,
+  "modules-left": [],
+  "modules-center": [],
+  "modules-right": ["custom/layout"],
+  "custom/layout": {
+    "exec": "socat -u \"UNIX-CONNECT:${GEFACH_LAYOUT_SOCKET:-$XDG_RUNTIME_DIR/gefach-layout.sock}\" -",
+    "return-type": "json",
+    "format": "{}",
+    "tooltip": true,
+    "on-click": "printf 'next\\n' | socat - \"UNIX-CONNECT:${GEFACH_LAYOUT_SOCKET:-$XDG_RUNTIME_DIR/gefach-layout.sock}\""
+  }
+}

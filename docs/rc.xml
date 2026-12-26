@@ -1,0 +1,62 @@
+<gefach_config>
+  <core>
+    <decoration>server</decoration>
+    <gap>0</gap>
+    <autoEnableOutputs>yes</autoEnableOutputs>
+    <primarySelection>yes</primarySelection>
+  </core>
+
+  <environment>
+    <var name="XCURSOR_THEME" value="Adwaita" />
+    <var name="XCURSOR_SIZE" value="24" />
+    <var name="MOZ_ENABLE_WAYLAND" value="1" />
+  </environment>
+
+  <autostart>
+    <exec>waybar</exec>
+  </autostart>
+
+  <placement>
+    <policy>cascade</policy>
+  </placement>
+
+  <theme>
+    <cornerRadius>8</cornerRadius>
+    <keepBorder>yes</keepBorder>
+    <titlebar>
+      <layout>icon:iconify,max,close</layout>
+      <showTitle>yes</showTitle>
+    </titlebar>
+  </theme>
+
+  <desktops number="4" popupTime="1000" prefix="Workspace" />
+
+  <!-- Optional declarative output setup:
+  <outputs>
+    <output name="DP-1" mode="1920x1080@144" pos="0,0" transform="normal" scale="1" primary="yes" />
+  </outputs>
+  -->
+
+  <keyboard>
+    <default />
+    <layouts>
+      <layout code="us" short="US" name="English (US)" />
+      <layout code="ru" short="RU" name="Russian" />
+    </layouts>
+    <keybind key="A-Shift">
+      <action name="NextLayout" />
+    </keybind>
+    <keybind key="W-Return">
+      <action name="Execute" command="gefach-sensible-terminal" />
+    </keybind>
+  </keyboard>
+
+  <mouse>
+    <default />
+    <context name="Root">
+      <mousebind button="Right" action="Click">
+        <action name="ShowMenu" menu="root-menu" />
+      </mousebind>
+    </context>
+  </mouse>
+</gefach_config>
