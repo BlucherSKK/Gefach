@@ -720,7 +720,7 @@ def probe_outputs(
                     return parsed, "wlr-randr-json"
             except (ValueError, json.JSONDecodeError) as exc:
                 print(
-                    f"gefach-auto-outputs: failed to parse wlr-randr --json: {exc}",
+                    f"gefach-config-wizard: failed to parse wlr-randr --json: {exc}",
                     file=sys.stderr,
                 )
 
@@ -880,8 +880,16 @@ def main() -> int:
     )
     parser.add_argument(
         "--allow-drm-fallback",
+        dest="allow_drm_fallback",
         action="store_true",
-        help="Fall back to /sys/class/drm/card*-*/modes if wlr-randr is unavailable.",
+        default=True,
+        help="Fall back to /sys/class/drm/card*-*/modes if wlr-randr is unavailable (default: enabled).",
+    )
+    parser.add_argument(
+        "--no-drm-fallback",
+        dest="allow_drm_fallback",
+        action="store_false",
+        help="Disable /sys/class/drm fallback when wlr-randr is unavailable.",
     )
     parser.add_argument(
         "--dry-run",
@@ -943,7 +951,7 @@ def main() -> int:
                 )
             else:
                 print(
-                    "gefach-auto-outputs: no active monitors detected (skipping monitor setup).",
+                    "gefach-config-wizard: no active monitors detected (skipping monitor setup).",
                     file=sys.stderr,
                 )
 
@@ -954,7 +962,7 @@ def main() -> int:
             selected_layouts = prompt_keyboard_layouts()
             switch_key = prompt_switch_shortcut()
     except RuntimeError as exc:
-        print(f"gefach-auto-outputs: {exc}", file=sys.stderr)
+        print(f"gefach-config-wizard: {exc}", file=sys.stderr)
         return 1
 
     if outputs_xml is None and selected_layouts is None:
@@ -974,7 +982,7 @@ def main() -> int:
         res = subprocess.run(apply_cmd, capture_output=True, text=True, check=False)
         if res.returncode != 0:
             print(
-                f"gefach-auto-outputs: warning: wlr-randr apply failed: {res.stderr.strip()}",
+                f"gefach-config-wizard: warning: wlr-randr apply failed: {res.stderr.strip()}",
                 file=sys.stderr,
             )
 
@@ -995,10 +1003,10 @@ def main() -> int:
             codes = ",".join(l.code for l in selected_layouts)
             sw = switch_key if switch_key is not None else "later"
             parts_msg.append(f"layouts=[{codes}] switch={sw}")
-        print(f"gefach-auto-outputs: saved {', '.join(parts_msg)} to {rc_path}")
+        print(f"gefach-config-wizard: saved {', '.join(parts_msg)} to {rc_path}")
         if not args.no_reload and rc_path.resolve() == default_rc_xml_path().resolve():
             if reload_running_gefach():
-                print("gefach-auto-outputs: reloaded running gefach (SIGHUP)")
+                print("gefach-config-wizard: reloaded running gefach (SIGHUP)")
 
     return 0
 

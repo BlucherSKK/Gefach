@@ -35,8 +35,9 @@ Usage: ./install.sh [OPTIONS]
 Options:
   --user-only        Install into ~/.local (unless PREFIX is set) and skip /etc/xdg/gefach
   --force-config     Overwrite existing ~/.config/gefach/{rc.xml,menu.xml,themerc-override} and re-run setup wizard
-  --no-auto-outputs  Skip running interactive gefach-auto-outputs setup wizard
-  --no-setup         Alias for --no-auto-outputs
+  --no-wizard        Skip running interactive gefach-config-wizard setup wizard
+  --no-auto-outputs  Alias for --no-wizard
+  --no-setup         Alias for --no-wizard
   -h, --help         Show this help message
 
 Environment variables:
@@ -55,7 +56,7 @@ while [[ $# -gt 0 ]]; do
       FORCE_CONFIG=1
       shift
       ;;
-    --no-auto-outputs|--no-setup)
+    --no-wizard|--no-auto-outputs|--no-setup)
       NO_AUTO_OUTPUTS=1
       shift
       ;;
@@ -122,9 +123,9 @@ BIN_TERM="$(pick_first \
 }
 
 BIN_AUTO_OUT="$(pick_first \
-  "${SCRIPT_DIR}/bin/gefach-auto-outputs" \
-  "${SCRIPT_DIR}/clients/gefach-auto-outputs")" || {
-  echo "ERROR: gefach-auto-outputs script not found." >&2
+  "${SCRIPT_DIR}/bin/gefach-config-wizard" \
+  "${SCRIPT_DIR}/clients/gefach-config-wizard")" || {
+  echo "ERROR: gefach-config-wizard script not found." >&2
   exit 1
 }
 
@@ -162,7 +163,7 @@ echo "Installing Gefach into PREFIX=${PREFIX}..."
 install -Dm755 "${BIN_GEFACH}" "${PREFIX}/bin/gefach"
 install -Dm755 "${BIN_GEFNAG}" "${PREFIX}/bin/gefnag"
 install -Dm755 "${BIN_TERM}" "${PREFIX}/bin/gefach-sensible-terminal"
-install -Dm755 "${BIN_AUTO_OUT}" "${PREFIX}/bin/gefach-auto-outputs"
+install -Dm755 "${BIN_AUTO_OUT}" "${PREFIX}/bin/gefach-config-wizard"
 
 install -Dm644 "${DATA_DESKTOP}" "${PREFIX}/share/wayland-sessions/gefach.desktop"
 install -Dm644 "${DATA_PORTALS}" "${PREFIX}/share/xdg-desktop-portal/gefach-portals.conf"
@@ -235,13 +236,13 @@ else
     if [[ "${EUID}" -eq 0 && -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]]; then
       if command -v sudo >/dev/null 2>&1; then
         sudo -u "${TARGET_USER}" --preserve-env=WAYLAND_DISPLAY,XDG_RUNTIME_DIR \
-          "${PREFIX}/bin/gefach-auto-outputs" "${AUTO_ARGS[@]}" || true
+          "${PREFIX}/bin/gefach-config-wizard" "${AUTO_ARGS[@]}" || true
       else
-        "${PREFIX}/bin/gefach-auto-outputs" "${AUTO_ARGS[@]}" || true
+        "${PREFIX}/bin/gefach-config-wizard" "${AUTO_ARGS[@]}" || true
         chown "${TARGET_USER}:${TARGET_GROUP}" "${USER_CFG_DIR}/rc.xml"
       fi
     else
-      "${PREFIX}/bin/gefach-auto-outputs" "${AUTO_ARGS[@]}" || true
+      "${PREFIX}/bin/gefach-config-wizard" "${AUTO_ARGS[@]}" || true
     fi
   fi
 fi

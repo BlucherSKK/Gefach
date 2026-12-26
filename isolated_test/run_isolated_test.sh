@@ -118,9 +118,10 @@ copy_artifacts() {
         cp -f "${REPO_ROOT}/clients/gefach-sensible-terminal" "${SHARE_DIR}/bin/gefach-sensible-terminal"
         chmod +x "${SHARE_DIR}/bin/gefach-sensible-terminal"
     fi
-    if [[ -f "${REPO_ROOT}/clients/gefach-auto-outputs" ]]; then
-        cp -f "${REPO_ROOT}/clients/gefach-auto-outputs" "${SHARE_DIR}/bin/gefach-auto-outputs"
-        chmod +x "${SHARE_DIR}/bin/gefach-auto-outputs"
+    if [[ -f "${REPO_ROOT}/clients/gefach-config-wizard" ]]; then
+        rm -f "${SHARE_DIR}/bin/gefach-auto-outputs"
+        cp -f "${REPO_ROOT}/clients/gefach-config-wizard" "${SHARE_DIR}/bin/gefach-config-wizard"
+        chmod +x "${SHARE_DIR}/bin/gefach-config-wizard"
     fi
     cp -rf "${SCRIPT_DIR}/configs/." "${SHARE_DIR}/configs/"
     mkdir -p "${SHARE_DIR}/edid"
@@ -257,9 +258,10 @@ write_files:
               sudo cp -f /mnt/gefach-host/bin/gefach-sensible-terminal /usr/local/bin/gefach-sensible-terminal
               sudo chmod +x /usr/local/bin/gefach-sensible-terminal
           fi
-          if [ -f /mnt/gefach-host/bin/gefach-auto-outputs ]; then
-              sudo cp -f /mnt/gefach-host/bin/gefach-auto-outputs /usr/local/bin/gefach-auto-outputs
-              sudo chmod +x /usr/local/bin/gefach-auto-outputs
+          if [ -f /mnt/gefach-host/bin/gefach-config-wizard ]; then
+              sudo rm -f /usr/local/bin/gefach-auto-outputs
+              sudo cp -f /mnt/gefach-host/bin/gefach-config-wizard /usr/local/bin/gefach-config-wizard
+              sudo chmod +x /usr/local/bin/gefach-config-wizard
           fi
           mkdir -p "\$HOME/.config/gefach"
           cp -rf /mnt/gefach-host/configs/. "\$HOME/.config/gefach/"

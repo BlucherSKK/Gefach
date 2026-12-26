@@ -98,15 +98,15 @@ sudo ./install.sh          # или: ./install.sh --user-only
 ```
 
 Установщик:
-- Устанавливает `gefach`, `gefnag`, `gefach-sensible-terminal`, `gefach-auto-outputs`, файлы сессии/портала/systemd и иконки.
+- Устанавливает `gefach`, `gefnag`, `gefach-sensible-terminal`, `gefach-config-wizard`, файлы сессии/портала/systemd и иконки.
 - Кладёт системные дефолтные конфиги в `/etc/xdg/gefach/` и копирует `rc.xml`, `menu.xml`, `themerc-override` в `~/.config/gefach/` при первой установке. При обновлении (если в `~/.config/gefach/` уже есть конфиги) автогенерация и опросник автоматически пропускаются, чтобы не затереть ваши настройки (для перезаписи используйте `--force-config`).
-- На чистой установке запускает интерактивный CLI-мастер в стиле `archinstall` (`gefach-auto-outputs`):
+- На чистой установке запускает интерактивный CLI-мастер в стиле `archinstall` (`gefach-config-wizard`):
   1. Определяет приоритетные разрешения мониторов через `wlr-randr` (или DRM sysfs fallback) и спрашивает номер `primary`-монитора.
   2. Открывает меню выбора раскладок (`+ Add layout`, `- Remove layout`, `Done`) до 4 штук из встроенного списка (`us`, `ru`, `de`, `ua`, `fr`, `es`, `pl`, `gb`, `by`).
   3. Предлагает выбрать кнопку переключения раскладки из популярных вариантов (или **Configure later**).
 - При первом запуске сам `gefach` также автоматически создаёт дефолтный `~/.config/gefach/`, если конфиг отсутствует.
 
-Флаги: `--user-only`, `--force-config`, `--no-auto-outputs`.
+Флаги: `--user-only`, `--force-config`, `--no-wizard`.
 
 ## Сборка и тесты
 

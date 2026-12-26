@@ -98,15 +98,15 @@ sudo ./install.sh          # or: ./install.sh --user-only
 ```
 
 The installer:
-- Installs `gefach`, `gefnag`, `gefach-sensible-terminal`, and `gefach-auto-outputs`, desktop/portal/systemd files, and icons.
+- Installs `gefach`, `gefnag`, `gefach-sensible-terminal`, and `gefach-config-wizard`, desktop/portal/systemd files, and icons.
 - Installs system defaults to `/etc/xdg/gefach/` and copies default `rc.xml`, `menu.xml`, and `themerc-override` into `~/.config/gefach/` on first install. On upgrades (if any user config file already exists), auto-generation and the setup wizard are skipped automatically so your settings are never overwritten (use `--force-config` to override).
-- On fresh installs, runs the interactive archinstall-style `gefach-auto-outputs` wizard:
+- On fresh installs, runs the interactive archinstall-style `gefach-config-wizard` wizard:
   1. Detects preferred monitor resolutions via `wlr-randr` (or DRM sysfs fallback) and asks you to pick the `primary` monitor by number.
   2. Opens a keyboard layout menu (`+ Add layout`, `- Remove layout`, `Done`) with up to 4 built-in layouts (`us`, `ru`, `de`, `ua`, `fr`, `es`, `pl`, `gb`, `by`).
   3. Lets you choose a layout switch shortcut from popular presets (or **Configure later**).
 - On first start, `gefach` also automatically seeds `~/.config/gefach/` if missing.
 
-Options: `--user-only`, `--force-config`, `--no-auto-outputs`.
+Options: `--user-only`, `--force-config`, `--no-wizard`.
 
 ## Build & Test
 

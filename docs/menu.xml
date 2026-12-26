@@ -2,7 +2,7 @@
   <menu id="root-menu">
     <separator label="Gefach" />
     <item label="Terminal">
-      <action name="Execute" command="gefach-sensible-terminal" />
+      <action name="Execute" command="foot" />
     </item>
     <item label="Next Keyboard Layout">
       <action name="NextLayout" />

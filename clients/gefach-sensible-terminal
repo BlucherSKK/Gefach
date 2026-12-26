@@ -17,9 +17,9 @@
 # X11 terminals are at the back of the list in case the script is run
 # without XWayland support
 terminals="\
+	foot \
 	x-terminal-emulator \
 	alacritty \
-	foot \
 	kitty \
 	xfce4-terminal \
 	lxterminal \

@@ -98,15 +98,15 @@ sudo ./install.sh          # oder: ./install.sh --user-only
 ```
 
 Das Installationsskript:
-- Installiert `gefach`, `gefnag`, `gefach-sensible-terminal`, `gefach-auto-outputs`, Desktop-/Portal-/systemd-Dateien und Icons.
+- Installiert `gefach`, `gefnag`, `gefach-sensible-terminal`, `gefach-config-wizard`, Desktop-/Portal-/systemd-Dateien und Icons.
 - Installiert System-Standards nach `/etc/xdg/gefach/` und legt `rc.xml`, `menu.xml` und `themerc-override` bei der Erstinstallation in `~/.config/gefach/` an. Bei Updates (sobald bereits Benutzerkonfigurationen existieren) werden Auto-Generierung und Assistent automatisch übersprungen (mit `--force-config` erzwingbar).
-- Startet bei Neuinstallation den interaktiven Assistenten `gefach-auto-outputs` im `archinstall`-Stil:
+- Startet bei Neuinstallation den interaktiven Assistenten `gefach-config-wizard` im `archinstall`-Stil:
   1. Ermittelt bevorzugte Monitorauflösungen über `wlr-randr` (oder DRM-Sysfs-Fallback) und fragt nach der Nummer des `primary`-Monitors.
   2. Öffnet ein Tastaturlayout-Menü (`+ Add layout`, `- Remove layout`, `Done`) für bis zu 4 Layouts (`us`, `ru`, `de`, `ua`, `fr`, `es`, `pl`, `gb`, `by`).
   3. Lässt dich eine Umschaltkombination aus bekannten Presets wählen (oder **Configure later**).
 - Beim ersten Start legt `gefach` fehlende Benutzerkonfigurationen in `~/.config/gefach/` ebenfalls automatisch an.
 
-Optionen: `--user-only`, `--force-config`, `--no-auto-outputs`.
+Optionen: `--user-only`, `--force-config`, `--no-wizard`.
 
 ## Bauen & Testen
 

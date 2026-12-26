@@ -81,7 +81,7 @@ impl MenuConfig {
                     MenuItem::Action {
                         label: "Terminal".to_string(),
                         actions: vec![Action::Execute {
-                            command: "gefach-sensible-terminal".to_string(),
+                            command: "foot".to_string(),
                         }],
                     },
                     MenuItem::Separator {

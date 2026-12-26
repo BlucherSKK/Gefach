@@ -24,6 +24,7 @@ URL = "https://github.com/BlucherSKK/Gefach"
 LICENSE = "GPL-3.0-only"
 ARCH = ["x86_64"]
 DEPENDS = [
+    "foot",
     "glibc",
     "gcc-libs",
     "libdrm",
@@ -32,6 +33,7 @@ DEPENDS = [
     "python",
     "seatd",
     "systemd-libs",
+    "ttf-dejavu",
     "wayland",
     "wlr-randr",
 ]
@@ -50,7 +52,6 @@ OPTDEPENDS = [
     "waybar: status bar with keyboard layout widget",
     "socat: stream $GEFACH_LAYOUT_SOCKET to waybar",
     "xdg-desktop-portal-wlr: screen sharing and desktop portals",
-    "foot: lightweight Wayland terminal",
 ]
 OPTIONS = ["!lto"]
 OPTIONS_BIN = ["!strip"]
@@ -108,7 +109,7 @@ package() {{
   install -Dm755 "target/release/gefach" "${{pkgdir}}/usr/bin/gefach"
   install -Dm755 "target/release/gefnag" "${{pkgdir}}/usr/bin/gefnag"
   install -Dm755 "clients/gefach-sensible-terminal" "${{pkgdir}}/usr/bin/gefach-sensible-terminal"
-  install -Dm755 "clients/gefach-auto-outputs" "${{pkgdir}}/usr/bin/gefach-auto-outputs"
+  install -Dm755 "clients/gefach-config-wizard" "${{pkgdir}}/usr/bin/gefach-config-wizard"
 
   install -Dm644 "docs/rc.xml" "${{pkgdir}}/etc/xdg/gefach/rc.xml"
   install -Dm644 "docs/menu.xml" "${{pkgdir}}/etc/xdg/gefach/menu.xml"
@@ -159,7 +160,7 @@ package() {{
   install -Dm755 "bin/gefach" "${{pkgdir}}/usr/bin/gefach"
   install -Dm755 "bin/gefnag" "${{pkgdir}}/usr/bin/gefnag"
   install -Dm755 "bin/gefach-sensible-terminal" "${{pkgdir}}/usr/bin/gefach-sensible-terminal"
-  install -Dm755 "bin/gefach-auto-outputs" "${{pkgdir}}/usr/bin/gefach-auto-outputs"
+  install -Dm755 "bin/gefach-config-wizard" "${{pkgdir}}/usr/bin/gefach-config-wizard"
 
   install -Dm644 "etc/xdg/gefach/rc.xml" "${{pkgdir}}/etc/xdg/gefach/rc.xml"
   install -Dm644 "etc/xdg/gefach/menu.xml" "${{pkgdir}}/etc/xdg/gefach/menu.xml"

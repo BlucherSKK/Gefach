@@ -155,7 +155,7 @@ jobs:
           install -m 0755 target/x86_64-unknown-linux-gnu/release/gefach "${STAGE}/bin/gefach"
           install -m 0755 target/x86_64-unknown-linux-gnu/release/gefnag "${STAGE}/bin/gefnag"
           install -m 0755 clients/gefach-sensible-terminal "${STAGE}/bin/gefach-sensible-terminal"
-          install -m 0755 clients/gefach-auto-outputs "${STAGE}/bin/gefach-auto-outputs"
+          install -m 0755 clients/gefach-config-wizard "${STAGE}/bin/gefach-config-wizard"
 
           install -m 0644 docs/rc.xml "${STAGE}/etc/xdg/gefach/rc.xml"
           install -m 0644 docs/menu.xml "${STAGE}/etc/xdg/gefach/menu.xml"

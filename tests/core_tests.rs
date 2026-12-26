@@ -558,7 +558,9 @@ fn ensure_user_config_creates_defaults_without_overwriting() {
     let rc_text = std::fs::read_to_string(&rc_path).unwrap();
     assert!(rc_text.contains("<gefach_config>"));
     let loaded = RcXml::load_from_path(&rc_path);
-    assert!(loaded.autostart.iter().any(|e| e.command == "waybar"));
+    assert!(!loaded.autostart.iter().any(|e| e.command == "waybar"));
+    let menu_text = std::fs::read_to_string(&menu_path).unwrap();
+    assert!(menu_text.contains(r#"command="foot""#));
 
     // Existing user edits must never be overwritten.
     let custom_rc = "<gefach_config><core><gap>9</gap></core></gefach_config>\n";
@@ -709,4 +711,43 @@ fn software_renderer_draws_solid_and_pixel_buffer() {
     assert_eq!(&renderer.pixels[0..4], &[10, 20, 30, 255]);
     let red_off = (2 * 8 + 2) * 4;
     assert_eq!(&renderer.pixels[red_off..red_off + 4], &[0, 0, 255, 255]);
+}
+
+#[test]
+fn font_renderer_builtin_fallback_draws_ascii_and_cyrillic() {
+    use gefach::theme::font::{FontRenderer, Justification};
+    use tiny_skia::Pixmap;
+
+    let font = FontRenderer::without_system_font();
+    assert!(!font.has_font());
+
+    let mut pm_ascii = Pixmap::new(200, 24).unwrap();
+    font.draw_text(
+        &mut pm_ascii,
+        "Gefach Terminal",
+        4.0,
+        0.0,
+        192.0,
+        24.0,
+        12.0,
+        Rgba::rgb(255, 255, 255),
+        Justification::Left,
+    );
+    let ascii_lit = pm_ascii.pixels().iter().filter(|p| p.alpha() > 0).count();
+    assert!(ascii_lit > 40, "expected built-in fallback ASCII pixels, got {ascii_lit}");
+
+    let mut pm_cyr = Pixmap::new(200, 24).unwrap();
+    font.draw_text(
+        &mut pm_cyr,
+        "Привет Ёж",
+        4.0,
+        0.0,
+        192.0,
+        24.0,
+        12.0,
+        Rgba::rgb(255, 255, 255),
+        Justification::Left,
+    );
+    let cyr_lit = pm_cyr.pixels().iter().filter(|p| p.alpha() > 0).count();
+    assert!(cyr_lit > 40, "expected built-in fallback Cyrillic pixels, got {cyr_lit}");
 }
