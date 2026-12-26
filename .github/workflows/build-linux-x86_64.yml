@@ -12,6 +12,11 @@ on:
         required: false
         default: false
         type: boolean
+      publish_aur:
+        description: "Publish updated PKGBUILD/.SRCINFO to AUR (requires AUR_SSH_PRIVATE_KEY secret)"
+        required: false
+        default: true
+        type: boolean
 
 permissions:
   contents: write
@@ -190,3 +195,77 @@ jobs:
             --title "Gefach ${TAG}" \
             --generate-notes \
             "${EXTRA_ARGS[@]}"
+
+      - name: Publish to AUR
+        if: ${{ inputs.publish_aur }}
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+          AUR_USERNAME: ${{ secrets.AUR_USERNAME }}
+          AUR_EMAIL: ${{ secrets.AUR_EMAIL }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${AUR_SSH_PRIVATE_KEY}" ]]; then
+            echo "::notice::Secret AUR_SSH_PRIVATE_KEY is not set — skipping AUR publish. Add it under Settings -> Secrets and variables -> Actions."
+            exit 0
+          fi
+
+          PKGNAME="gefach"
+          PKGVER="${VERSION//-/.}"
+          TARBALL_URL="https://github.com/BlucherSKK/Gefach/archive/refs/tags/${TAG}.tar.gz"
+          TARBALL="/tmp/${PKGNAME}-${TAG}.tar.gz"
+
+          echo "Downloading source tag archive: ${TARBALL_URL}"
+          for attempt in 1 2 3 4 5; do
+            if curl -fsSL -o "${TARBALL}" "${TARBALL_URL}"; then
+              break
+            fi
+            if [[ "${attempt}" -eq 5 ]]; then
+              echo "ERROR: Failed to download ${TARBALL_URL}" >&2
+              exit 1
+            fi
+            sleep 3
+          done
+          SRC_SHA256="$(sha256sum "${TARBALL}" | awk '{print $1}')"
+          echo "Source SHA256: ${SRC_SHA256}"
+
+          mkdir -p "${HOME}/.ssh"
+          chmod 700 "${HOME}/.ssh"
+          printf '%s\n' "${AUR_SSH_PRIVATE_KEY}" > "${HOME}/.ssh/aur_key"
+          chmod 600 "${HOME}/.ssh/aur_key"
+          ssh-keyscan -H aur.archlinux.org >> "${HOME}/.ssh/known_hosts" 2>/dev/null
+
+          export GIT_SSH_COMMAND="ssh -i ${HOME}/.ssh/aur_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
+          AUR_DIR="/tmp/aur-${PKGNAME}"
+          rm -rf "${AUR_DIR}"
+          git clone "ssh://aur@aur.archlinux.org/${PKGNAME}.git" "${AUR_DIR}"
+
+          PKGREL=1
+          if [[ -f "${AUR_DIR}/PKGBUILD" ]]; then
+            OLD_VER="$(sed -n 's/^pkgver=//p' "${AUR_DIR}/PKGBUILD" | head -n1)"
+            OLD_REL="$(sed -n 's/^pkgrel=//p' "${AUR_DIR}/PKGBUILD" | head -n1)"
+            if [[ "${OLD_VER}" == "${PKGVER}" && "${OLD_REL}" =~ ^[0-9]+$ ]]; then
+              PKGREL=$((OLD_REL + 1))
+            fi
+          fi
+
+          python3 packaging/aur/generate_aur.py \
+            --out-dir "${AUR_DIR}" \
+            --pkgname "${PKGNAME}" \
+            --tag "${TAG}" \
+            --pkgver "${PKGVER}" \
+            --pkgrel "${PKGREL}" \
+            --sha256 "${SRC_SHA256}"
+
+          cd "${AUR_DIR}"
+          git checkout -B master
+          git config user.name "${AUR_USERNAME:-BlucherSKK}"
+          git config user.email "${AUR_EMAIL:-rus.bondarenko2007@gmail.com}"
+          git add PKGBUILD .SRCINFO
+          if git diff --cached --quiet; then
+            echo "AUR package ${PKGNAME} is already up to date at ${PKGVER}-${PKGREL}"
+          else
+            git commit -m "Update ${PKGNAME} to ${PKGVER}-${PKGREL}"
+            git push origin master
+            echo "Published ${PKGNAME} ${PKGVER}-${PKGREL} to AUR!"
+          fi
+          rm -f "${HOME}/.ssh/aur_key" "${TARBALL}"
