@@ -19,6 +19,7 @@ import argparse
 import os
 
 PKGDESC = "Lightweight pure-Rust Wayland stacking compositor (custom DRM/GBM/EGL/GLES2 stack, zero libxkbcommon)"
+PKGDESC_BIN = f"{PKGDESC} (prebuilt binary)"
 URL = "https://github.com/BlucherSKK/Gefach"
 LICENSE = "GPL-3.0-only"
 ARCH = ["x86_64"]
@@ -52,6 +53,9 @@ OPTDEPENDS = [
     "foot: lightweight Wayland terminal",
 ]
 OPTIONS = ["!lto"]
+OPTIONS_BIN = ["!strip"]
+PROVIDES_BIN = ["gefach"]
+CONFLICTS_BIN = ["gefach"]
 
 
 def format_bash_array(items):
@@ -129,10 +133,69 @@ package() {{
 """
 
 
-def render_srcinfo(pkgname: str, tag: str, pkgver: str, pkgrel: int, sha256: str) -> str:
+def render_bin_pkgbuild(pkgname: str, tag: str, pkgver: str, pkgrel: int, sha256: str) -> str:
+    return f"""# Maintainer: BlucherSKK <rus.bondarenko2007@gmail.com>
+
+pkgname={pkgname}
+pkgver={pkgver}
+pkgrel={pkgrel}
+_tag={tag}
+pkgdesc='{PKGDESC_BIN}'
+arch={format_bash_array(ARCH)}
+url='{URL}'
+license=('{LICENSE}')
+depends={format_bash_array(DEPENDS)}
+optdepends=(
+""" + "".join(f"  '{opt}'\n" for opt in OPTDEPENDS) + f""")
+provides={format_bash_array(PROVIDES_BIN)}
+conflicts={format_bash_array(CONFLICTS_BIN)}
+options={format_bash_array(OPTIONS_BIN)}
+backup={format_bash_array(BACKUP)}
+source=("gefach-${{_tag}}-linux-x86_64.tar.gz::{URL}/releases/download/${{_tag}}/gefach-${{_tag}}-linux-x86_64.tar.gz")
+sha256sums=('{sha256}')
+
+package() {{
+  cd "gefach-${{_tag}}-linux-x86_64"
+  install -Dm755 "bin/gefach" "${{pkgdir}}/usr/bin/gefach"
+  install -Dm755 "bin/gefnag" "${{pkgdir}}/usr/bin/gefnag"
+  install -Dm755 "bin/gefach-sensible-terminal" "${{pkgdir}}/usr/bin/gefach-sensible-terminal"
+  install -Dm755 "bin/gefach-auto-outputs" "${{pkgdir}}/usr/bin/gefach-auto-outputs"
+
+  install -Dm644 "etc/xdg/gefach/rc.xml" "${{pkgdir}}/etc/xdg/gefach/rc.xml"
+  install -Dm644 "etc/xdg/gefach/menu.xml" "${{pkgdir}}/etc/xdg/gefach/menu.xml"
+  install -Dm644 "etc/xdg/gefach/themerc-override" "${{pkgdir}}/etc/xdg/gefach/themerc-override"
+
+  install -Dm644 "share/wayland-sessions/gefach.desktop" "${{pkgdir}}/usr/share/wayland-sessions/gefach.desktop"
+  install -Dm644 "share/xdg-desktop-portal/gefach-portals.conf" "${{pkgdir}}/usr/share/xdg-desktop-portal/gefach-portals.conf"
+  install -Dm644 "lib/systemd/user/gefach-session.target" "${{pkgdir}}/usr/lib/systemd/user/gefach-session.target"
+  install -Dm644 "share/icons/hicolor/scalable/apps/gefach.svg" "${{pkgdir}}/usr/share/icons/hicolor/scalable/apps/gefach.svg"
+  install -Dm644 "share/icons/hicolor/scalable/apps/gefach-symbolic.svg" "${{pkgdir}}/usr/share/icons/hicolor/scalable/apps/gefach-symbolic.svg"
+  install -Dm644 "share/pixmaps/gefach-logo.png" "${{pkgdir}}/usr/share/pixmaps/gefach-logo.png"
+
+  install -Dm644 "docs/rc.xml" "${{pkgdir}}/usr/share/doc/gefach/examples/rc.xml"
+  install -Dm644 "docs/menu.xml" "${{pkgdir}}/usr/share/doc/gefach/examples/menu.xml"
+  install -Dm644 "docs/themerc" "${{pkgdir}}/usr/share/doc/gefach/examples/themerc"
+
+  install -Dm644 "README.md" "${{pkgdir}}/usr/share/doc/gefach/README.md"
+  install -Dm644 "README.ru.md" "${{pkgdir}}/usr/share/doc/gefach/README.ru.md"
+  install -Dm644 "README.de.md" "${{pkgdir}}/usr/share/doc/gefach/README.de.md"
+  install -Dm644 "LICENSE" "${{pkgdir}}/usr/share/licenses/${{pkgname}}/LICENSE"
+}}
+"""
+
+
+def render_srcinfo(
+    pkgname: str,
+    tag: str,
+    pkgver: str,
+    pkgrel: int,
+    sha256: str,
+    variant: str = "source",
+) -> str:
+    is_bin = variant == "bin"
     lines = [
         f"pkgbase = {pkgname}",
-        f"\tpkgdesc = {PKGDESC}",
+        f"\tpkgdesc = {PKGDESC_BIN if is_bin else PKGDESC}",
         f"\tpkgver = {pkgver}",
         f"\tpkgrel = {pkgrel}",
         f"\turl = {URL}",
@@ -140,17 +203,30 @@ def render_srcinfo(pkgname: str, tag: str, pkgver: str, pkgrel: int, sha256: str
     for a in ARCH:
         lines.append(f"\tarch = {a}")
     lines.append(f"\tlicense = {LICENSE}")
-    for md in MAKEDEPENDS:
-        lines.append(f"\tmakedepends = {md}")
+    if not is_bin:
+        for md in MAKEDEPENDS:
+            lines.append(f"\tmakedepends = {md}")
     for d in DEPENDS:
         lines.append(f"\tdepends = {d}")
     for opt in OPTDEPENDS:
         lines.append(f"\toptdepends = {opt}")
-    for o in OPTIONS:
+    if is_bin:
+        for p in PROVIDES_BIN:
+            lines.append(f"\tprovides = {p}")
+        for c in CONFLICTS_BIN:
+            lines.append(f"\tconflicts = {c}")
+    for o in (OPTIONS_BIN if is_bin else OPTIONS):
         lines.append(f"\toptions = {o}")
     for b in BACKUP:
         lines.append(f"\tbackup = {b}")
-    lines.append(f"\tsource = {pkgname}-{tag}.tar.gz::{URL}/archive/refs/tags/{tag}.tar.gz")
+    if is_bin:
+        lines.append(
+            f"\tsource = gefach-{tag}-linux-x86_64.tar.gz::{URL}/releases/download/{tag}/gefach-{tag}-linux-x86_64.tar.gz"
+        )
+    else:
+        lines.append(
+            f"\tsource = {pkgname}-{tag}.tar.gz::{URL}/archive/refs/tags/{tag}.tar.gz"
+        )
     lines.append(f"\tsha256sums = {sha256}")
     lines.append("")
     lines.append(f"pkgname = {pkgname}")
@@ -165,18 +241,32 @@ def main() -> int:
     parser.add_argument("--pkgrel", required=True, type=int)
     parser.add_argument("--sha256", required=True)
     parser.add_argument("--pkgname", default="gefach")
+    parser.add_argument("--variant", choices=["source", "bin"], default=None)
     args = parser.parse_args()
+
+    variant = args.variant or ("bin" if args.pkgname.endswith("-bin") else "source")
 
     os.makedirs(args.out_dir, exist_ok=True)
     pkgbuild_path = os.path.join(args.out_dir, "PKGBUILD")
     srcinfo_path = os.path.join(args.out_dir, ".SRCINFO")
 
+    pkgbuild_text = (
+        render_bin_pkgbuild(args.pkgname, args.tag, args.pkgver, args.pkgrel, args.sha256)
+        if variant == "bin"
+        else render_pkgbuild(args.pkgname, args.tag, args.pkgver, args.pkgrel, args.sha256)
+    )
     with open(pkgbuild_path, "w", encoding="utf-8") as f:
-        f.write(render_pkgbuild(args.pkgname, args.tag, args.pkgver, args.pkgrel, args.sha256))
+        f.write(pkgbuild_text)
     with open(srcinfo_path, "w", encoding="utf-8") as f:
-        f.write(render_srcinfo(args.pkgname, args.tag, args.pkgver, args.pkgrel, args.sha256))
+        f.write(
+            render_srcinfo(
+                args.pkgname, args.tag, args.pkgver, args.pkgrel, args.sha256, variant=variant
+            )
+        )
 
-    print(f"Generated {pkgbuild_path} and {srcinfo_path} for {args.pkgname} {args.pkgver}-{args.pkgrel}")
+    print(
+        f"Generated {pkgbuild_path} and {srcinfo_path} for {args.pkgname} ({variant}) {args.pkgver}-{args.pkgrel}"
+    )
     return 0
 
 

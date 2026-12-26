@@ -13,7 +13,7 @@ on:
         default: false
         type: boolean
       publish_aur:
-        description: "Publish updated PKGBUILD/.SRCINFO to AUR (requires AUR_SSH_PRIVATE_KEY secret)"
+        description: "Publish updated PKGBUILD/.SRCINFO to AUR for gefach and gefach-bin (requires AUR_SSH_PRIVATE_KEY secret)"
         required: false
         default: true
         type: boolean
@@ -206,7 +206,7 @@ jobs:
             --generate-notes \
             "${EXTRA_ARGS[@]}"
 
-      - name: Publish to AUR
+      - name: Publish to AUR (gefach & gefach-bin)
         if: ${{ inputs.publish_aur }}
         env:
           AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
@@ -219,24 +219,42 @@ jobs:
             exit 0
           fi
 
-          PKGNAME="gefach"
+          REPO_ROOT="$(pwd)"
           PKGVER="${VERSION//-/.}"
-          TARBALL_URL="https://github.com/BlucherSKK/Gefach/archive/refs/tags/${TAG}.tar.gz"
-          TARBALL="/tmp/${PKGNAME}-${TAG}.tar.gz"
+          SRC_TARBALL_URL="https://github.com/BlucherSKK/Gefach/archive/refs/tags/${TAG}.tar.gz"
+          SRC_TARBALL="/tmp/gefach-${TAG}.tar.gz"
+          BIN_ASSET_NAME="gefach-${TAG}-linux-x86_64.tar.gz"
+          BIN_ASSET_URL="https://github.com/BlucherSKK/Gefach/releases/download/${TAG}/${BIN_ASSET_NAME}"
 
-          echo "Downloading source tag archive: ${TARBALL_URL}"
+          trap 'rm -f "${HOME}/.ssh/aur_key" /tmp/gefach-*.tar.gz' EXIT
+
+          echo "Downloading source tag archive: ${SRC_TARBALL_URL}"
           for attempt in 1 2 3 4 5; do
-            if curl -fsSL -o "${TARBALL}" "${TARBALL_URL}"; then
+            if curl -fsSL -o "${SRC_TARBALL}" "${SRC_TARBALL_URL}"; then
               break
             fi
             if [[ "${attempt}" -eq 5 ]]; then
-              echo "ERROR: Failed to download ${TARBALL_URL}" >&2
+              echo "ERROR: Failed to download ${SRC_TARBALL_URL}" >&2
               exit 1
             fi
             sleep 3
           done
-          SRC_SHA256="$(sha256sum "${TARBALL}" | awk '{print $1}')"
+          SRC_SHA256="$(sha256sum "${SRC_TARBALL}" | awk '{print $1}')"
           echo "Source SHA256: ${SRC_SHA256}"
+
+          BIN_SHA256="$(awk '{print $1}' "dist/${BIN_ASSET_NAME}.sha256")"
+          echo "Binary release SHA256: ${BIN_SHA256}"
+          echo "Verifying release asset URL: ${BIN_ASSET_URL}"
+          for attempt in 1 2 3 4 5; do
+            if curl -fsIL "${BIN_ASSET_URL}" >/dev/null; then
+              break
+            fi
+            if [[ "${attempt}" -eq 5 ]]; then
+              echo "ERROR: Release asset not reachable at ${BIN_ASSET_URL}" >&2
+              exit 1
+            fi
+            sleep 3
+          done
 
           mkdir -p "${HOME}/.ssh"
           chmod 700 "${HOME}/.ssh"
@@ -245,37 +263,50 @@ jobs:
           ssh-keyscan -H aur.archlinux.org >> "${HOME}/.ssh/known_hosts" 2>/dev/null
 
           export GIT_SSH_COMMAND="ssh -i ${HOME}/.ssh/aur_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
-          AUR_DIR="/tmp/aur-${PKGNAME}"
-          rm -rf "${AUR_DIR}"
-          git clone "ssh://aur@aur.archlinux.org/${PKGNAME}.git" "${AUR_DIR}"
 
-          PKGREL=1
-          if [[ -f "${AUR_DIR}/PKGBUILD" ]]; then
-            OLD_VER="$(sed -n 's/^pkgver=//p' "${AUR_DIR}/PKGBUILD" | head -n1)"
-            OLD_REL="$(sed -n 's/^pkgrel=//p' "${AUR_DIR}/PKGBUILD" | head -n1)"
-            if [[ "${OLD_VER}" == "${PKGVER}" && "${OLD_REL}" =~ ^[0-9]+$ ]]; then
-              PKGREL=$((OLD_REL + 1))
+          publish_aur_pkg() {
+            local PKGNAME="$1"
+            local VARIANT="$2"
+            local SHA256="$3"
+            local AUR_DIR="/tmp/aur-${PKGNAME}"
+
+            rm -rf "${AUR_DIR}"
+            git clone "ssh://aur@aur.archlinux.org/${PKGNAME}.git" "${AUR_DIR}"
+
+            local PKGREL=1
+            if [[ -f "${AUR_DIR}/PKGBUILD" ]]; then
+              local OLD_VER OLD_REL
+              OLD_VER="$(sed -n 's/^pkgver=//p' "${AUR_DIR}/PKGBUILD" | head -n1)"
+              OLD_REL="$(sed -n 's/^pkgrel=//p' "${AUR_DIR}/PKGBUILD" | head -n1)"
+              if [[ "${OLD_VER}" == "${PKGVER}" && "${OLD_REL}" =~ ^[0-9]+$ ]]; then
+                PKGREL=$((OLD_REL + 1))
+              fi
             fi
-          fi
 
-          python3 packaging/aur/generate_aur.py \
-            --out-dir "${AUR_DIR}" \
-            --pkgname "${PKGNAME}" \
-            --tag "${TAG}" \
-            --pkgver "${PKGVER}" \
-            --pkgrel "${PKGREL}" \
-            --sha256 "${SRC_SHA256}"
+            python3 "${REPO_ROOT}/packaging/aur/generate_aur.py" \
+              --out-dir "${AUR_DIR}" \
+              --pkgname "${PKGNAME}" \
+              --variant "${VARIANT}" \
+              --tag "${TAG}" \
+              --pkgver "${PKGVER}" \
+              --pkgrel "${PKGREL}" \
+              --sha256 "${SHA256}"
 
-          cd "${AUR_DIR}"
-          git checkout -B master
-          git config user.name "${AUR_USERNAME:-BlucherSKK}"
-          git config user.email "${AUR_EMAIL:-rus.bondarenko2007@gmail.com}"
-          git add PKGBUILD .SRCINFO
-          if git diff --cached --quiet; then
-            echo "AUR package ${PKGNAME} is already up to date at ${PKGVER}-${PKGREL}"
-          else
-            git commit -m "Update ${PKGNAME} to ${PKGVER}-${PKGREL}"
-            git push origin master
-            echo "Published ${PKGNAME} ${PKGVER}-${PKGREL} to AUR!"
-          fi
-          rm -f "${HOME}/.ssh/aur_key" "${TARBALL}"
+            (
+              cd "${AUR_DIR}"
+              git checkout -B master
+              git config user.name "${AUR_USERNAME:-BlucherSKK}"
+              git config user.email "${AUR_EMAIL:-rus.bondarenko2007@gmail.com}"
+              git add PKGBUILD .SRCINFO
+              if git diff --cached --quiet; then
+                echo "AUR package ${PKGNAME} is already up to date at ${PKGVER}-${PKGREL}"
+              else
+                git commit -m "Update ${PKGNAME} to ${PKGVER}-${PKGREL}"
+                git push origin master
+                echo "Published ${PKGNAME} ${PKGVER}-${PKGREL} to AUR!"
+              fi
+            )
+          }
+
+          publish_aur_pkg "gefach" "source" "${SRC_SHA256}"
+          publish_aur_pkg "gefach-bin" "bin" "${BIN_SHA256}"
