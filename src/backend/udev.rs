@@ -16,7 +16,9 @@
 //! custom modes, rotated outputs (`Transform::_90`), per-output refresh pacing,
 //! live reconfiguration via `zwlr_output_manager_v1`, and `zwlr_screencopy_manager_v1`.
 
+use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasher, Hasher};
 use std::os::unix::io::AsFd;
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -46,7 +48,9 @@ use tracing::{debug, error, info, warn};
 use wayland_server::Display;
 
 use crate::input::handle_input_event;
-use crate::output::layout::select_best_mode_index;
+use crate::output::layout::{
+    choose_primary_output_index, logical_output_size, select_best_mode_index,
+};
 use crate::output::{OutputModeInfo, OutputState};
 use crate::protocols::screencopy::finish_screencopy;
 use crate::render::{backdrop_color, collect_output_elements};
@@ -190,7 +194,23 @@ fn open_gpu(
     }
     connected.sort_by(|a, b| a.2.cmp(&b.2));
 
-    for (idx, (conn_h, conn_info, name)) in connected.into_iter().enumerate() {
+    struct PreparedConnector {
+        conn_h: connector::Handle,
+        crtc_h: crtc::Handle,
+        name: String,
+        drm_modes: Vec<Mode>,
+        avail_modes: Vec<OutputModeInfo>,
+        selected_drm_mode: Mode,
+        selected_info: OutputModeInfo,
+        transform: Transform,
+        scale: f64,
+        explicit_primary: bool,
+        explicit_pos: Option<Point<i32, smithay::utils::Logical>>,
+        phys_mm: (i32, i32),
+    }
+
+    let mut prepared: Vec<PreparedConnector> = Vec::new();
+    for (conn_h, conn_info, name) in connected {
         // Find a free compatible CRTC
         let mut chosen_crtc = None;
         for &enc_h in conn_info.encoders() {
@@ -275,14 +295,93 @@ fn open_gpu(
         let transform =
             out_cfg.as_ref().map(|c| c.transform.to_smithay()).unwrap_or(Transform::Normal);
         let scale = out_cfg.as_ref().map(|c| c.scale).unwrap_or(1.0);
-        let primary = out_cfg.as_ref().map(|c| c.primary).unwrap_or(idx == 0);
-        let pos = out_cfg
-            .as_ref()
-            .and_then(|c| c.pos)
-            .map(Point::from)
-            .unwrap_or_else(|| Point::from((next_auto_x, 0)));
-
+        let explicit_primary = out_cfg.as_ref().is_some_and(|c| c.primary);
+        let explicit_pos = out_cfg.as_ref().and_then(|c| c.pos).map(Point::from);
         let phys_mm = conn_info.size().map(|(w, h)| (w as i32, h as i32)).unwrap_or((320, 180));
+
+        used_crtcs.insert(crtc_h);
+        prepared.push(PreparedConnector {
+            conn_h,
+            crtc_h,
+            name,
+            drm_modes,
+            avail_modes,
+            selected_drm_mode,
+            selected_info,
+            transform,
+            scale,
+            explicit_primary,
+            explicit_pos,
+            phys_mm,
+        });
+    }
+
+    let resolutions: Vec<(i32, i32)> =
+        prepared.iter().map(|p| (p.selected_info.width, p.selected_info.height)).collect();
+    let explicit_primary_idx = prepared.iter().position(|p| p.explicit_primary);
+    let time_nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let mut hasher = RandomState::new().build_hasher();
+    hasher.write_u128(time_nanos);
+    let random_seed = hasher.finish();
+    let chosen_primary_idx =
+        choose_primary_output_index(&resolutions, explicit_primary_idx, random_seed);
+
+    let mut positions: Vec<Option<Point<i32, smithay::utils::Logical>>> =
+        prepared.iter().map(|p| p.explicit_pos).collect();
+    if let Some(p_idx) = chosen_primary_idx {
+        if positions[p_idx].is_none() {
+            positions[p_idx] = Some(Point::from((0, 0)));
+        }
+        if let Some(p_pos) = positions[p_idx] {
+            let p_sz = logical_output_size(
+                prepared[p_idx].selected_info.width,
+                prepared[p_idx].selected_info.height,
+                prepared[p_idx].transform,
+                prepared[p_idx].scale,
+            );
+            next_auto_x = next_auto_x.max(p_pos.x + p_sz.w);
+        }
+    }
+    for (idx, p) in prepared.iter().enumerate() {
+        let lsz = logical_output_size(
+            p.selected_info.width,
+            p.selected_info.height,
+            p.transform,
+            p.scale,
+        );
+        if let Some(pos) = positions[idx] {
+            next_auto_x = next_auto_x.max(pos.x + lsz.w);
+        }
+    }
+    for (idx, p) in prepared.iter().enumerate() {
+        if positions[idx].is_none() {
+            let lsz = logical_output_size(
+                p.selected_info.width,
+                p.selected_info.height,
+                p.transform,
+                p.scale,
+            );
+            positions[idx] = Some(Point::from((next_auto_x, 0)));
+            next_auto_x += lsz.w;
+        }
+    }
+
+    for (idx, p) in prepared.into_iter().enumerate() {
+        let primary = chosen_primary_idx == Some(idx);
+        let pos = positions[idx].unwrap_or_else(|| Point::from((0, 0)));
+        let PreparedConnector {
+            conn_h,
+            crtc_h,
+            name,
+            drm_modes,
+            avail_modes,
+            selected_drm_mode,
+            selected_info,
+            transform,
+            scale,
+            phys_mm,
+            ..
+        } = p;
 
         let drm_surface = drm
             .create_surface(crtc_h, selected_drm_mode, &[conn_h])
@@ -306,8 +405,6 @@ fn open_gpu(
             primary,
         );
         let output_obj = out_state.output.clone();
-        let logical_size = out_state.logical_geometry().size;
-        next_auto_x = next_auto_x.max(pos.x + logical_size.w);
 
         let output_index = state.outputs.len();
         state.outputs.push(out_state);
@@ -325,7 +422,6 @@ fn open_gpu(
         )
         .map_err(|e| anyhow::anyhow!("DrmCompositor::new failed for {}: {e:?}", name))?;
 
-        used_crtcs.insert(crtc_h);
         let now = Instant::now();
         info!(
             "Configured output {}: {}x{}@{:.2}Hz pos=({},{}) transform={:?} scale={} primary={}",

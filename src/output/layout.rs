@@ -177,3 +177,39 @@ pub fn select_best_mode_index(
     }
     best_idx
 }
+
+/// Choose the primary output index from a slice of `(width, height)` resolutions.
+///
+/// If `explicit_primary` points to a valid index, it always wins.
+/// Otherwise the output with the largest pixel area (`width * height`) is selected.
+/// When multiple outputs tie for the largest area, one is chosen deterministically
+/// from `random_seed` (`tied[random_seed % tied.len()]`).
+pub fn choose_primary_output_index(
+    resolutions: &[(i32, i32)],
+    explicit_primary: Option<usize>,
+    random_seed: u64,
+) -> Option<usize> {
+    if resolutions.is_empty() {
+        return None;
+    }
+    if let Some(idx) = explicit_primary
+        && idx < resolutions.len()
+    {
+        return Some(idx);
+    }
+
+    let max_area =
+        resolutions.iter().map(|&(w, h)| (w.max(0) as i64) * (h.max(0) as i64)).max().unwrap_or(0);
+    let tied: Vec<usize> = resolutions
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &(w, h))| {
+            let area = (w.max(0) as i64) * (h.max(0) as i64);
+            (area == max_area).then_some(i)
+        })
+        .collect();
+    if tied.is_empty() {
+        return Some(0);
+    }
+    Some(tied[(random_seed as usize) % tied.len()])
+}

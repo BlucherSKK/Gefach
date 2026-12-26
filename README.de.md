@@ -88,6 +88,23 @@ Gefach ist inspiriert von **Openbox** — schlank, schnell und über klares XML 
   - `pipewire` + `wireplumber` für Audio; `polkit`-Agent; `waybar` + `socat` für die Layout-Anzeige.
 - **Nicht erforderlich:** `libxkbcommon`, `xkb-data`, `Xorg`/`Xwayland`.
 
+## Installation & Out-of-the-Box-Setup
+
+Führe `./install.sh` entweder aus einem gebauten Repository oder aus einem entpackten Release-Archiv aus:
+
+```bash
+cargo build --release --bins
+sudo ./install.sh          # oder: ./install.sh --user-only
+```
+
+Das Installationsskript:
+- Installiert `gefach`, `gefnag`, `gefach-sensible-terminal`, `gefach-auto-outputs`, Desktop-/Portal-/systemd-Dateien und Icons.
+- Installiert System-Standards nach `/etc/xdg/gefach/` und legt `rc.xml`, `menu.xml` und `themerc-override` in `~/.config/gefach/` an, ohne bestehende Benutzerkonfigurationen zu überschreiben (mit `--force-config` erzwingbar).
+- Startet `gefach-auto-outputs` (über `wlr-randr`), wählt die **bevorzugte (preferred)** Auflösung jedes Monitors, setzt den Monitor mit der **größten Auflösung** (`width * height`) als `primary` (bei Gleichstand **zufällig**), wendet das Layout an und speichert `<outputs>` in `~/.config/gefach/rc.xml`.
+- Beim ersten Start legt `gefach` fehlende Benutzerkonfigurationen in `~/.config/gefach/` ebenfalls automatisch an und nutzt dieselbe Auswahl für den primären Monitor.
+
+Optionen: `--user-only`, `--force-config`, `--no-auto-outputs`.
+
 ## Bauen & Testen
 
 ```bash

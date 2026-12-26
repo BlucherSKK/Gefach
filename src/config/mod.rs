@@ -20,7 +20,10 @@ pub mod rcxml;
 pub mod session;
 pub mod window_rules;
 
+use std::fs;
 use std::path::{Path, PathBuf};
+
+use tracing::{info, warn};
 
 pub use keybind::{Keybind, KeybindTrigger, KeysymSpec, Modifiers, modifier_bit_for_keysym};
 pub use mousebind::{MouseAction, MouseBind, MouseButton, MouseContext};
@@ -35,14 +38,13 @@ pub use session::{
 };
 pub use window_rules::{WindowRule, glob_match};
 
-/// Returns the ordered list of config directories to search (highest priority first).
-pub fn config_dirs(explicit_dir: Option<&Path>, merge_config: bool) -> Vec<PathBuf> {
-    if let Some(dir) = explicit_dir {
-        return vec![dir.to_path_buf()];
-    }
+const DEFAULT_RC_XML: &str = include_str!("../../docs/rc.xml");
+const DEFAULT_MENU_XML: &str = include_str!("../../docs/menu.xml");
+const DEFAULT_THEMERC_OVERRIDE: &str = include_str!("../../docs/themerc");
 
-    let mut dirs = Vec::new();
-    let user_dir = std::env::var_os("XDG_CONFIG_HOME")
+/// Resolve the user's primary Gefach configuration directory (`$XDG_CONFIG_HOME/gefach` or `~/.config/gefach`).
+pub fn user_config_dir() -> Option<PathBuf> {
+    std::env::var_os("XDG_CONFIG_HOME")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .or_else(|| {
@@ -50,26 +52,89 @@ pub fn config_dirs(explicit_dir: Option<&Path>, merge_config: bool) -> Vec<PathB
                 .filter(|v| !v.is_empty())
                 .map(|h| PathBuf::from(h).join(".config"))
         })
-        .map(|base| base.join("gefach"));
+        .map(|base| base.join("gefach"))
+}
 
-    if let Some(dir) = user_dir {
+/// Returns the ordered list of config directories to search (highest priority first).
+pub fn config_dirs(explicit_dir: Option<&Path>, _merge_config: bool) -> Vec<PathBuf> {
+    if let Some(dir) = explicit_dir {
+        return vec![dir.to_path_buf()];
+    }
+
+    let mut dirs = Vec::new();
+    if let Some(dir) = user_config_dir() {
         dirs.push(dir);
     }
 
-    if merge_config || dirs.is_empty() {
-        let sys_dirs = std::env::var("XDG_CONFIG_DIRS")
-            .ok()
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| "/etc/xdg".to_string());
-        for d in sys_dirs.split(':').filter(|s| !s.is_empty()) {
-            let candidate = PathBuf::from(d).join("gefach");
-            if !dirs.contains(&candidate) {
-                dirs.push(candidate);
-            }
+    let sys_dirs = std::env::var("XDG_CONFIG_DIRS")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "/etc/xdg".to_string());
+    for d in sys_dirs.split(':').filter(|s| !s.is_empty()) {
+        let candidate = PathBuf::from(d).join("gefach");
+        if !dirs.contains(&candidate) {
+            dirs.push(candidate);
         }
     }
 
     dirs
+}
+
+fn load_default_asset(target_name: &str, example_name: &str, embedded: &str) -> String {
+    let candidates = [
+        PathBuf::from("/etc/xdg/gefach").join(target_name),
+        PathBuf::from("/usr/local/etc/xdg/gefach").join(target_name),
+        PathBuf::from("/usr/share/doc/gefach/examples").join(example_name),
+        PathBuf::from("/usr/local/share/doc/gefach/examples").join(example_name),
+    ];
+    for path in candidates {
+        if let Ok(contents) = fs::read_to_string(&path) {
+            return contents;
+        }
+    }
+    embedded.to_string()
+}
+
+/// Initialize default config files in `dir` when `rc.xml` does not yet exist.
+/// Never overwrites existing user files. Returns `Ok(true)` if any file was created.
+pub fn seed_default_config_dir(dir: &Path) -> std::io::Result<bool> {
+    if dir.join("rc.xml").exists() {
+        return Ok(false);
+    }
+    fs::create_dir_all(dir)?;
+
+    let files = [
+        ("rc.xml", "rc.xml", DEFAULT_RC_XML),
+        ("menu.xml", "menu.xml", DEFAULT_MENU_XML),
+        ("themerc-override", "themerc", DEFAULT_THEMERC_OVERRIDE),
+    ];
+    let mut created_any = false;
+    for (target_name, example_name, embedded) in files {
+        let dest = dir.join(target_name);
+        if dest.exists() {
+            continue;
+        }
+        let contents = load_default_asset(target_name, example_name, embedded);
+        fs::write(&dest, contents)?;
+        created_any = true;
+    }
+    Ok(created_any)
+}
+
+/// Ensure the user's `~/.config/gefach/` directory contains default configs on first run.
+/// Skips silently when `explicit_dir` is provided.
+pub fn ensure_user_config_initialized(explicit_dir: Option<&Path>) {
+    if explicit_dir.is_some() {
+        return;
+    }
+    let Some(dir) = user_config_dir() else {
+        return;
+    };
+    match seed_default_config_dir(&dir) {
+        Ok(true) => info!("Initialized default Gefach config in {}", dir.display()),
+        Ok(false) => {}
+        Err(err) => warn!("Failed to initialize default config in {}: {}", dir.display(), err),
+    }
 }
 
 /// Finds the first existing file matching `filename` across configured directories.

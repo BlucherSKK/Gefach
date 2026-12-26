@@ -53,10 +53,10 @@ use tracing::{debug, info};
 use wayland_protocols_misc::server_decoration::server::org_kde_kwin_server_decoration_manager::Mode as KdeDecoMode;
 
 use crate::actions::Action;
-use crate::config::find_config_file;
 use crate::config::keybind::Modifiers;
 use crate::config::rcxml::{KeyboardLayoutConfig, PlacementPolicy, RcXml};
 use crate::config::session::{apply_environment, spawn_async};
+use crate::config::{ensure_user_config_initialized, find_config_file};
 use crate::cycle::{CycleEntry, CycleState};
 use crate::input::cursor::CursorManager;
 use crate::ipc::{LayoutIpcServer, LayoutSnapshot};
@@ -224,6 +224,9 @@ impl GefachState {
         config_dir: Option<PathBuf>,
         merge_config: bool,
     ) -> Self {
+        if config_file.is_none() {
+            ensure_user_config_initialized(config_dir.as_deref());
+        }
         let rc_path = config_file
             .clone()
             .or_else(|| find_config_file("rc.xml", config_dir.as_deref(), merge_config));

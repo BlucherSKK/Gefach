@@ -1,0 +1,514 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-only
+# Copyright (C) 2026 BlucherSKK <rus.bondarenko2007@gmail.com>
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, version 3 of the License.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+"""Auto-configure Gefach monitor preferred resolutions and primary output via wlr-randr.
+
+Picks each connected monitor's preferred resolution (falling back to the largest
+resolution / highest refresh rate if no preferred mode is marked), sets the monitor
+with the largest pixel area (width * height) as primary (choosing randomly when
+multiple monitors tie), applies the layout with wlr-randr, and persists the
+<outputs> section into ~/.config/gefach/rc.xml.
+"""
+
+from __future__ import annotations
+
+import argparse
+import glob
+import json
+import os
+import random
+import re
+import shutil
+import subprocess
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Optional
+from xml.sax.saxutils import quoteattr
+
+
+@dataclass
+class OutputMode:
+    width: int
+    height: int
+    refresh: float
+    preferred: bool = False
+
+
+@dataclass
+class OutputInfo:
+    name: str
+    mode: OutputMode
+    pos_x: int = 0
+    pos_y: int = 0
+    transform: str = "normal"
+    scale: float = 1.0
+    primary: bool = False
+
+
+def pick_best_mode(modes: list[OutputMode]) -> Optional[OutputMode]:
+    """Select preferred mode, or fallback to largest area then highest refresh."""
+    if not modes:
+        return None
+    preferred = [m for m in modes if m.preferred]
+    pool = preferred if preferred else modes
+    return max(pool, key=lambda m: (m.width * m.height, m.refresh))
+
+
+def parse_wlr_randr_json(raw: str) -> list[OutputInfo]:
+    """Parse `wlr-randr --json` output into connected OutputInfo entries."""
+    data = json.loads(raw)
+    if not isinstance(data, list):
+        raise ValueError("Expected JSON list from wlr-randr --json")
+
+    outputs: list[OutputInfo] = []
+    for entry in data:
+        if not isinstance(entry, dict):
+            continue
+        name = entry.get("name")
+        if not name:
+            continue
+        raw_modes = entry.get("modes") or []
+        modes: list[OutputMode] = []
+        for m in raw_modes:
+            if not isinstance(m, dict):
+                continue
+            try:
+                width = int(m["width"])
+                height = int(m["height"])
+                refresh = float(m.get("refresh", 60.0))
+            except (KeyError, TypeError, ValueError):
+                continue
+            if width <= 0 or height <= 0:
+                continue
+            modes.append(
+                OutputMode(
+                    width=width,
+                    height=height,
+                    refresh=refresh,
+                    preferred=bool(m.get("preferred", False)),
+                )
+            )
+        best = pick_best_mode(modes)
+        if best is None:
+            continue
+        outputs.append(OutputInfo(name=str(name), mode=best))
+    return outputs
+
+
+def parse_wlr_randr_text(raw: str) -> list[OutputInfo]:
+    """Parse plain-text `wlr-randr` output as fallback when --json is unavailable."""
+    outputs: list[OutputInfo] = []
+    current_name: Optional[str] = None
+    current_modes: list[OutputMode] = []
+    in_modes = False
+
+    mode_re = re.compile(r"^\s*(\d+)x(\d+)\s+px,\s*([0-9.]+)\s*Hz(.*)$")
+
+    def flush() -> None:
+        nonlocal current_name, current_modes
+        if current_name:
+            best = pick_best_mode(current_modes)
+            if best is not None:
+                outputs.append(OutputInfo(name=current_name, mode=best))
+        current_name = None
+        current_modes = []
+
+    for line in raw.splitlines():
+        if not line.strip():
+            continue
+        if not line[0].isspace():
+            flush()
+            current_name = line.split()[0]
+            in_modes = False
+            continue
+        stripped = line.strip()
+        if stripped.startswith("Modes:"):
+            in_modes = True
+            continue
+        if in_modes:
+            m = mode_re.match(line)
+            if m:
+                width = int(m.group(1))
+                height = int(m.group(2))
+                refresh = float(m.group(3))
+                flags = m.group(4).lower()
+                if width > 0 and height > 0:
+                    current_modes.append(
+                        OutputMode(
+                            width=width,
+                            height=height,
+                            refresh=refresh,
+                            preferred="preferred" in flags,
+                        )
+                    )
+            elif not stripped.startswith("("):
+                in_modes = False
+
+    flush()
+    return outputs
+
+
+def probe_drm_sysfs() -> list[OutputInfo]:
+    """Fallback probe reading connected DRM connectors from /sys/class/drm."""
+    outputs: list[OutputInfo] = []
+    mode_re = re.compile(r"^(\d+)x(\d+)$")
+    seen_names: set[str] = set()
+
+    for status_path in sorted(glob.glob("/sys/class/drm/card*-*/status")):
+        try:
+            status = Path(status_path).read_text(encoding="utf-8").strip()
+        except OSError:
+            continue
+        if status != "connected":
+            continue
+
+        conn_dir = Path(status_path).parent
+        # Strip leading "cardN-" prefix to match compositor connector names (e.g. DP-1, HDMI-A-1)
+        raw_name = conn_dir.name
+        parts = raw_name.split("-", 1)
+        name = parts[1] if len(parts) == 2 else raw_name
+        if name in seen_names:
+            continue
+
+        modes_path = conn_dir / "modes"
+        try:
+            mode_lines = modes_path.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            continue
+
+        first_mode: Optional[OutputMode] = None
+        for line in mode_lines:
+            m = mode_re.match(line.strip())
+            if m:
+                w, h = int(m.group(1)), int(m.group(2))
+                if w > 0 and h > 0:
+                    # DRM sysfs lists the preferred mode first when available.
+                    first_mode = OutputMode(width=w, height=h, refresh=60.0, preferred=True)
+                    break
+        if first_mode is not None:
+            seen_names.add(name)
+            outputs.append(OutputInfo(name=name, mode=first_mode))
+    return outputs
+
+
+def select_primary_and_layout(
+    outputs: list[OutputInfo],
+    seed: Optional[int] = None,
+) -> list[OutputInfo]:
+    """Choose primary (largest area, random on ties) and lay out outputs left-to-right."""
+    if not outputs:
+        return outputs
+
+    max_area = max(o.mode.width * o.mode.height for o in outputs)
+    tied_indices = [
+        idx for idx, o in enumerate(outputs) if o.mode.width * o.mode.height == max_area
+    ]
+
+    rng = random.Random(seed) if seed is not None else random.SystemRandom()
+    primary_idx = rng.choice(tied_indices)
+
+    for idx, o in enumerate(outputs):
+        o.primary = idx == primary_idx
+
+    # Place primary at (0, 0), remaining outputs sequentially to the right.
+    primary = outputs[primary_idx]
+    primary.pos_x = 0
+    primary.pos_y = 0
+    next_x = primary.mode.width
+
+    for idx, o in enumerate(outputs):
+        if idx == primary_idx:
+            continue
+        o.pos_x = next_x
+        o.pos_y = 0
+        next_x += o.mode.width
+
+    return outputs
+
+
+def format_refresh_xml(refresh: float) -> str:
+    rounded = round(refresh)
+    if abs(refresh - rounded) < 0.05:
+        return str(int(rounded))
+    return f"{refresh:.2f}".rstrip("0").rstrip(".")
+
+
+def format_scale_xml(scale: float) -> str:
+    rounded = round(scale)
+    if abs(scale - rounded) < 0.001:
+        return str(int(rounded))
+    return f"{scale:g}"
+
+
+def render_outputs_xml(outputs: list[OutputInfo]) -> str:
+    lines = ["  <outputs>"]
+    for o in outputs:
+        mode_str = f"{o.mode.width}x{o.mode.height}@{format_refresh_xml(o.mode.refresh)}"
+        pos_str = f"{o.pos_x},{o.pos_y}"
+        primary_attr = ' primary="yes"' if o.primary else ""
+        lines.append(
+            f"    <output name={quoteattr(o.name)} mode={quoteattr(mode_str)}"
+            f" pos={quoteattr(pos_str)} transform={quoteattr(o.transform)}"
+            f" scale={quoteattr(format_scale_xml(o.scale))}{primary_attr} />"
+        )
+    lines.append("  </outputs>")
+    return "\n".join(lines)
+
+
+def has_configured_outputs(xml_text: str) -> bool:
+    """Return True if xml_text has a non-commented <outputs> block containing <output ...>."""
+    no_comments = re.sub(r"<!--.*?-->", "", xml_text, flags=re.DOTALL)
+    for block in re.finditer(r"<outputs\b[^>]*>(.*?)</outputs>", no_comments, flags=re.DOTALL):
+        if re.search(r"<output\b", block.group(1)):
+            return True
+    return False
+
+
+def replace_or_insert_outputs(xml_text: str, outputs_block: str) -> str:
+    """Replace an active <outputs>...</outputs> block or insert one cleanly into rc.xml."""
+    # Split out XML comments so commented example blocks are left untouched.
+    comment_pattern = re.compile(r"(<!--.*?-->)", flags=re.DOTALL)
+    parts = comment_pattern.split(xml_text)
+
+    replaced = False
+    for idx in range(0, len(parts), 2):
+        new_part, n = re.subn(
+            r"[ \t]*<outputs\b[^>]*>.*?</outputs>",
+            outputs_block,
+            parts[idx],
+            count=1,
+            flags=re.DOTALL,
+        )
+        if n:
+            parts[idx] = new_part
+            replaced = True
+            break
+
+    if replaced:
+        return "".join(parts)
+
+    # Insert before <keyboard> if present outside comments.
+    for idx in range(0, len(parts), 2):
+        m = re.search(r"^([ \t]*)<keyboard\b", parts[idx], flags=re.MULTILINE)
+        if m:
+            pos = m.start()
+            parts[idx] = parts[idx][:pos] + outputs_block + "\n\n" + parts[idx][pos:]
+            return "".join(parts)
+
+    # Fallback: insert before closing </gefach_config>.
+    for idx in range(len(parts) - 1 - (len(parts) % 2 == 0), -1, -2):
+        m = re.search(r"</gefach_config>", parts[idx])
+        if m:
+            pos = m.start()
+            prefix = "" if pos == 0 or parts[idx][pos - 1] == "\n" else "\n"
+            parts[idx] = parts[idx][:pos] + prefix + outputs_block + "\n" + parts[idx][pos:]
+            return "".join(parts)
+
+    raise ValueError("Could not find <keyboard> or </gefach_config> in rc.xml")
+
+
+def default_rc_xml_path() -> Path:
+    xdg_config = os.environ.get("XDG_CONFIG_HOME")
+    if xdg_config:
+        return Path(xdg_config) / "gefach" / "rc.xml"
+    return Path.home() / ".config" / "gefach" / "rc.xml"
+
+
+def minimal_rc_xml(outputs_block: str) -> str:
+    return f"<gefach_config>\n{outputs_block}\n</gefach_config>\n"
+
+
+def probe_outputs(
+    wlr_randr_json_file: Optional[str],
+    allow_drm_fallback: bool,
+) -> tuple[list[OutputInfo], str]:
+    """Return (outputs, source_name) where source_name is 'wlr-randr-json', 'wlr-randr', 'file', 'drm', or 'none'."""
+    if wlr_randr_json_file:
+        raw = Path(wlr_randr_json_file).read_text(encoding="utf-8")
+        return parse_wlr_randr_json(raw), "file"
+
+    if shutil.which("wlr-randr"):
+        res = subprocess.run(
+            ["wlr-randr", "--json"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            try:
+                parsed = parse_wlr_randr_json(res.stdout)
+                if parsed:
+                    return parsed, "wlr-randr-json"
+            except (ValueError, json.JSONDecodeError) as exc:
+                print(f"gefach-auto-outputs: failed to parse wlr-randr --json: {exc}", file=sys.stderr)
+
+        res = subprocess.run(
+            ["wlr-randr"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            parsed = parse_wlr_randr_text(res.stdout)
+            if parsed:
+                return parsed, "wlr-randr"
+
+    if allow_drm_fallback:
+        parsed = probe_drm_sysfs()
+        if parsed:
+            return parsed, "drm"
+
+    return [], "none"
+
+
+def build_wlr_randr_command(outputs: list[OutputInfo]) -> list[str]:
+    cmd = ["wlr-randr"]
+    for o in outputs:
+        mode_str = f"{o.mode.width}x{o.mode.height}@{o.mode.refresh:.6f}Hz"
+        cmd.extend(
+            [
+                "--output",
+                o.name,
+                "--on",
+                "--mode",
+                mode_str,
+                "--pos",
+                f"{o.pos_x},{o.pos_y}",
+                "--transform",
+                o.transform,
+                "--scale",
+                format_scale_xml(o.scale),
+            ]
+        )
+    return cmd
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Auto-detect preferred monitor resolutions and primary output via wlr-randr."
+    )
+    apply_group = parser.add_mutually_exclusive_group()
+    apply_group.add_argument(
+        "--apply",
+        dest="apply",
+        action="store_true",
+        default=None,
+        help="Apply layout via wlr-randr (default when wlr-randr succeeds).",
+    )
+    apply_group.add_argument(
+        "--no-apply",
+        dest="apply",
+        action="store_false",
+        help="Do not invoke wlr-randr to apply the detected layout.",
+    )
+    cfg_group = parser.add_mutually_exclusive_group()
+    cfg_group.add_argument(
+        "--write-config",
+        dest="write_config",
+        default=None,
+        metavar="PATH",
+        help="Write <outputs> block to the specified rc.xml (default: ~/.config/gefach/rc.xml).",
+    )
+    cfg_group.add_argument(
+        "--no-write-config",
+        dest="no_write_config",
+        action="store_true",
+        help="Do not modify rc.xml.",
+    )
+    parser.add_argument(
+        "--if-unconfigured",
+        action="store_true",
+        help="Exit without changes if rc.xml already contains an active <outputs>/<output> entry.",
+    )
+    parser.add_argument(
+        "--allow-drm-fallback",
+        action="store_true",
+        help="Fall back to /sys/class/drm/card*-*/modes if wlr-randr is unavailable.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Print detected XML and wlr-randr command without applying or writing files.",
+    )
+    parser.add_argument(
+        "--wlr-randr-json-file",
+        default=None,
+        metavar="PATH",
+        help="Read mock wlr-randr --json data from a file instead of invoking wlr-randr.",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help="Optional PRNG seed for deterministic tie-breaking when resolutions match.",
+    )
+    args = parser.parse_args()
+
+    rc_path: Optional[Path] = None
+    if not args.no_write_config:
+        rc_path = Path(args.write_config) if args.write_config else default_rc_xml_path()
+
+    if args.if_unconfigured and rc_path is not None and rc_path.is_file():
+        try:
+            existing_xml = rc_path.read_text(encoding="utf-8")
+        except OSError:
+            existing_xml = ""
+        if has_configured_outputs(existing_xml):
+            return 0
+
+    outputs, source = probe_outputs(args.wlr_randr_json_file, args.allow_drm_fallback)
+    if not outputs:
+        print(
+            "gefach-auto-outputs: no active monitors detected (is a Wayland session or DRM connector available?).",
+            file=sys.stderr,
+        )
+        return 0
+
+    select_primary_and_layout(outputs, seed=args.seed)
+    outputs_xml = render_outputs_xml(outputs)
+    apply_cmd = build_wlr_randr_command(outputs)
+
+    should_apply = args.apply if args.apply is not None else source in ("wlr-randr-json", "wlr-randr")
+
+    if args.dry_run:
+        print(outputs_xml)
+        if should_apply:
+            print("Command:", " ".join(apply_cmd))
+        return 0
+
+    if should_apply and shutil.which("wlr-randr"):
+        res = subprocess.run(apply_cmd, capture_output=True, text=True, check=False)
+        if res.returncode != 0:
+            print(
+                f"gefach-auto-outputs: warning: wlr-randr apply failed: {res.stderr.strip()}",
+                file=sys.stderr,
+            )
+
+    if rc_path is not None:
+        rc_path.parent.mkdir(parents=True, exist_ok=True)
+        if rc_path.is_file():
+            original = rc_path.read_text(encoding="utf-8")
+            updated = replace_or_insert_outputs(original, outputs_xml)
+        else:
+            updated = minimal_rc_xml(outputs_xml)
+        rc_path.write_text(updated, encoding="utf-8")
+        print(f"gefach-auto-outputs: wrote {len(outputs)} output(s) (source={source}) to {rc_path}")
+
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

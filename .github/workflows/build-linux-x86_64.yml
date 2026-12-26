@@ -144,15 +144,26 @@ jobs:
           STAGE="dist/${PKG}"
           mkdir -p \
             "${STAGE}/bin" \
+            "${STAGE}/etc/xdg/gefach" \
+            "${STAGE}/docs" \
             "${STAGE}/share/wayland-sessions" \
             "${STAGE}/share/xdg-desktop-portal" \
             "${STAGE}/lib/systemd/user" \
             "${STAGE}/share/icons/hicolor/scalable/apps" \
             "${STAGE}/share/pixmaps"
 
+          install -m 0755 install.sh "${STAGE}/install.sh"
           install -m 0755 target/x86_64-unknown-linux-gnu/release/gefach "${STAGE}/bin/gefach"
           install -m 0755 target/x86_64-unknown-linux-gnu/release/gefnag "${STAGE}/bin/gefnag"
           install -m 0755 clients/gefach-sensible-terminal "${STAGE}/bin/gefach-sensible-terminal"
+          install -m 0755 clients/gefach-auto-outputs "${STAGE}/bin/gefach-auto-outputs"
+
+          install -m 0644 docs/rc.xml "${STAGE}/etc/xdg/gefach/rc.xml"
+          install -m 0644 docs/menu.xml "${STAGE}/etc/xdg/gefach/menu.xml"
+          install -m 0644 docs/themerc "${STAGE}/etc/xdg/gefach/themerc-override"
+          install -m 0644 docs/rc.xml "${STAGE}/docs/rc.xml"
+          install -m 0644 docs/menu.xml "${STAGE}/docs/menu.xml"
+          install -m 0644 docs/themerc "${STAGE}/docs/themerc"
 
           install -m 0644 data/gefach.desktop "${STAGE}/share/wayland-sessions/gefach.desktop"
           install -m 0644 data/gefach-portals.conf "${STAGE}/share/xdg-desktop-portal/gefach-portals.conf"

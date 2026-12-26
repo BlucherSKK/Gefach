@@ -24,8 +24,8 @@ use gefach::config::window_rules::glob_match;
 use gefach::ipc::{LayoutCommand, LayoutIpcServer, LayoutSnapshot};
 use gefach::menu::MenuConfig;
 use gefach::output::layout::{
-    clamp_pointer_to_outputs, layout_bounding_box, logical_output_size, output_index_at,
-    select_best_mode_index,
+    choose_primary_output_index, clamp_pointer_to_outputs, layout_bounding_box,
+    logical_output_size, output_index_at, select_best_mode_index,
 };
 use gefach::theme::Theme;
 use gefach::theme::color::Rgba;
@@ -538,4 +538,63 @@ fn rcxml_environment_and_autostart_parsing() {
         std::env::remove_var("GEFACH_TEST_BASE");
         std::env::remove_var("GEFACH_TEST_DERIVED");
     }
+}
+
+#[test]
+fn primary_output_selection_largest_and_random_tie() {
+    assert_eq!(choose_primary_output_index(&[], None, 0), None);
+
+    let mixed = [(1280, 720), (1920, 1080), (720, 480)];
+    assert_eq!(choose_primary_output_index(&mixed, None, 0), Some(1));
+    assert_eq!(choose_primary_output_index(&mixed, None, 42), Some(1));
+    // Explicit primary overrides largest-area selection.
+    assert_eq!(choose_primary_output_index(&mixed, Some(2), 0), Some(2));
+    // Out-of-bounds explicit primary falls back to largest area.
+    assert_eq!(choose_primary_output_index(&mixed, Some(9), 0), Some(1));
+
+    let tied = [(1920, 1080), (1920, 1080)];
+    assert_eq!(choose_primary_output_index(&tied, None, 0), Some(0));
+    assert_eq!(choose_primary_output_index(&tied, None, 1), Some(1));
+
+    let partial_tie = [(1280, 720), (1920, 1080), (1920, 1080)];
+    for seed in 0..8 {
+        let picked = choose_primary_output_index(&partial_tie, None, seed).unwrap();
+        assert!(picked == 1 || picked == 2);
+    }
+    assert_ne!(
+        choose_primary_output_index(&partial_tie, None, 0),
+        choose_primary_output_index(&partial_tie, None, 1)
+    );
+}
+
+#[test]
+fn ensure_user_config_creates_defaults_without_overwriting() {
+    use gefach::config::seed_default_config_dir;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_dir = tmp.path().join("gefach");
+    assert!(!cfg_dir.exists());
+
+    assert!(seed_default_config_dir(&cfg_dir).unwrap());
+    let rc_path = cfg_dir.join("rc.xml");
+    let menu_path = cfg_dir.join("menu.xml");
+    let theme_path = cfg_dir.join("themerc-override");
+    assert!(rc_path.is_file());
+    assert!(menu_path.is_file());
+    assert!(theme_path.is_file());
+
+    let rc_text = std::fs::read_to_string(&rc_path).unwrap();
+    assert!(rc_text.contains("gefach-auto-outputs --if-unconfigured"));
+    let loaded = RcXml::load_from_path(&rc_path);
+    assert!(loaded.autostart.iter().any(|e| e.command.contains("gefach-auto-outputs")));
+
+    // Existing user edits must never be overwritten.
+    let custom_rc = "<gefach_config><core><gap>9</gap></core></gefach_config>\n";
+    let custom_menu = "<openbox_menu><menu id=\"root-menu\" /></openbox_menu>\n";
+    std::fs::write(&rc_path, custom_rc).unwrap();
+    std::fs::write(&menu_path, custom_menu).unwrap();
+
+    assert!(!seed_default_config_dir(&cfg_dir).unwrap());
+    assert_eq!(std::fs::read_to_string(&rc_path).unwrap(), custom_rc);
+    assert_eq!(std::fs::read_to_string(&menu_path).unwrap(), custom_menu);
 }

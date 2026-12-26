@@ -29,9 +29,16 @@ DEPENDS = [
     "libinput",
     "mesa",
     "pixman",
+    "python",
     "seatd",
     "systemd-libs",
     "wayland",
+    "wlr-randr",
+]
+BACKUP = [
+    "etc/xdg/gefach/rc.xml",
+    "etc/xdg/gefach/menu.xml",
+    "etc/xdg/gefach/themerc-override",
 ]
 MAKEDEPENDS = [
     "cargo",
@@ -68,6 +75,7 @@ makedepends={format_bash_array(MAKEDEPENDS)}
 optdepends=(
 """ + "".join(f"  '{opt}'\n" for opt in OPTDEPENDS) + f""")
 options={format_bash_array(OPTIONS)}
+backup={format_bash_array(BACKUP)}
 source=("${{pkgname}}-${{_tag}}.tar.gz::{URL}/archive/refs/tags/${{_tag}}.tar.gz")
 sha256sums=('{sha256}')
 
@@ -97,6 +105,11 @@ package() {{
   install -Dm755 "target/release/gefach" "${{pkgdir}}/usr/bin/gefach"
   install -Dm755 "target/release/gefnag" "${{pkgdir}}/usr/bin/gefnag"
   install -Dm755 "clients/gefach-sensible-terminal" "${{pkgdir}}/usr/bin/gefach-sensible-terminal"
+  install -Dm755 "clients/gefach-auto-outputs" "${{pkgdir}}/usr/bin/gefach-auto-outputs"
+
+  install -Dm644 "docs/rc.xml" "${{pkgdir}}/etc/xdg/gefach/rc.xml"
+  install -Dm644 "docs/menu.xml" "${{pkgdir}}/etc/xdg/gefach/menu.xml"
+  install -Dm644 "docs/themerc" "${{pkgdir}}/etc/xdg/gefach/themerc-override"
 
   install -Dm644 "data/gefach.desktop" "${{pkgdir}}/usr/share/wayland-sessions/gefach.desktop"
   install -Dm644 "data/gefach-portals.conf" "${{pkgdir}}/usr/share/xdg-desktop-portal/gefach-portals.conf"
@@ -136,6 +149,8 @@ def render_srcinfo(pkgname: str, tag: str, pkgver: str, pkgrel: int, sha256: str
         lines.append(f"\toptdepends = {opt}")
     for o in OPTIONS:
         lines.append(f"\toptions = {o}")
+    for b in BACKUP:
+        lines.append(f"\tbackup = {b}")
     lines.append(f"\tsource = {pkgname}-{tag}.tar.gz::{URL}/archive/refs/tags/{tag}.tar.gz")
     lines.append(f"\tsha256sums = {sha256}")
     lines.append("")

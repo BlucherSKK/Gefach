@@ -88,6 +88,23 @@ Gefach вдохновлялся **Openbox** — лёгкий, быстрый и 
   - `pipewire` + `wireplumber` для звука; `polkit`-агент; `waybar` + `socat` для индикатора раскладки.
 - **Не требуются:** `libxkbcommon`, `xkb-data`, `Xorg`/`Xwayland`.
 
+## Установка и работа из коробки
+
+Запустите `./install.sh` из собранного репозитория или распакованного релизного архива:
+
+```bash
+cargo build --release --bins
+sudo ./install.sh          # или: ./install.sh --user-only
+```
+
+Установщик:
+- Устанавливает `gefach`, `gefnag`, `gefach-sensible-terminal`, `gefach-auto-outputs`, файлы сессии/портала/systemd и иконки.
+- Кладёт системные дефолтные конфиги в `/etc/xdg/gefach/` и копирует `rc.xml`, `menu.xml`, `themerc-override` в `~/.config/gefach/` без перезаписи существующих настроек (для перезаписи используйте `--force-config`).
+- Запускает `gefach-auto-outputs` (через `wlr-randr`), который выбирает **приоритетное (preferred)** разрешение каждого монитора, делает `primary` монитор с **наибольшим разрешением** (`width * height`), а при равных разрешениях выбирает **случайный**, применяет настройки и записывает `<outputs>` в `~/.config/gefach/rc.xml`.
+- При первом запуске сам `gefach` также автоматически создаёт дефолтный `~/.config/gefach/` и использует ту же логику выбора `primary`-монитора, если `<outputs>` не задан вручную.
+
+Флаги: `--user-only`, `--force-config`, `--no-auto-outputs`.
+
 ## Сборка и тесты
 
 ```bash
