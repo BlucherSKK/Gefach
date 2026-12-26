@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use tracing::{debug, info};
 use wayland_protocols::xdg::shell::server::xdg_toplevel::ResizeEdge as XdgResizeEdge;
 use wayland_protocols_wlr::layer_shell::v1::server::zwlr_layer_shell_v1::Layer;
-use wayland_server::DisplayHandle;
+use wayland_server::{DisplayHandle, Resource};
 use wayland_server::backend::ClientData;
 use wayland_server::protocol::wl_surface::WlSurface;
 
@@ -38,7 +38,9 @@ use crate::wayland::xdg_shell::{ToplevelHandle, XdgShellState};
 
 use crate::actions::Action;
 use crate::config::keybind::Modifiers;
-use crate::config::rcxml::{KeyboardLayoutConfig, PlacementPolicy, RcXml};
+use crate::config::rcxml::{
+    KeyboardLayoutConfig, PlacementPolicy, RcXml, WindowSwitcherOutputFilter,
+};
 use crate::config::session::{apply_environment, spawn_async};
 use crate::config::{ensure_user_config_initialized, find_config_file};
 use crate::cycle::{CycleEntry, CycleState};
@@ -350,6 +352,31 @@ impl GefachState {
         self.output_index_at_point(self.cursor_pos).or_else(|| self.primary_output_index())
     }
 
+    pub fn should_show_switcher_osd_on_output(&self, output_index: usize) -> bool {
+        if !self.rc.switcher_osd_show {
+            return false;
+        }
+        match &self.rc.switcher_output_filter {
+            WindowSwitcherOutputFilter::All => true,
+            WindowSwitcherOutputFilter::Cursor => {
+                let target = self
+                    .output_index_at_point(self.cursor_pos)
+                    .or_else(|| self.primary_output_index());
+                target == Some(output_index)
+            }
+            WindowSwitcherOutputFilter::Focused => self.active_output_index() == Some(output_index),
+            WindowSwitcherOutputFilter::Primary => self.primary_output_index() == Some(output_index),
+            WindowSwitcherOutputFilter::Named(name) => {
+                let target = self
+                    .outputs
+                    .iter()
+                    .position(|o| o.enabled && o.name.eq_ignore_ascii_case(name))
+                    .or_else(|| self.primary_output_index());
+                target == Some(output_index)
+            }
+        }
+    }
+
     pub fn usable_area_at(&self, pt: Point<f64, Logical>) -> Rectangle<i32, Logical> {
         if let Some(idx) = self.output_index_at_point(pt) {
             self.outputs[idx].usable_area
@@ -456,6 +483,8 @@ impl GefachState {
         self.workspaces.reconfigure(&self.rc);
         self.open_menu = None;
         self.cycle = None;
+        self.mod_chord_peak = Modifiers::empty();
+        self.mod_chord_dirty = false;
         // Re-apply keyboard layouts & repeat info from rc.xml
         let layout_str = build_xkb_layout_string(&self.rc.keyboard_layouts);
         let repeat_rate = self.rc.repeat_rate.max(1);
@@ -566,7 +595,7 @@ impl GefachState {
         let existing_outer: Vec<Rectangle<i32, Logical>> = self
             .views
             .iter()
-            .filter(|v| v.id != id && v.placed && v.is_visible_on_workspace(ws, false))
+            .filter(|v| v.id != id && v.placed && v.is_visible_on_workspace(ws))
             .map(|v| v.outer_geometry(&self.theme, &self.rc))
             .collect();
         let pos = place_window(
@@ -585,7 +614,48 @@ impl GefachState {
         self.views[idx].mark_ssd_dirty();
     }
 
+    pub fn prune_dead_views(&mut self) -> bool {
+        let dead_ids: Vec<u64> = self.views.iter().filter(|v| !v.is_alive()).map(|v| v.id).collect();
+        if dead_ids.is_empty() {
+            return false;
+        }
+        self.views.retain(|v| v.is_alive());
+        for &id in &dead_ids {
+            self.workspaces.remove_show_desktop_view(id);
+        }
+        if self
+            .cycle
+            .as_ref()
+            .is_some_and(|c| c.entries.iter().any(|e| dead_ids.contains(&e.view_id)))
+        {
+            self.cycle = None;
+        }
+        if self.active_view_id.is_some_and(|id| dead_ids.contains(&id)) {
+            self.active_view_id = None;
+            let ws = self.workspaces.current;
+            let next = self
+                .views
+                .iter()
+                .rev()
+                .find(|v| v.is_visible_on_workspace(ws))
+                .map(|v| v.id);
+            self.focus_view(next);
+        }
+        true
+    }
+
     pub fn focus_view(&mut self, target_id: Option<u64>) {
+        if let Some(tid) = target_id {
+            if let Some(idx) = self.view_index_by_id(tid) {
+                if self.views[idx].minimized {
+                    self.views[idx].minimized = false;
+                    self.views[idx].mark_ssd_dirty();
+                }
+                if self.views[idx].is_on_workspace(self.workspaces.current) {
+                    self.workspaces.clear_show_desktop(self.workspaces.current);
+                }
+            }
+        }
         if self.active_view_id == target_id {
             return;
         }
@@ -604,10 +674,81 @@ impl GefachState {
             self.views[idx].minimized = false;
             self.views[idx].mark_ssd_dirty();
             self.views[idx].send_configure(true, None);
-            Some(self.views[idx].toplevel.wl_surface())
+            self.views[idx].toplevel.try_wl_surface()
         });
 
         self.seat.keyboard.set_focus(focus_surface, next_serial());
+    }
+
+    pub fn activate_view(&mut self, view_id: u64) {
+        let Some(idx) = self.view_index_by_id(view_id) else {
+            return;
+        };
+        if !self.views[idx].is_on_workspace(self.workspaces.current) {
+            let target_ws = self.views[idx].workspace;
+            self.workspaces.switch_to(
+                target_ws,
+                self.rc.workspace_popup_time_ms,
+                &self.theme,
+                &self.font,
+                self.rc.font_osd.size + 2.0,
+            );
+        }
+        if let Some(idx) = self.view_index_by_id(view_id) {
+            self.views[idx].minimized = false;
+            self.views[idx].mark_ssd_dirty();
+        }
+        self.workspaces.clear_show_desktop(self.workspaces.current);
+        self.raise_view(view_id);
+        self.focus_view(Some(view_id));
+    }
+
+    pub fn switcher_entries_for_current_workspace(&mut self) -> (Vec<CycleEntry>, bool) {
+        self.prune_dead_views();
+        let ws = self.workspaces.current;
+        let mut ordered_ids = Vec::new();
+        let mut has_active_first = false;
+
+        if let Some(active_id) = self.active_view_id {
+            if self
+                .views
+                .iter()
+                .any(|v| v.id == active_id && v.is_on_workspace(ws) && !v.minimized && !v.skip_taskbar)
+            {
+                ordered_ids.push(active_id);
+                has_active_first = true;
+            }
+        }
+        for v in self.views.iter().rev() {
+            if v.is_on_workspace(ws)
+                && !v.minimized
+                && !v.skip_taskbar
+                && !ordered_ids.contains(&v.id)
+            {
+                ordered_ids.push(v.id);
+            }
+        }
+        for v in self.views.iter().rev() {
+            if v.is_on_workspace(ws)
+                && v.minimized
+                && !v.skip_taskbar
+                && !ordered_ids.contains(&v.id)
+            {
+                ordered_ids.push(v.id);
+            }
+        }
+
+        let entries = ordered_ids
+            .into_iter()
+            .filter_map(|id| {
+                let v = self.views.iter().find(|v| v.id == id)?;
+                Some(CycleEntry {
+                    view_id: v.id,
+                    label: v.display_label(),
+                })
+            })
+            .collect();
+        (entries, has_active_first)
     }
 
     pub fn raise_view(&mut self, id: u64) {
@@ -627,10 +768,9 @@ impl GefachState {
     /// Hit-test a logical point across views (front-to-back respecting stacking layers).
     pub fn view_under(&self, pt: Point<f64, Logical>) -> Option<(u64, SsdPart)> {
         let ws = self.workspaces.current;
-        let show_desktop = self.workspaces.show_desktop;
         for layer in [StackingLayer::Top, StackingLayer::Normal, StackingLayer::Bottom] {
             for view in self.views.iter().rev() {
-                if view.stacking != layer || !view.is_visible_on_workspace(ws, show_desktop) {
+                if view.stacking != layer || !view.is_visible_on_workspace(ws) {
                     continue;
                 }
                 let metrics = view.ssd_metrics(&self.theme, &self.rc);
@@ -665,6 +805,75 @@ impl GefachState {
         false
     }
 
+    pub fn popup_window_origin(
+        &self,
+        popup: &crate::wayland::xdg_shell::PopupHandle,
+    ) -> Option<(u64, Point<i32, Logical>)> {
+        let ws = self.workspaces.current;
+        let mut offset = popup.geometry.loc;
+        let mut cur_parent = popup.parent.clone()?;
+        for _ in 0..16 {
+            if let Some(v) = self.views.iter().find(|v| v.toplevel.same_surface(&cur_parent)) {
+                if !v.is_visible_on_workspace(ws) {
+                    return None;
+                }
+                return Some((v.id, Point::new(v.location.x + offset.x, v.location.y + offset.y)));
+            }
+            if let Some(parent_popup) = self
+                .xdg_shell_state
+                .popups
+                .iter()
+                .find(|p| p.wl_surface == cur_parent && p.wl_surface.is_alive())
+            {
+                offset = Point::new(
+                    offset.x + parent_popup.geometry.loc.x,
+                    offset.y + parent_popup.geometry.loc.y,
+                );
+                cur_parent = parent_popup.parent.clone()?;
+            } else {
+                return None;
+            }
+        }
+        None
+    }
+
+    pub fn popup_surface_origin(
+        &self,
+        popup: &crate::wayland::xdg_shell::PopupHandle,
+    ) -> Option<(u64, Point<i32, Logical>)> {
+        let (root_vid, win_origin) = self.popup_window_origin(popup)?;
+        let geom_loc = popup.window_geometry().map(|g| g.loc).unwrap_or_default();
+        Some((root_vid, Point::new(win_origin.x - geom_loc.x, win_origin.y - geom_loc.y)))
+    }
+
+    pub fn popup_under(&self, pt: Point<f64, Logical>) -> Option<(u64, WlSurface, Point<f64, Logical>)> {
+        for p in self.xdg_shell_state.popups.iter().rev() {
+            if !p.wl_surface.is_alive() {
+                continue;
+            }
+            let Some((root_vid, surf_origin)) = self.popup_surface_origin(p) else {
+                continue;
+            };
+            let rel = Point::new(pt.x - surf_origin.x as f64, pt.y - surf_origin.y as f64);
+            if let Some((surf, local)) = crate::wayland::compositor::surface_hit_test(&p.wl_surface, rel) {
+                return Some((root_vid, surf, local));
+            }
+        }
+        None
+    }
+
+    pub fn dismiss_grabbed_popups(&mut self) {
+        self.xdg_shell_state.popups.retain(|p| p.wl_surface.is_alive());
+        for p in self.xdg_shell_state.popups.iter_mut().rev() {
+            if p.grabbed {
+                p.grabbed = false;
+                if p.xdg_popup.is_alive() {
+                    p.xdg_popup.popup_done();
+                }
+            }
+        }
+    }
+
     pub fn surface_under(
         &self,
         pt: Point<f64, Logical>,
@@ -684,6 +893,10 @@ impl GefachState {
                     }
                 }
             }
+        }
+
+        if let Some((_, surf, offset)) = self.popup_under(pt) {
+            return Some((surf, offset));
         }
 
         if let Some((vid, SsdPart::Client)) = self.view_under(pt) {
@@ -1049,18 +1262,38 @@ impl GefachState {
 
     pub fn open_menu_by_id(&mut self, menu_id: &str, at_cursor: bool, target_view_id: Option<u64>) {
         let def = if menu_id == "client-list-combined-menu" {
-            let items = self
+            self.prune_dead_views();
+            let ws = self.workspaces.current;
+            let mut items: Vec<crate::menu::MenuItem> = self
                 .views
                 .iter()
-                .map(|v| crate::menu::MenuItem::Action {
-                    label: if v.title().is_empty() {
-                        v.app_id()
+                .rev()
+                .filter(|v| !v.skip_taskbar)
+                .map(|v| {
+                    let base = v.display_label();
+                    let label = if v.is_on_workspace(ws) {
+                        base
                     } else {
-                        v.title()
-                    },
-                    actions: vec![Action::Focus],
+                        let ws_name = self
+                            .workspaces
+                            .names
+                            .get(v.workspace)
+                            .map(String::as_str)
+                            .unwrap_or("Workspace");
+                        format!("[{ws_name}] {base}")
+                    };
+                    crate::menu::MenuItem::Action {
+                        label,
+                        actions: vec![Action::Raise, Action::Focus],
+                        target_view_id: Some(v.id),
+                    }
                 })
                 .collect();
+            if items.is_empty() {
+                items.push(crate::menu::MenuItem::Separator {
+                    label: Some("No windows".to_string()),
+                });
+            }
             crate::menu::MenuDef {
                 id: menu_id.to_string(),
                 label: None,
@@ -1147,6 +1380,18 @@ impl GefachState {
             }
             Action::Focus => {
                 if let Some(id) = vid {
+                    if let Some(idx) = self.view_index_by_id(id) {
+                        if !self.views[idx].is_on_workspace(self.workspaces.current) {
+                            let target_ws = self.views[idx].workspace;
+                            self.workspaces.switch_to(
+                                target_ws,
+                                self.rc.workspace_popup_time_ms,
+                                &self.theme,
+                                &self.font,
+                                self.rc.font_osd.size + 2.0,
+                            );
+                        }
+                    }
                     self.focus_view(Some(id));
                 }
             }
@@ -1165,15 +1410,13 @@ impl GefachState {
                 if let Some(id) = vid {
                     if let Some(idx) = self.view_index_by_id(id) {
                         self.views[idx].minimized = true;
+                        self.views[idx].mark_ssd_dirty();
                         if self.active_view_id == Some(id) {
                             let next = self
                                 .views
                                 .iter()
                                 .rev()
-                                .find(|v| {
-                                    v.id != id
-                                        && v.is_visible_on_workspace(self.workspaces.current, false)
-                                })
+                                .find(|v| v.id != id && v.is_visible_on_workspace(self.workspaces.current))
                                 .map(|v| v.id);
                             self.focus_view(next);
                         }
@@ -1488,7 +1731,7 @@ impl GefachState {
                             .views
                             .iter()
                             .rev()
-                            .find(|v| v.is_visible_on_workspace(target, false))
+                            .find(|v| v.is_visible_on_workspace(target))
                             .map(|v| v.id);
                         self.focus_view(next_focus);
                     }
@@ -1516,18 +1759,57 @@ impl GefachState {
                 }
             }
             Action::ToggleShowDesktop => {
-                self.workspaces.show_desktop = !self.workspaces.show_desktop;
-                if self.workspaces.show_desktop {
+                self.prune_dead_views();
+                self.cycle = None;
+                let ws = self.workspaces.current;
+                let visible_ids: Vec<u64> = self
+                    .views
+                    .iter()
+                    .filter(|v| v.is_visible_on_workspace(ws))
+                    .map(|v| v.id)
+                    .collect();
+                if !visible_ids.is_empty() {
+                    let prev_active = self.active_view_id.filter(|id| visible_ids.contains(id));
+                    for v in &mut self.views {
+                        if visible_ids.contains(&v.id) {
+                            v.minimized = true;
+                            v.mark_ssd_dirty();
+                        }
+                    }
+                    self.workspaces.record_show_desktop(ws, visible_ids, prev_active);
                     self.focus_view(None);
                 } else {
-                    let ws = self.workspaces.current;
-                    let top = self
-                        .views
-                        .iter()
-                        .rev()
-                        .find(|v| v.is_visible_on_workspace(ws, false))
-                        .map(|v| v.id);
-                    self.focus_view(top);
+                    let (saved_ids, saved_active) = self.workspaces.take_show_desktop(ws);
+                    let mut restored = 0usize;
+                    for v in &mut self.views {
+                        if v.is_on_workspace(ws) && saved_ids.contains(&v.id) {
+                            v.minimized = false;
+                            v.mark_ssd_dirty();
+                            restored += 1;
+                        }
+                    }
+                    if restored == 0 {
+                        for v in &mut self.views {
+                            if v.is_on_workspace(ws) && v.minimized {
+                                v.minimized = false;
+                                v.mark_ssd_dirty();
+                            }
+                        }
+                    }
+                    let target = saved_active
+                        .filter(|&id| {
+                            self.views
+                                .iter()
+                                .any(|v| v.id == id && v.is_visible_on_workspace(ws))
+                        })
+                        .or_else(|| {
+                            self.views
+                                .iter()
+                                .rev()
+                                .find(|v| v.is_visible_on_workspace(ws))
+                                .map(|v| v.id)
+                        });
+                    self.focus_view(target);
                 }
             }
             Action::NextWindow | Action::PreviousWindow => {
@@ -1536,42 +1818,33 @@ impl GefachState {
                 if let Some(ref mut c) = self.cycle {
                     c.step(forward, &self.theme, &self.font, font_sz);
                 } else {
-                    let ws = self.workspaces.current;
-                    let entries: Vec<CycleEntry> = self
-                        .views
-                        .iter()
-                        .rev()
-                        .filter(|v| v.is_visible_on_workspace(ws, false))
-                        .map(|v| CycleEntry {
-                            view_id: v.id,
-                            label: if v.title().is_empty() {
-                                v.app_id()
-                            } else {
-                                format!("{} — {}", v.app_id(), v.title())
-                            },
-                        })
-                        .collect();
-                    self.cycle =
-                        CycleState::start(entries, forward, &self.theme, &self.font, font_sz);
+                    let (entries, has_active_first) = self.switcher_entries_for_current_workspace();
+                    self.cycle = CycleState::start_with_active(
+                        entries,
+                        forward,
+                        has_active_first,
+                        &self.theme,
+                        &self.font,
+                        font_sz,
+                    );
                 }
             }
             Action::NextWindowImmediate | Action::PreviousWindowImmediate => {
-                let ws = self.workspaces.current;
-                let ids: Vec<u64> = self
-                    .views
-                    .iter()
-                    .rev()
-                    .filter(|v| v.is_visible_on_workspace(ws, false))
-                    .map(|v| v.id)
-                    .collect();
-                if ids.len() >= 2 {
-                    let target = if matches!(action, Action::NextWindowImmediate) {
-                        ids[1]
+                let (entries, has_active_first) = self.switcher_entries_for_current_workspace();
+                if !entries.is_empty() {
+                    let forward = matches!(action, Action::NextWindowImmediate);
+                    let target_idx = if entries.len() == 1 {
+                        0
+                    } else if forward {
+                        if has_active_first {
+                            1
+                        } else {
+                            0
+                        }
                     } else {
-                        ids[ids.len() - 1]
+                        entries.len() - 1
                     };
-                    self.raise_view(target);
-                    self.focus_view(Some(target));
+                    self.activate_view(entries[target_idx].view_id);
                 }
             }
             Action::MoveToOutput {
@@ -1793,6 +2066,7 @@ impl GefachState {
 
     pub fn tick_timers(&mut self) -> bool {
         let mut redraw = self.workspaces.clear_expired_osd();
+        redraw |= self.prune_dead_views();
         if self.rc.hide_cursor
             && !self.cursor_hidden
             && self.cursor_last_activity.elapsed()

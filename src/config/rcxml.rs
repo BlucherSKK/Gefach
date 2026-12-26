@@ -83,12 +83,14 @@ pub enum WindowSwitcherOsdStyle {
     Thumbnail,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum WindowSwitcherOutputFilter {
     #[default]
     All,
     Cursor,
     Focused,
+    Primary,
+    Named(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -953,25 +955,60 @@ impl RcXml {
                 WindowSwitcherOrder::Focus
             };
         }
+        if let Some(show) = node.attribute("show") {
+            self.switcher_osd_show = parse_bool(show, true);
+        }
+        if let Some(out) = node.attribute("output") {
+            self.switcher_output_filter = parse_switcher_output_filter(out);
+        }
         for c in node.children().filter(|n| n.is_element()) {
-            if c.tag_name().name() == "osd" {
-                if let Some(show) = c.attribute("show") {
-                    self.switcher_osd_show = parse_bool(show, true);
+            let text = c.text().unwrap_or("").trim();
+            match c.tag_name().name().to_ascii_lowercase().as_str() {
+                "show" if !text.is_empty() => {
+                    self.switcher_osd_show = parse_bool(text, true);
                 }
-                if let Some(style) = c.attribute("style") {
-                    self.switcher_osd_style = if style.eq_ignore_ascii_case("thumbnail") {
-                        WindowSwitcherOsdStyle::Thumbnail
-                    } else {
-                        WindowSwitcherOsdStyle::Classic
-                    };
+                "output" if !text.is_empty() => {
+                    self.switcher_output_filter = parse_switcher_output_filter(text);
                 }
-                if let Some(out) = c.attribute("output") {
-                    self.switcher_output_filter = match out.to_ascii_lowercase().as_str() {
-                        "cursor" => WindowSwitcherOutputFilter::Cursor,
-                        "focused" => WindowSwitcherOutputFilter::Focused,
-                        _ => WindowSwitcherOutputFilter::All,
-                    };
+                "osd" => {
+                    if let Some(show) = c.attribute("show") {
+                        self.switcher_osd_show = parse_bool(show, true);
+                    }
+                    if let Some(style) = c.attribute("style") {
+                        self.switcher_osd_style = if style.eq_ignore_ascii_case("thumbnail") {
+                            WindowSwitcherOsdStyle::Thumbnail
+                        } else {
+                            WindowSwitcherOsdStyle::Classic
+                        };
+                    }
+                    if let Some(out) = c.attribute("output") {
+                        self.switcher_output_filter = parse_switcher_output_filter(out);
+                    }
+                    for oc in c.children().filter(|n| n.is_element()) {
+                        let otext = oc.text().unwrap_or("").trim();
+                        if otext.is_empty() {
+                            continue;
+                        }
+                        match oc.tag_name().name().to_ascii_lowercase().as_str() {
+                            "show" => {
+                                self.switcher_osd_show = parse_bool(otext, true);
+                            }
+                            "style" => {
+                                self.switcher_osd_style = if otext.eq_ignore_ascii_case("thumbnail")
+                                {
+                                    WindowSwitcherOsdStyle::Thumbnail
+                                } else {
+                                    WindowSwitcherOsdStyle::Classic
+                                };
+                            }
+                            "output" => {
+                                self.switcher_output_filter = parse_switcher_output_filter(otext);
+                            }
+                            _ => {}
+                        }
+                    }
                 }
+                _ => {}
             }
         }
     }
@@ -1312,6 +1349,17 @@ impl RcXml {
                 delay_ms,
             });
         }
+    }
+}
+
+fn parse_switcher_output_filter(raw: &str) -> WindowSwitcherOutputFilter {
+    let trimmed = raw.trim();
+    match trimmed.to_ascii_lowercase().as_str() {
+        "" | "all" => WindowSwitcherOutputFilter::All,
+        "cursor" | "pointer" | "mouse" => WindowSwitcherOutputFilter::Cursor,
+        "focused" | "active" => WindowSwitcherOutputFilter::Focused,
+        "primary" => WindowSwitcherOutputFilter::Primary,
+        _ => WindowSwitcherOutputFilter::Named(trimmed.to_string()),
     }
 }
 

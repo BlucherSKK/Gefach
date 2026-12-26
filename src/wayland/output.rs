@@ -220,14 +220,11 @@ impl OutputHandle {
     }
 
     fn broadcast(inner: &OutputInner) {
-        for r in &inner.resources {
-            Self::send_to_wl_output(inner, r);
-        }
         for xr in &inner.xdg_outputs {
             Self::send_to_xdg_output(inner, xr);
-            if xr.version() >= 3 {
-                xr.done();
-            }
+        }
+        for r in &inner.resources {
+            Self::send_to_wl_output(inner, r);
         }
     }
 }
@@ -319,8 +316,8 @@ impl Dispatch<ZxdgOutputManagerV1, ()> for GefachState {
             let snap = inner.clone();
             drop(inner);
             OutputHandle::send_to_xdg_output(&snap, &xo);
-            if xo.version() >= 3 {
-                xo.done();
+            if xo.version() >= 3 && output.version() >= 2 && output.is_alive() {
+                output.done();
             }
         }
     }

@@ -135,6 +135,120 @@ pub fn spawn_primary_client(command: &str) -> Option<Child> {
     }
 }
 
+/// Propagate session environment variables to D-Bus and the systemd user manager,
+/// then activate `gefach-session.target` and restart stale desktop portals without blocking.
+pub fn sync_activation_environment() {
+    if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none_or(|v| v.is_empty()) {
+        debug!("Skipping D-Bus/systemd environment sync: DBUS_SESSION_BUS_ADDRESS not set");
+        return;
+    }
+
+    const CANDIDATE_VARS: &[&str] = &[
+        "WAYLAND_DISPLAY",
+        "XDG_CURRENT_DESKTOP",
+        "XDG_SESSION_DESKTOP",
+        "XDG_SESSION_TYPE",
+        "GEFACH_PID",
+        "GEFACH_LAYOUT_SOCKET",
+        "DISPLAY",
+        "XCURSOR_THEME",
+        "XCURSOR_SIZE",
+        "GTK_THEME",
+        "QT_QPA_PLATFORMTHEME",
+    ];
+    let vars: Vec<&str> = CANDIDATE_VARS
+        .iter()
+        .copied()
+        .filter(|name| std::env::var_os(name).is_some_and(|v| !v.is_empty()))
+        .collect();
+    if vars.is_empty() {
+        return;
+    }
+
+    let dbus_systemd_ok = Command::new("dbus-update-activation-environment")
+        .arg("--systemd")
+        .args(&vars)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+
+    if !dbus_systemd_ok {
+        debug!(
+            "dbus-update-activation-environment --systemd failed; falling back to separate calls"
+        );
+        if let Err(err) = Command::new("dbus-update-activation-environment")
+            .args(&vars)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+        {
+            debug!("dbus-update-activation-environment failed: {err}");
+        }
+        if let Err(err) = Command::new("systemctl")
+            .args(["--user", "import-environment"])
+            .args(&vars)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+        {
+            debug!("systemctl --user import-environment failed: {err}");
+        }
+    }
+
+    // Clear any prior failed state for xdg-desktop-portal-wlr, then activate the session
+    // target and refresh portals asynchronously so they cannot deadlock before the loop runs.
+    let _ = Command::new("systemctl")
+        .args(["--user", "reset-failed", "xdg-desktop-portal-wlr.service"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+
+    if let Err(err) = Command::new("systemctl")
+        .args(["--user", "start", "--no-block", "gefach-session.target"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+    {
+        debug!("Failed to start gefach-session.target: {err}");
+    }
+
+    if let Err(err) = Command::new("systemctl")
+        .args([
+            "--user",
+            "try-restart",
+            "--no-block",
+            "xdg-desktop-portal.service",
+            "xdg-desktop-portal-wlr.service",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+    {
+        debug!("Failed to restart xdg-desktop-portal services: {err}");
+    }
+}
+
+/// Stop `gefach-session.target` when a DRM compositor session exits.
+pub fn stop_systemd_session_target() {
+    if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none_or(|v| v.is_empty()) {
+        return;
+    }
+    let _ = Command::new("systemctl")
+        .args(["--user", "stop", "--no-block", "gefach-session.target"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
 /// Run the `shutdown` script(s) synchronously if present.
 pub fn run_shutdown(explicit_dir: Option<&Path>, merge_config: bool) {
     let files = find_config_files_for_merge("shutdown", explicit_dir, merge_config);

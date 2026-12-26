@@ -751,3 +751,1134 @@ fn font_renderer_builtin_fallback_draws_ascii_and_cyrillic() {
     let cyr_lit = pm_cyr.pixels().iter().filter(|p| p.alpha() > 0).count();
     assert!(cyr_lit > 40, "expected built-in fallback Cyrillic pixels, got {cyr_lit}");
 }
+
+#[test]
+fn modifier_chord_fires_on_first_press_after_typing_and_alt_tab() {
+    use gefach::input::ModifierChordState;
+
+    let mut chord = ModifierChordState::default();
+
+    // 1. Typing regular keys with no modifiers must NOT dirty future chords.
+    chord.on_key_press(None, Modifiers::empty());
+    chord.on_key_press(None, Modifiers::empty());
+    assert!(!chord.dirty);
+    assert!(chord.peak.is_empty());
+
+    // First Alt+Shift press (Alt -> Shift) fires immediately on first release, and only once.
+    chord.on_key_press(Some(Modifiers::ALT), Modifiers::ALT);
+    chord.on_key_press(Some(Modifiers::SHIFT), Modifiers::ALT | Modifiers::SHIFT);
+    assert_eq!(chord.candidate_on_modifier_release(false, false), Some(Modifiers::ALT | Modifiers::SHIFT));
+    chord.finish_modifier_release(true, Modifiers::SHIFT);
+    assert_eq!(chord.candidate_on_modifier_release(false, false), None);
+    chord.finish_modifier_release(false, Modifiers::empty());
+    assert_eq!(chord, ModifierChordState::default());
+
+    // Reverse order (Shift -> Alt) also fires immediately after typing.
+    chord.on_key_press(None, Modifiers::empty());
+    chord.on_key_press(Some(Modifiers::SHIFT), Modifiers::SHIFT);
+    chord.on_key_press(Some(Modifiers::ALT), Modifiers::ALT | Modifiers::SHIFT);
+    assert_eq!(chord.candidate_on_modifier_release(false, false), Some(Modifiers::ALT | Modifiers::SHIFT));
+    chord.finish_modifier_release(true, Modifiers::ALT);
+    chord.finish_modifier_release(false, Modifiers::empty());
+
+    // 2. Alt+Tab dirties chord and cycle commit resets cleanly so next Alt+Shift fires on first press.
+    chord.on_key_press(Some(Modifiers::ALT), Modifiers::ALT);
+    chord.on_key_press(None, Modifiers::ALT); // Tab
+    assert!(chord.dirty);
+    assert_eq!(chord.candidate_on_modifier_release(true, false), None);
+    // Simulate cycle commit on releasing Alt.
+    chord.finish_modifier_release(true, Modifiers::empty());
+    assert_eq!(chord, ModifierChordState::default());
+
+    chord.on_key_press(Some(Modifiers::ALT), Modifiers::ALT);
+    chord.on_key_press(Some(Modifiers::SHIFT), Modifiers::ALT | Modifiers::SHIFT);
+    assert_eq!(chord.candidate_on_modifier_release(false, false), Some(Modifiers::ALT | Modifiers::SHIFT));
+    chord.finish_modifier_release(true, Modifiers::SHIFT);
+    chord.finish_modifier_release(false, Modifiers::empty());
+
+    // 3. Shift+'a' dirties chord, resets on Shift release, next Alt+Shift fires on first press.
+    chord.on_key_press(Some(Modifiers::SHIFT), Modifiers::SHIFT);
+    chord.on_key_press(None, Modifiers::SHIFT); // 'a'
+    assert_eq!(chord.candidate_on_modifier_release(false, false), None);
+    chord.finish_modifier_release(false, Modifiers::empty());
+    assert_eq!(chord, ModifierChordState::default());
+
+    chord.on_key_press(Some(Modifiers::ALT), Modifiers::ALT);
+    chord.on_key_press(Some(Modifiers::SHIFT), Modifiers::ALT | Modifiers::SHIFT);
+    assert_eq!(chord.candidate_on_modifier_release(false, false), Some(Modifiers::ALT | Modifiers::SHIFT));
+    chord.finish_modifier_release(true, Modifiers::SHIFT);
+    chord.finish_modifier_release(false, Modifiers::empty());
+
+    // 4. Unmodified mouse click does NOT dirty future Alt+Shift.
+    chord.on_pointer_activity();
+    assert!(!chord.dirty);
+    chord.on_key_press(Some(Modifiers::ALT), Modifiers::ALT);
+    chord.on_key_press(Some(Modifiers::SHIFT), Modifiers::ALT | Modifiers::SHIFT);
+    assert_eq!(chord.candidate_on_modifier_release(false, false), Some(Modifiers::ALT | Modifiers::SHIFT));
+    chord.finish_modifier_release(true, Modifiers::SHIFT);
+    chord.finish_modifier_release(false, Modifiers::empty());
+
+    // Modified mouse click (W held + click) DOES dirty W so releasing W won't spuriously fire.
+    chord.on_key_press(Some(Modifiers::SUPER), Modifiers::SUPER);
+    chord.on_pointer_activity();
+    assert!(chord.dirty);
+    assert_eq!(chord.candidate_on_modifier_release(false, false), None);
+    chord.finish_modifier_release(false, Modifiers::empty());
+    assert_eq!(chord, ModifierChordState::default());
+}
+
+#[test]
+fn dmabuf_v4_feedback_format_table_packing() {
+    use gefach::wayland::dmabuf::{DmabufFormatEntry, build_feedback_format_table};
+
+    let entries = vec![
+        DmabufFormatEntry {
+            format: 0x3432_5258, // XR24
+            modifier: 0,
+        },
+        DmabufFormatEntry {
+            format: 0x3432_5241, // AR24
+            modifier: 0x0200_0000_0000_0001,
+        },
+    ];
+    let (table, indices) = build_feedback_format_table(&entries);
+    assert_eq!(table.len(), 32);
+    assert_eq!(u32::from_ne_bytes(table[0..4].try_into().unwrap()), 0x3432_5258);
+    assert_eq!(u32::from_ne_bytes(table[4..8].try_into().unwrap()), 0);
+    assert_eq!(u64::from_ne_bytes(table[8..16].try_into().unwrap()), 0);
+    assert_eq!(u32::from_ne_bytes(table[16..20].try_into().unwrap()), 0x3432_5241);
+    assert_eq!(u32::from_ne_bytes(table[20..24].try_into().unwrap()), 0);
+    assert_eq!(u64::from_ne_bytes(table[24..32].try_into().unwrap()), 0x0200_0000_0000_0001);
+
+    assert_eq!(indices.len(), 4);
+    assert_eq!(u16::from_ne_bytes(indices[0..2].try_into().unwrap()), 0);
+    assert_eq!(u16::from_ne_bytes(indices[2..4].try_into().unwrap()), 1);
+}
+
+#[test]
+fn dmabuf_v4_feedback_wayland_roundtrip() {
+    use std::io::Read;
+    use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
+
+    use gefach::state::{GefachClientState, GefachState};
+    use gefach::wayland::dmabuf::{DmabufFormatEntry, DmabufState};
+    use wayland_client::protocol::wl_registry;
+    use wayland_client::{Connection, Dispatch, QueueHandle};
+    use wayland_protocols::wp::linux_dmabuf::zv1::client::{
+        zwp_linux_dmabuf_feedback_v1::{self, ZwpLinuxDmabufFeedbackV1},
+        zwp_linux_dmabuf_v1::{self, ZwpLinuxDmabufV1},
+    };
+    use wayland_server::Display;
+
+    #[derive(Default)]
+    struct ClientData {
+        dmabuf: Option<ZwpLinuxDmabufV1>,
+        feedback: Option<ZwpLinuxDmabufFeedbackV1>,
+        legacy_format_events: usize,
+        legacy_modifier_events: usize,
+        table_bytes: Option<Vec<u8>>,
+        main_device: Option<Vec<u8>>,
+        tranche_target_device: Option<Vec<u8>>,
+        saw_tranche_flags: bool,
+        tranche_formats: Option<Vec<u8>>,
+        saw_tranche_done: bool,
+        saw_done: bool,
+    }
+
+    impl Dispatch<wl_registry::WlRegistry, ()> for ClientData {
+        fn event(
+            state: &mut Self,
+            registry: &wl_registry::WlRegistry,
+            event: wl_registry::Event,
+            _: &(),
+            _: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            if let wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } = event
+            {
+                if interface == "zwp_linux_dmabuf_v1" {
+                    assert_eq!(version, 4);
+                    let dmabuf = registry.bind::<ZwpLinuxDmabufV1, _, _>(name, 4, qh, ());
+                    let fb = dmabuf.get_default_feedback(qh, ());
+                    state.dmabuf = Some(dmabuf);
+                    state.feedback = Some(fb);
+                }
+            }
+        }
+    }
+
+    impl Dispatch<ZwpLinuxDmabufV1, ()> for ClientData {
+        fn event(
+            state: &mut Self,
+            _: &ZwpLinuxDmabufV1,
+            event: zwp_linux_dmabuf_v1::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            match event {
+                zwp_linux_dmabuf_v1::Event::Format {
+                    ..
+                } => state.legacy_format_events += 1,
+                zwp_linux_dmabuf_v1::Event::Modifier {
+                    ..
+                } => state.legacy_modifier_events += 1,
+                _ => {}
+            }
+        }
+    }
+
+    impl Dispatch<ZwpLinuxDmabufFeedbackV1, ()> for ClientData {
+        fn event(
+            state: &mut Self,
+            _: &ZwpLinuxDmabufFeedbackV1,
+            event: zwp_linux_dmabuf_feedback_v1::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            match event {
+                zwp_linux_dmabuf_feedback_v1::Event::FormatTable {
+                    fd,
+                    size,
+                } => {
+                    let mut file = std::fs::File::from(fd);
+                    let mut buf = vec![0u8; size as usize];
+                    file.read_exact(&mut buf).expect("read format_table");
+                    state.table_bytes = Some(buf);
+                }
+                zwp_linux_dmabuf_feedback_v1::Event::MainDevice {
+                    device,
+                } => state.main_device = Some(device),
+                zwp_linux_dmabuf_feedback_v1::Event::TrancheTargetDevice {
+                    device,
+                } => state.tranche_target_device = Some(device),
+                zwp_linux_dmabuf_feedback_v1::Event::TrancheFlags {
+                    ..
+                } => state.saw_tranche_flags = true,
+                zwp_linux_dmabuf_feedback_v1::Event::TrancheFormats {
+                    indices,
+                } => state.tranche_formats = Some(indices),
+                zwp_linux_dmabuf_feedback_v1::Event::TrancheDone => state.saw_tranche_done = true,
+                zwp_linux_dmabuf_feedback_v1::Event::Done => state.saw_done = true,
+                _ => {}
+            }
+        }
+    }
+
+    let entries = vec![
+        DmabufFormatEntry {
+            format: 0x3432_5258,
+            modifier: 0,
+        },
+        DmabufFormatEntry {
+            format: 0x3432_5241,
+            modifier: 0x0200_0000_0000_0001,
+        },
+    ];
+    let dev_id: u64 = 0x00e2_0080;
+
+    let tmp_cfg = tempfile::tempdir().unwrap();
+    let mut display: Display<GefachState> = Display::new().unwrap();
+    let mut dh = display.handle();
+    let mut state = GefachState::new(
+        dh.clone(),
+        "test-dmabuf-v4".to_string(),
+        None,
+        Some(tmp_cfg.path().to_path_buf()),
+        false,
+    );
+    state.dmabuf_state = Some(DmabufState::new(&dh, entries.clone(), dev_id));
+
+    let (server_sock, client_sock) = UnixStream::pair().unwrap();
+    dh.insert_client(server_sock, Arc::new(GefachClientState::default())).unwrap();
+
+    let conn = Connection::from_socket(client_sock).unwrap();
+    let mut eq = conn.new_event_queue::<ClientData>();
+    let qh = eq.handle();
+    let _registry = conn.display().get_registry(&qh, ());
+    let mut cdata = ClientData::default();
+
+    // Pump both ends until all feedback events (including Done) arrive.
+    for _ in 0..8 {
+        conn.flush().unwrap();
+        display.dispatch_clients(&mut state).unwrap();
+        display.flush_clients().unwrap();
+        eq.dispatch_pending(&mut cdata).unwrap();
+        if let Some(guard) = eq.prepare_read() {
+            let _ = guard.read();
+        }
+        eq.dispatch_pending(&mut cdata).unwrap();
+        if cdata.saw_done {
+            break;
+        }
+    }
+
+    assert_eq!(cdata.legacy_format_events, 0);
+    assert_eq!(cdata.legacy_modifier_events, 0);
+    assert_eq!(cdata.main_device.as_deref(), Some(&dev_id.to_ne_bytes()[..]));
+    assert_eq!(cdata.tranche_target_device.as_deref(), Some(&dev_id.to_ne_bytes()[..]));
+    assert!(cdata.saw_tranche_flags);
+    assert!(cdata.saw_tranche_done);
+    assert!(cdata.saw_done);
+
+    let table = cdata.table_bytes.expect("format_table received");
+    assert_eq!(table.len(), entries.len() * 16);
+    assert_eq!(u32::from_ne_bytes(table[0..4].try_into().unwrap()), entries[0].format);
+    assert_eq!(u64::from_ne_bytes(table[8..16].try_into().unwrap()), entries[0].modifier);
+    assert_eq!(u32::from_ne_bytes(table[16..20].try_into().unwrap()), entries[1].format);
+    assert_eq!(u64::from_ne_bytes(table[24..32].try_into().unwrap()), entries[1].modifier);
+
+    let indices = cdata.tranche_formats.expect("tranche_formats received");
+    assert_eq!(indices.len(), 4);
+    assert_eq!(u16::from_ne_bytes(indices[0..2].try_into().unwrap()), 0);
+    assert_eq!(u16::from_ne_bytes(indices[2..4].try_into().unwrap()), 1);
+}
+
+fn make_headless_state_with_views(
+    specs: &[(&str, &str, usize)],
+) -> (wayland_server::Display<gefach::state::GefachState>, gefach::state::GefachState, tempfile::TempDir, Vec<u64>) {
+    use gefach::state::GefachState;
+    use gefach::view::View;
+    use gefach::wayland::xdg_shell::ToplevelHandle;
+    use wayland_server::Display;
+
+    let tmp_cfg = tempfile::tempdir().unwrap();
+    let display: Display<GefachState> = Display::new().unwrap();
+    let dh = display.handle();
+    let mut state = GefachState::new(
+        dh,
+        "test-win-d".to_string(),
+        None,
+        Some(tmp_cfg.path().to_path_buf()),
+        false,
+    );
+    let mut ids = Vec::new();
+    for &(app_id, title, ws) in specs {
+        let tl = ToplevelHandle::default();
+        {
+            let mut inner = tl.inner.lock().unwrap();
+            inner.app_id = app_id.to_string();
+            inner.title = title.to_string();
+        }
+        let id = state.next_view_id;
+        state.next_view_id += 1;
+        state.views.push(View::new(id, tl, ws, true));
+        ids.push(id);
+    }
+    (display, state, tmp_cfg, ids)
+}
+
+#[test]
+fn toggle_show_desktop_minimizes_and_restores_without_closing() {
+    let (_display, mut state, _tmp, ids) = make_headless_state_with_views(&[
+        ("app-a", "Window A", 0),
+        ("app-b", "Window B", 0),
+        ("app-c", "Window C", 0),
+    ]);
+    let (a, b, c) = (ids[0], ids[1], ids[2]);
+
+    // Individually minimize C and focus B.
+    state.focus_view(Some(c));
+    state.execute_action(&Action::Iconify, Some(c));
+    state.focus_view(Some(b));
+    assert_eq!(state.active_view_id, Some(b));
+
+    // Win+D minimizes visible windows (A, B) without closing any window.
+    state.execute_action(&Action::ToggleShowDesktop, None);
+    assert_eq!(state.views.len(), 3);
+    assert_eq!(state.active_view_id, None);
+    for v in &state.views {
+        assert!(v.minimized, "expected view {} minimized", v.id);
+        assert!(!v.is_visible_on_workspace(0));
+    }
+
+    // Pressing Win+D again restores A and B, keeps individually minimized C minimized, focuses B.
+    state.execute_action(&Action::ToggleShowDesktop, None);
+    assert_eq!(state.views.len(), 3);
+    let va = state.views.iter().find(|v| v.id == a).unwrap();
+    let vb = state.views.iter().find(|v| v.id == b).unwrap();
+    let vc = state.views.iter().find(|v| v.id == c).unwrap();
+    assert!(!va.minimized);
+    assert!(!vb.minimized);
+    assert!(vc.minimized);
+    assert_eq!(state.active_view_id, Some(b));
+}
+
+#[test]
+fn alt_tab_includes_minimized_and_restores_single_window_after_show_desktop() {
+    let (_display, mut state, _tmp, ids) = make_headless_state_with_views(&[
+        ("app-a", "Window A", 0),
+        ("app-b", "Window B", 0),
+    ]);
+    let (a, b) = (ids[0], ids[1]);
+    state.focus_view(Some(b));
+
+    state.execute_action(&Action::ToggleShowDesktop, None);
+    assert_eq!(state.active_view_id, None);
+
+    // First Alt+Tab after Win+D shows BOTH minimized windows and selects index 0 (B).
+    state.execute_action(&Action::NextWindow, None);
+    let cycle = state.cycle.as_ref().expect("cycle OSD should open for minimized windows");
+    let cycle_ids: Vec<u64> = cycle.entries.iter().map(|e| e.view_id).collect();
+    assert_eq!(cycle_ids, vec![b, a]);
+    assert!(cycle.entries.iter().all(|e| e.label.contains("[minimized]")));
+    assert_eq!(cycle.selected, 0);
+    assert_eq!(cycle.selected_view_id(), Some(b));
+
+    // Step forward to A and activate it: only A is restored, B stays minimized.
+    state.execute_action(&Action::NextWindow, None);
+    let selected = state.cycle.take().unwrap().selected_view_id().unwrap();
+    assert_eq!(selected, a);
+    state.activate_view(selected);
+
+    let va = state.views.iter().find(|v| v.id == a).unwrap();
+    let vb = state.views.iter().find(|v| v.id == b).unwrap();
+    assert!(!va.minimized);
+    assert!(va.is_visible_on_workspace(0));
+    assert!(vb.minimized);
+    assert_eq!(state.active_view_id, Some(a));
+
+    // Alt+Tab again still includes both A (active) and B (minimized), selecting B at index 1.
+    state.execute_action(&Action::NextWindow, None);
+    let cycle2 = state.cycle.as_ref().expect("cycle OSD should open");
+    let cycle2_ids: Vec<u64> = cycle2.entries.iter().map(|e| e.view_id).collect();
+    assert_eq!(cycle2_ids, vec![a, b]);
+    assert_eq!(cycle2.selected, 1);
+    assert_eq!(cycle2.selected_view_id(), Some(b));
+}
+
+#[test]
+fn single_minimized_window_and_new_window_after_show_desktop() {
+    use gefach::view::View;
+    use gefach::wayland::xdg_shell::ToplevelHandle;
+
+    let (_display, mut state, _tmp, ids) =
+        make_headless_state_with_views(&[("foot", "Terminal", 0)]);
+    let a = ids[0];
+
+    state.focus_view(Some(a));
+    state.execute_action(&Action::Iconify, Some(a));
+    assert!(state.views[0].minimized);
+
+    // Alt+Tab opens with the single minimized window selected at index 0.
+    state.execute_action(&Action::NextWindow, None);
+    let cycle = state.cycle.as_ref().expect("single minimized window should appear in Alt+Tab");
+    assert_eq!(cycle.entries.len(), 1);
+    assert_eq!(cycle.selected, 0);
+    assert_eq!(cycle.selected_view_id(), Some(a));
+    state.cycle = None;
+
+    // Immediate switch restores and focuses A.
+    state.execute_action(&Action::NextWindowImmediate, None);
+    assert!(!state.views[0].minimized);
+    assert_eq!(state.active_view_id, Some(a));
+
+    // After Win+D, opening a new window D makes D immediately visible while A stays minimized.
+    state.execute_action(&Action::ToggleShowDesktop, None);
+    assert!(state.views[0].minimized);
+
+    let tl_d = ToplevelHandle::default();
+    {
+        let mut inner = tl_d.inner.lock().unwrap();
+        inner.app_id = "new-app".to_string();
+        inner.title = "New Window".to_string();
+    }
+    let d = state.next_view_id;
+    state.next_view_id += 1;
+    state.views.push(View::new(d, tl_d, 0, true));
+    state.focus_view(Some(d));
+
+    let va = state.views.iter().find(|v| v.id == a).unwrap();
+    let vd = state.views.iter().find(|v| v.id == d).unwrap();
+    assert!(va.minimized);
+    assert!(!vd.minimized);
+    assert!(vd.is_visible_on_workspace(0));
+
+    state.execute_action(&Action::NextWindow, None);
+    let cycle_ids: Vec<u64> =
+        state.cycle.as_ref().unwrap().entries.iter().map(|e| e.view_id).collect();
+    assert_eq!(cycle_ids, vec![d, a]);
+}
+
+#[test]
+fn client_list_combined_menu_targets_and_restores_minimized_window() {
+    use gefach::menu::MenuItem;
+
+    let (_display, mut state, _tmp, ids) = make_headless_state_with_views(&[
+        ("app-a", "Alpha", 0),
+        ("app-b", "Beta", 0),
+    ]);
+    let a = ids[0];
+    state.focus_view(Some(a));
+    state.execute_action(&Action::ToggleShowDesktop, None);
+    assert!(state.views.iter().find(|v| v.id == a).unwrap().minimized);
+
+    state.open_menu_by_id("client-list-combined-menu", true, None);
+    let menu = state.open_menu.take().expect("client-list-combined-menu opened");
+    let item_a = menu
+        .items
+        .into_iter()
+        .find_map(|item| match item {
+            MenuItem::Action {
+                label,
+                actions,
+                target_view_id,
+            } if target_view_id == Some(a) => Some((label, actions, target_view_id)),
+            _ => None,
+        })
+        .expect("entry for window A with target_view_id=Some(a)");
+
+    assert!(item_a.0.contains("[minimized]"));
+    for act in item_a.1 {
+        state.execute_action(&act, item_a.2);
+    }
+
+    let va = state.views.iter().find(|v| v.id == a).unwrap();
+    assert!(!va.minimized);
+    assert!(va.is_visible_on_workspace(0));
+    assert_eq!(state.active_view_id, Some(a));
+    assert_eq!(state.views.last().map(|v| v.id), Some(a));
+}
+
+#[test]
+fn firefox_subsurface_empty_input_region_passes_clicks_to_parent() {
+    use std::os::unix::io::AsFd;
+    use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
+
+    use gefach::input::{ButtonState, InputEvent, handle_input_event};
+    use gefach::output::{OutputModeInfo, OutputState};
+    use gefach::state::{GefachClientState, GefachState};
+    use wayland_client::protocol::{
+        wl_buffer, wl_compositor, wl_pointer, wl_region, wl_registry, wl_seat, wl_shm,
+        wl_shm_pool, wl_subcompositor, wl_subsurface, wl_surface,
+    };
+    use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
+    use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+    use wayland_server::Display;
+
+    #[derive(Default)]
+    struct CData {
+        compositor: Option<wl_compositor::WlCompositor>,
+        subcompositor: Option<wl_subcompositor::WlSubcompositor>,
+        shm: Option<wl_shm::WlShm>,
+        wm_base: Option<xdg_wm_base::XdgWmBase>,
+        seat: Option<wl_seat::WlSeat>,
+        pointer: Option<wl_pointer::WlPointer>,
+        enter_surfaces: Vec<wayland_client::backend::ObjectId>,
+        buttons: Vec<(u32, wl_pointer::ButtonState)>,
+        frames: usize,
+    }
+
+    impl Dispatch<wl_registry::WlRegistry, ()> for CData {
+        fn event(
+            state: &mut Self,
+            reg: &wl_registry::WlRegistry,
+            ev: wl_registry::Event,
+            _: &(),
+            _: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            if let wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } = ev
+            {
+                match interface.as_str() {
+                    "wl_compositor" => {
+                        state.compositor = Some(reg.bind(name, version.min(6), qh, ()));
+                    }
+                    "wl_subcompositor" => {
+                        state.subcompositor = Some(reg.bind(name, 1, qh, ()));
+                    }
+                    "wl_shm" => {
+                        state.shm = Some(reg.bind(name, version.min(2), qh, ()));
+                    }
+                    "xdg_wm_base" => {
+                        state.wm_base = Some(reg.bind(name, version.min(5), qh, ()));
+                    }
+                    "wl_seat" => {
+                        let seat: wl_seat::WlSeat = reg.bind(name, version.min(8), qh, ());
+                        state.pointer = Some(seat.get_pointer(qh, ()));
+                        state.seat = Some(seat);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    impl Dispatch<wl_compositor::WlCompositor, ()> for CData {
+        fn event(_: &mut Self, _: &wl_compositor::WlCompositor, _: wl_compositor::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+    }
+    impl Dispatch<wl_subcompositor::WlSubcompositor, ()> for CData {
+        fn event(_: &mut Self, _: &wl_subcompositor::WlSubcompositor, _: wl_subcompositor::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+    }
+    impl Dispatch<wl_surface::WlSurface, ()> for CData {
+        fn event(_: &mut Self, _: &wl_surface::WlSurface, _: wl_surface::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+    }
+    impl Dispatch<wl_subsurface::WlSubsurface, ()> for CData {
+        fn event(_: &mut Self, _: &wl_subsurface::WlSubsurface, _: wl_subsurface::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+    }
+    impl Dispatch<wl_region::WlRegion, ()> for CData {
+        fn event(_: &mut Self, _: &wl_region::WlRegion, _: wl_region::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+    }
+    impl Dispatch<wl_shm::WlShm, ()> for CData {
+        fn event(_: &mut Self, _: &wl_shm::WlShm, _: wl_shm::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+    }
+    impl Dispatch<wl_shm_pool::WlShmPool, ()> for CData {
+        fn event(_: &mut Self, _: &wl_shm_pool::WlShmPool, _: wl_shm_pool::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+    }
+    impl Dispatch<wl_buffer::WlBuffer, ()> for CData {
+        fn event(_: &mut Self, _: &wl_buffer::WlBuffer, _: wl_buffer::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+    }
+    impl Dispatch<xdg_wm_base::XdgWmBase, ()> for CData {
+        fn event(_: &mut Self, wm: &xdg_wm_base::XdgWmBase, ev: xdg_wm_base::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+            if let xdg_wm_base::Event::Ping { serial } = ev {
+                wm.pong(serial);
+            }
+        }
+    }
+    impl Dispatch<xdg_surface::XdgSurface, ()> for CData {
+        fn event(_: &mut Self, xs: &xdg_surface::XdgSurface, ev: xdg_surface::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+            if let xdg_surface::Event::Configure { serial } = ev {
+                xs.ack_configure(serial);
+            }
+        }
+    }
+    impl Dispatch<xdg_toplevel::XdgToplevel, ()> for CData {
+        fn event(_: &mut Self, _: &xdg_toplevel::XdgToplevel, _: xdg_toplevel::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+    }
+    impl Dispatch<wl_seat::WlSeat, ()> for CData {
+        fn event(_: &mut Self, _: &wl_seat::WlSeat, _: wl_seat::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+    }
+    impl Dispatch<wl_pointer::WlPointer, ()> for CData {
+        fn event(state: &mut Self, _: &wl_pointer::WlPointer, ev: wl_pointer::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+            match ev {
+                wl_pointer::Event::Enter { surface, .. } => {
+                    state.enter_surfaces.push(surface.id());
+                }
+                wl_pointer::Event::Button { button, state: WEnum::Value(st), .. } => {
+                    state.buttons.push((button, st));
+                }
+                wl_pointer::Event::Frame => {
+                    state.frames += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let pump = |conn: &Connection, display: &mut Display<GefachState>, state: &mut GefachState, eq: &mut wayland_client::EventQueue<CData>, cdata: &mut CData| {
+        for _ in 0..4 {
+            conn.flush().unwrap();
+            display.dispatch_clients(state).unwrap();
+            display.flush_clients().unwrap();
+            eq.dispatch_pending(cdata).unwrap();
+            if let Some(guard) = eq.prepare_read() {
+                let _ = guard.read();
+            }
+            eq.dispatch_pending(cdata).unwrap();
+        }
+    };
+
+    let tmp_cfg = tempfile::tempdir().unwrap();
+    let mut display: Display<GefachState> = Display::new().unwrap();
+    let mut dh = display.handle();
+    let mut state = GefachState::new(
+        dh.clone(),
+        "test-firefox-clicks".to_string(),
+        None,
+        Some(tmp_cfg.path().to_path_buf()),
+        false,
+    );
+    let mode = OutputModeInfo { width: 1280, height: 720, refresh_mhz: 60_000, preferred: true };
+    state.outputs.push(OutputState::new(
+        &dh,
+        "TEST-1".to_string(),
+        "test".to_string(),
+        (320, 180),
+        gefach::types::Subpixel::Unknown,
+        vec![mode],
+        mode,
+        Point::from((0, 0)),
+        Transform::Normal,
+        1.0,
+        true,
+    ));
+    state.refresh_outputs_and_notify();
+
+    let (server_sock, client_sock) = UnixStream::pair().unwrap();
+    dh.insert_client(server_sock, Arc::new(GefachClientState::default())).unwrap();
+    let conn = Connection::from_socket(client_sock).unwrap();
+    let mut eq = conn.new_event_queue::<CData>();
+    let qh = eq.handle();
+    let _reg = conn.display().get_registry(&qh, ());
+    let mut cdata = CData::default();
+    pump(&conn, &mut display, &mut state, &mut eq, &mut cdata);
+
+    let comp = cdata.compositor.clone().unwrap();
+    let subcomp = cdata.subcompositor.clone().unwrap();
+    let shm = cdata.shm.clone().unwrap();
+    let wm = cdata.wm_base.clone().unwrap();
+
+    // Create a shared 400x300 SHM buffer.
+    let (w, h) = (400i32, 300i32);
+    let stride = w * 4;
+    let size = (stride * h) as usize;
+    let shm_file = tempfile::tempfile().unwrap();
+    shm_file.set_len(size as u64).unwrap();
+    let pool = shm.create_pool(shm_file.as_fd(), size as i32, &qh, ());
+    let buf = pool.create_buffer(0, w, h, stride, wl_shm::Format::Argb8888, &qh, ());
+
+    // Parent GTK3-style xdg_toplevel surface.
+    let parent = comp.create_surface(&qh, ());
+    let xdg_surf = wm.get_xdg_surface(&parent, &qh, ());
+    let _toplevel = xdg_surf.get_toplevel(&qh, ());
+    xdg_surf.set_window_geometry(0, 0, w, h);
+    parent.attach(Some(&buf), 0, 0);
+    parent.commit();
+
+    // Child WebRender-style subsurface with EMPTY input region destroyed BEFORE commit.
+    let child = comp.create_surface(&qh, ());
+    let _sub = subcomp.get_subsurface(&child, &parent, &qh, ());
+    let empty_region = comp.create_region(&qh, ());
+    child.set_input_region(Some(&empty_region));
+    empty_region.destroy();
+    child.attach(Some(&buf), 0, 0);
+    child.commit();
+    parent.commit();
+    pump(&conn, &mut display, &mut state, &mut eq, &mut cdata);
+
+    let view_loc = state.views[0].location;
+    let server_parent_wl = state.views[0].toplevel.wl_surface();
+    let server_child_wl = gefach::wayland::compositor::SurfaceData::of(&server_parent_wl)
+        .unwrap()
+        .inner
+        .lock()
+        .unwrap()
+        .subsurfaces[0]
+        .clone();
+
+    // Move cursor into client area and click.
+    let cx = (view_loc.x + 100) as f64 / 1280.0;
+    let cy = (view_loc.y + 100) as f64 / 720.0;
+    handle_input_event(&mut state, InputEvent::PointerMotionAbsolute { norm_x: cx, norm_y: cy, time_msec: 10 });
+    handle_input_event(&mut state, InputEvent::PointerButton { button_code: 0x110, state: ButtonState::Pressed, time_msec: 11 });
+    handle_input_event(&mut state, InputEvent::PointerButton { button_code: 0x110, state: ButtonState::Released, time_msec: 12 });
+    pump(&conn, &mut display, &mut state, &mut eq, &mut cdata);
+
+    assert_eq!(cdata.enter_surfaces, vec![parent.id()], "click must reach parent surface, not WebRender subsurface");
+    assert_eq!(
+        cdata.buttons,
+        vec![
+            (0x110, wl_pointer::ButtonState::Pressed),
+            (0x110, wl_pointer::ButtonState::Released),
+        ]
+    );
+    assert!(cdata.frames >= 3);
+
+    // Non-empty input region with a subtracted hole: hole passes through to parent, rest hits child.
+    let hole_region = comp.create_region(&qh, ());
+    hole_region.add(0, 0, w, h);
+    hole_region.subtract(50, 50, 100, 100);
+    child.set_input_region(Some(&hole_region));
+    hole_region.destroy();
+    child.commit();
+    pump(&conn, &mut display, &mut state, &mut eq, &mut cdata);
+
+    let hit_hole = state
+        .surface_under(Point::from(((view_loc.x + 100) as f64, (view_loc.y + 100) as f64)))
+        .map(|(s, _)| s);
+    let hit_solid = state
+        .surface_under(Point::from(((view_loc.x + 250) as f64, (view_loc.y + 200) as f64)))
+        .map(|(s, _)| s);
+    assert_eq!(hit_hole, Some(server_parent_wl));
+    assert_eq!(hit_solid, Some(server_child_wl.clone()));
+
+    // set_input_region(None) resets subsurface to accept input everywhere again.
+    child.set_input_region(None);
+    child.commit();
+    pump(&conn, &mut display, &mut state, &mut eq, &mut cdata);
+
+    let hit_reset = state
+        .surface_under(Point::from(((view_loc.x + 100) as f64, (view_loc.y + 100) as f64)))
+        .map(|(s, _)| s);
+    assert_eq!(hit_reset, Some(server_child_wl));
+}
+
+#[test]
+fn xdg_popup_anchor_gravity_hit_test_and_click_delivery() {
+    use std::os::unix::io::AsFd;
+    use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
+
+    use gefach::input::{ButtonState, InputEvent, handle_input_event};
+    use gefach::output::{OutputModeInfo, OutputState};
+    use gefach::state::{GefachClientState, GefachState};
+    use gefach::wayland::xdg_shell::PositionerState;
+    use wayland_client::protocol::{
+        wl_buffer, wl_compositor, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool,
+        wl_surface,
+    };
+    use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum};
+    use wayland_protocols::xdg::shell::client::{
+        xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base,
+    };
+    use wayland_protocols::xdg::shell::server::xdg_positioner::{Anchor, Gravity};
+    use wayland_server::Display;
+
+    // Verify PositionerState anchor/gravity math directly.
+    let pos = PositionerState {
+        size: (120, 80),
+        anchor_rect: (200, 100, 50, 30),
+        offset: (4, -2),
+        anchor: Anchor::BottomRight,
+        gravity: Gravity::BottomLeft,
+    };
+    // Anchor point = (250, 130); BottomLeft gravity -> (250 - 120, 130) = (130, 130); + offset -> (134, 128).
+    assert_eq!(pos.get_geometry(), Rectangle::new(Point::new(134, 128), Size::new(120, 80)));
+
+    #[derive(Default)]
+    struct CData {
+        compositor: Option<wl_compositor::WlCompositor>,
+        shm: Option<wl_shm::WlShm>,
+        wm_base: Option<xdg_wm_base::XdgWmBase>,
+        seat: Option<wl_seat::WlSeat>,
+        pointer: Option<wl_pointer::WlPointer>,
+        enter_surfaces: Vec<wayland_client::backend::ObjectId>,
+        buttons: Vec<(u32, wl_pointer::ButtonState)>,
+        popup_done: bool,
+    }
+
+    impl Dispatch<wl_registry::WlRegistry, ()> for CData {
+        fn event(
+            state: &mut Self,
+            reg: &wl_registry::WlRegistry,
+            ev: wl_registry::Event,
+            _: &(),
+            _: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            if let wl_registry::Event::Global { name, interface, version } = ev {
+                match interface.as_str() {
+                    "wl_compositor" => state.compositor = Some(reg.bind(name, version.min(6), qh, ())),
+                    "wl_shm" => state.shm = Some(reg.bind(name, version.min(2), qh, ())),
+                    "xdg_wm_base" => state.wm_base = Some(reg.bind(name, version.min(5), qh, ())),
+                    "wl_seat" => {
+                        let seat: wl_seat::WlSeat = reg.bind(name, version.min(8), qh, ());
+                        state.pointer = Some(seat.get_pointer(qh, ()));
+                        state.seat = Some(seat);
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    impl Dispatch<wl_compositor::WlCompositor, ()> for CData {
+        fn event(_: &mut Self, _: &wl_compositor::WlCompositor, _: wl_compositor::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+    }
+    impl Dispatch<wl_surface::WlSurface, ()> for CData {
+        fn event(_: &mut Self, _: &wl_surface::WlSurface, _: wl_surface::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+    }
+    impl Dispatch<wl_shm::WlShm, ()> for CData {
+        fn event(_: &mut Self, _: &wl_shm::WlShm, _: wl_shm::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+    }
+    impl Dispatch<wl_shm_pool::WlShmPool, ()> for CData {
+        fn event(_: &mut Self, _: &wl_shm_pool::WlShmPool, _: wl_shm_pool::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+    }
+    impl Dispatch<wl_buffer::WlBuffer, ()> for CData {
+        fn event(_: &mut Self, _: &wl_buffer::WlBuffer, _: wl_buffer::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+    }
+    impl Dispatch<xdg_wm_base::XdgWmBase, ()> for CData {
+        fn event(_: &mut Self, wm: &xdg_wm_base::XdgWmBase, ev: xdg_wm_base::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+            if let xdg_wm_base::Event::Ping { serial } = ev {
+                wm.pong(serial);
+            }
+        }
+    }
+    impl Dispatch<xdg_positioner::XdgPositioner, ()> for CData {
+        fn event(_: &mut Self, _: &xdg_positioner::XdgPositioner, _: xdg_positioner::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+    }
+    impl Dispatch<xdg_surface::XdgSurface, ()> for CData {
+        fn event(_: &mut Self, xs: &xdg_surface::XdgSurface, ev: xdg_surface::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+            if let xdg_surface::Event::Configure { serial } = ev {
+                xs.ack_configure(serial);
+            }
+        }
+    }
+    impl Dispatch<xdg_toplevel::XdgToplevel, ()> for CData {
+        fn event(_: &mut Self, _: &xdg_toplevel::XdgToplevel, _: xdg_toplevel::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+    }
+    impl Dispatch<xdg_popup::XdgPopup, ()> for CData {
+        fn event(state: &mut Self, _: &xdg_popup::XdgPopup, ev: xdg_popup::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+            if let xdg_popup::Event::PopupDone = ev {
+                state.popup_done = true;
+            }
+        }
+    }
+    impl Dispatch<wl_seat::WlSeat, ()> for CData {
+        fn event(_: &mut Self, _: &wl_seat::WlSeat, _: wl_seat::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+    }
+    impl Dispatch<wl_pointer::WlPointer, ()> for CData {
+        fn event(state: &mut Self, _: &wl_pointer::WlPointer, ev: wl_pointer::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+            match ev {
+                wl_pointer::Event::Enter { surface, .. } => state.enter_surfaces.push(surface.id()),
+                wl_pointer::Event::Button { button, state: WEnum::Value(st), .. } => state.buttons.push((button, st)),
+                _ => {}
+            }
+        }
+    }
+
+    let pump = |conn: &Connection, display: &mut Display<GefachState>, state: &mut GefachState, eq: &mut wayland_client::EventQueue<CData>, cdata: &mut CData| {
+        for _ in 0..4 {
+            conn.flush().unwrap();
+            display.dispatch_clients(state).unwrap();
+            display.flush_clients().unwrap();
+            eq.dispatch_pending(cdata).unwrap();
+            if let Some(guard) = eq.prepare_read() {
+                let _ = guard.read();
+            }
+            eq.dispatch_pending(cdata).unwrap();
+        }
+    };
+
+    let tmp_cfg = tempfile::tempdir().unwrap();
+    let mut display: Display<GefachState> = Display::new().unwrap();
+    let mut dh = display.handle();
+    let mut state = GefachState::new(
+        dh.clone(),
+        "test-popup".to_string(),
+        None,
+        Some(tmp_cfg.path().to_path_buf()),
+        false,
+    );
+    let mode = OutputModeInfo { width: 1280, height: 720, refresh_mhz: 60_000, preferred: true };
+    state.outputs.push(OutputState::new(
+        &dh,
+        "TEST-1".to_string(),
+        "test".to_string(),
+        (320, 180),
+        gefach::types::Subpixel::Unknown,
+        vec![mode],
+        mode,
+        Point::from((0, 0)),
+        Transform::Normal,
+        1.0,
+        true,
+    ));
+    state.refresh_outputs_and_notify();
+
+    let (server_sock, client_sock) = UnixStream::pair().unwrap();
+    dh.insert_client(server_sock, Arc::new(GefachClientState::default())).unwrap();
+    let conn = Connection::from_socket(client_sock).unwrap();
+    let mut eq = conn.new_event_queue::<CData>();
+    let qh = eq.handle();
+    let _reg = conn.display().get_registry(&qh, ());
+    let mut cdata = CData::default();
+    pump(&conn, &mut display, &mut state, &mut eq, &mut cdata);
+
+    let comp = cdata.compositor.clone().unwrap();
+    let shm = cdata.shm.clone().unwrap();
+    let wm = cdata.wm_base.clone().unwrap();
+    let seat = cdata.seat.clone().unwrap();
+
+    let shm_file = tempfile::tempfile().unwrap();
+    shm_file.set_len((400 * 300 * 4) as u64).unwrap();
+    let pool = shm.create_pool(shm_file.as_fd(), 400 * 300 * 4, &qh, ());
+    let parent_buf = pool.create_buffer(0, 400, 300, 400 * 4, wl_shm::Format::Argb8888, &qh, ());
+    let popup_buf = pool.create_buffer(0, 120, 80, 120 * 4, wl_shm::Format::Argb8888, &qh, ());
+
+    let parent = comp.create_surface(&qh, ());
+    let parent_xdg = wm.get_xdg_surface(&parent, &qh, ());
+    let _tl = parent_xdg.get_toplevel(&qh, ());
+    parent_xdg.set_window_geometry(0, 0, 400, 300);
+    parent.attach(Some(&parent_buf), 0, 0);
+    parent.commit();
+
+    let positioner = wm.create_positioner(&qh, ());
+    positioner.set_size(120, 80);
+    positioner.set_anchor_rect(200, 100, 50, 30);
+    positioner.set_anchor(xdg_positioner::Anchor::BottomRight);
+    positioner.set_gravity(xdg_positioner::Gravity::BottomLeft);
+
+    let popup_surf = comp.create_surface(&qh, ());
+    let popup_xdg = wm.get_xdg_surface(&popup_surf, &qh, ());
+    let popup = popup_xdg.get_popup(Some(&parent_xdg), &positioner, &qh, ());
+    popup.grab(&seat, 1);
+    popup_surf.attach(Some(&popup_buf), 0, 0);
+    popup_surf.commit();
+    pump(&conn, &mut display, &mut state, &mut eq, &mut cdata);
+
+    let view_loc = state.views[0].location;
+    let expected_popup_loc: Point<i32, gefach::types::Logical> =
+        Point::new(view_loc.x + 130, view_loc.y + 130);
+    let server_popup_wl = state.xdg_shell_state.popups[0].wl_surface.clone();
+    assert_eq!(state.xdg_shell_state.popups[0].geometry, Rectangle::new(Point::new(130, 130), Size::new(120, 80)));
+    assert_eq!(
+        state
+            .surface_under(Point::from(((expected_popup_loc.x + 20) as f64, (expected_popup_loc.y + 20) as f64)))
+            .map(|(s, _)| s),
+        Some(server_popup_wl)
+    );
+
+    // Move and click inside popup.
+    let px = (expected_popup_loc.x + 20) as f64 / 1280.0;
+    let py = (expected_popup_loc.y + 20) as f64 / 720.0;
+    handle_input_event(&mut state, InputEvent::PointerMotionAbsolute { norm_x: px, norm_y: py, time_msec: 20 });
+    handle_input_event(&mut state, InputEvent::PointerButton { button_code: 0x110, state: ButtonState::Pressed, time_msec: 21 });
+    handle_input_event(&mut state, InputEvent::PointerButton { button_code: 0x110, state: ButtonState::Released, time_msec: 22 });
+    pump(&conn, &mut display, &mut state, &mut eq, &mut cdata);
+
+    assert_eq!(cdata.enter_surfaces.last(), Some(&popup_surf.id()));
+    assert_eq!(
+        cdata.buttons,
+        vec![
+            (0x110, wl_pointer::ButtonState::Pressed),
+            (0x110, wl_pointer::ButtonState::Released),
+        ]
+    );
+    assert!(!cdata.popup_done);
+
+    // Click outside popup -> dismisses grabbed popup with PopupDone.
+    let ox = 10.0 / 1280.0;
+    let oy = 10.0 / 720.0;
+    handle_input_event(&mut state, InputEvent::PointerMotionAbsolute { norm_x: ox, norm_y: oy, time_msec: 30 });
+    handle_input_event(&mut state, InputEvent::PointerButton { button_code: 0x110, state: ButtonState::Pressed, time_msec: 31 });
+    pump(&conn, &mut display, &mut state, &mut eq, &mut cdata);
+    assert!(cdata.popup_done);
+}
+
+#[test]
+fn window_switcher_osd_config_parsing_and_output_filtering() {
+    use gefach::config::rcxml::WindowSwitcherOutputFilter;
+    use gefach::output::{OutputModeInfo, OutputState};
+    use gefach::render::{RenderItem, collect_output_render_items};
+
+    // 1. Config parsing variants
+    let mut rc = RcXml::default();
+    rc.merge_xml(r#"<gefach_config><windowSwitcher><osd show="no" /></windowSwitcher></gefach_config>"#).unwrap();
+    assert!(!rc.switcher_osd_show);
+
+    let mut rc = RcXml::default();
+    rc.merge_xml(r#"<gefach_config><windowSwitcher><osd output="focused" /></windowSwitcher></gefach_config>"#).unwrap();
+    assert!(rc.switcher_osd_show);
+    assert_eq!(rc.switcher_output_filter, WindowSwitcherOutputFilter::Focused);
+
+    let mut rc = RcXml::default();
+    rc.merge_xml(r#"<gefach_config><windowSwitcher><osd output="cursor" /></windowSwitcher></gefach_config>"#).unwrap();
+    assert_eq!(rc.switcher_output_filter, WindowSwitcherOutputFilter::Cursor);
+
+    let mut rc = RcXml::default();
+    rc.merge_xml(r#"<gefach_config><windowSwitcher><osd output="primary" /></windowSwitcher></gefach_config>"#).unwrap();
+    assert_eq!(rc.switcher_output_filter, WindowSwitcherOutputFilter::Primary);
+
+    let mut rc = RcXml::default();
+    rc.merge_xml(r#"<gefach_config><windowSwitcher><osd output="HDMI-A-1" /></windowSwitcher></gefach_config>"#).unwrap();
+    assert_eq!(
+        rc.switcher_output_filter,
+        WindowSwitcherOutputFilter::Named("HDMI-A-1".to_string())
+    );
+
+    let mut rc = RcXml::default();
+    rc.merge_xml(r#"<gefach_config><windowSwitcher><osd><show>no</show><output>cursor</output></osd></windowSwitcher></gefach_config>"#).unwrap();
+    assert!(!rc.switcher_osd_show);
+    assert_eq!(rc.switcher_output_filter, WindowSwitcherOutputFilter::Cursor);
+
+    let mut rc = RcXml::default();
+    rc.merge_xml(r#"<gefach_config><windowSwitcher show="no" /></gefach_config>"#).unwrap();
+    assert!(!rc.switcher_osd_show);
+
+    // 2. Multi-monitor render filtering
+    let (_display, mut state, _tmp, ids) = make_headless_state_with_views(&[
+        ("app-a", "Window A", 0),
+        ("app-b", "Window B", 0),
+    ]);
+    let dh = state.display_handle.clone();
+    let mode = OutputModeInfo { width: 1280, height: 720, refresh_mhz: 60_000, preferred: true };
+    state.outputs.push(OutputState::new(
+        &dh,
+        "DP-1".to_string(),
+        "primary".to_string(),
+        (320, 180),
+        gefach::types::Subpixel::Unknown,
+        vec![mode],
+        mode,
+        Point::from((0, 0)),
+        Transform::Normal,
+        1.0,
+        true,
+    ));
+    state.outputs.push(OutputState::new(
+        &dh,
+        "HDMI-A-1".to_string(),
+        "secondary".to_string(),
+        (320, 180),
+        gefach::types::Subpixel::Unknown,
+        vec![mode],
+        mode,
+        Point::from((1280, 0)),
+        Transform::Normal,
+        1.0,
+        false,
+    ));
+    // Place active view B on secondary monitor (HDMI-A-1) and cursor on primary (DP-1).
+    let b = ids[1];
+    state.views.iter_mut().find(|v| v.id == b).unwrap().location = Point::from((1400, 100));
+    state.focus_view(Some(b));
+    state.cursor_pos = Point::from((100.0, 100.0));
+    // Keep views minimized so SSD titlebars aren't emitted; also check exact OSD buffer ID.
+    for v in &mut state.views {
+        v.minimized = true;
+    }
+
+    state.execute_action(&Action::NextWindow, None);
+    let osd_buf_id = state.cycle.as_ref().unwrap().osd_buffer.as_ref().unwrap().0.id;
+
+    let has_osd = |st: &mut gefach::state::GefachState, out: &str| -> bool {
+        collect_output_render_items(st, out, false).iter().any(|item| match item {
+            RenderItem::Pixel { buffer, .. } => buffer.id == osd_buf_id,
+            _ => false,
+        })
+    };
+
+    // show = false -> neither monitor
+    state.rc.switcher_osd_show = false;
+    state.rc.switcher_output_filter = WindowSwitcherOutputFilter::All;
+    assert!(!has_osd(&mut state, "DP-1"));
+    assert!(!has_osd(&mut state, "HDMI-A-1"));
+
+    // All -> both monitors
+    state.rc.switcher_osd_show = true;
+    state.rc.switcher_output_filter = WindowSwitcherOutputFilter::All;
+    assert!(has_osd(&mut state, "DP-1"));
+    assert!(has_osd(&mut state, "HDMI-A-1"));
+
+    // Focused -> only HDMI-A-1 (where active view B lives)
+    state.rc.switcher_output_filter = WindowSwitcherOutputFilter::Focused;
+    assert!(!has_osd(&mut state, "DP-1"));
+    assert!(has_osd(&mut state, "HDMI-A-1"));
+
+    // Cursor -> only DP-1 (where cursor at 100,100 lives)
+    state.rc.switcher_output_filter = WindowSwitcherOutputFilter::Cursor;
+    assert!(has_osd(&mut state, "DP-1"));
+    assert!(!has_osd(&mut state, "HDMI-A-1"));
+
+    // Primary -> only DP-1
+    state.rc.switcher_output_filter = WindowSwitcherOutputFilter::Primary;
+    assert!(has_osd(&mut state, "DP-1"));
+    assert!(!has_osd(&mut state, "HDMI-A-1"));
+
+    // Named("HDMI-A-1") -> only HDMI-A-1
+    state.rc.switcher_output_filter = WindowSwitcherOutputFilter::Named("HDMI-A-1".to_string());
+    assert!(!has_osd(&mut state, "DP-1"));
+    assert!(has_osd(&mut state, "HDMI-A-1"));
+}

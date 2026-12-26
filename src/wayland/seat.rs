@@ -226,8 +226,16 @@ impl KeyboardState {
             .first()
             .copied()
             .unwrap_or(modified_sym);
-        let latin_sym =
-            self.keymap.key_get_syms_by_level(xkb_code, 0, 0).first().copied().unwrap_or(base_sym);
+        let latin_sym = (0..self.keymap.num_layouts())
+            .find_map(|layout| {
+                self.keymap
+                    .key_get_syms_by_level(xkb_code, layout, 0)
+                    .first()
+                    .copied()
+                    .filter(|s| (0x20..=0x7e).contains(&s.raw()))
+            })
+            .or_else(|| self.keymap.key_get_syms_by_level(xkb_code, 0, 0).first().copied())
+            .unwrap_or(base_sym);
 
         let dir = if pressed {
             xkb::KeyDirection::Down
@@ -345,11 +353,18 @@ impl PointerState {
         self.resources.retain(Resource::is_alive);
         let next_surface = target.as_ref().map(|(s, _)| s);
         if self.focus.as_ref() != next_surface {
+            let next_client = target.as_ref().and_then(|(s, _)| s.client());
             if let Some(prev) = self.focus.take() {
-                if let Some(c) = prev.client() {
-                    for p in &self.resources {
-                        if p.client().as_ref() == Some(&c) {
-                            p.leave(serial, &prev);
+                if prev.is_alive() {
+                    if let Some(prev_client) = prev.client() {
+                        let same_client = next_client.as_ref() == Some(&prev_client);
+                        for p in &self.resources {
+                            if p.client().as_ref() == Some(&prev_client) {
+                                p.leave(serial, &prev);
+                                if !same_client && p.version() >= 5 {
+                                    p.frame();
+                                }
+                            }
                         }
                     }
                 }

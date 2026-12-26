@@ -42,13 +42,28 @@ impl CycleState {
         font: &FontRenderer,
         font_size: f32,
     ) -> Option<Self> {
+        Self::start_with_active(entries, forward, true, theme, font, font_size)
+    }
+
+    pub fn start_with_active(
+        entries: Vec<CycleEntry>,
+        forward: bool,
+        has_active_first: bool,
+        theme: &Theme,
+        font: &FontRenderer,
+        font_size: f32,
+    ) -> Option<Self> {
         if entries.is_empty() {
             return None;
         }
         let selected = if entries.len() == 1 {
             0
         } else if forward {
-            1
+            if has_active_first {
+                1
+            } else {
+                0
+            }
         } else {
             entries.len() - 1
         };

@@ -34,6 +34,7 @@ use gefach::backend::udev::{UdevData, run_udev};
 use gefach::backend::winit::{WinitData, run_winit};
 use gefach::config::session::{
     run_autostart_entries, run_shutdown, spawn_async, spawn_primary_client,
+    stop_systemd_session_target, sync_activation_environment,
 };
 use gefach::ipc::{LayoutCommand, LayoutIpcServer, resolve_layout_socket_path};
 use gefach::state::{GefachClientState, GefachState};
@@ -143,6 +144,7 @@ fn export_session_env(socket_name: &str, layout_socket: Option<&std::path::Path>
         std::env::set_var("WAYLAND_DISPLAY", socket_name);
         std::env::set_var("XDG_CURRENT_DESKTOP", "gefach:wlroots");
         std::env::set_var("XDG_SESSION_DESKTOP", "gefach");
+        std::env::set_var("XDG_SESSION_TYPE", "wayland");
         if let Some(p) = layout_socket {
             std::env::set_var("GEFACH_LAYOUT_SOCKET", p);
         }
@@ -288,9 +290,14 @@ fn main() -> Result<()> {
     let startup_cmd = args.startup.clone();
     let session_cmd = args.session.clone();
 
+    let is_drm_session = matches!(backend_kind, BackendKind::Drm | BackendKind::Auto);
+
     let run_startup = move |state: &mut GefachState| {
         let ipc_path = state.layout_ipc.as_ref().map(|s| s.path().to_path_buf());
         export_session_env(&state.socket_name, ipc_path.as_deref());
+        if is_drm_session {
+            sync_activation_environment();
+        }
         if let Some(ref cmd) = session_cmd {
             if let Some(child) = spawn_primary_client(cmd) {
                 state.primary_client_pid = Some(child.id());
@@ -453,6 +460,9 @@ fn main() -> Result<()> {
         }
     }
 
+    if is_drm_session {
+        stop_systemd_session_target();
+    }
     run_shutdown(config_dir.as_deref(), merge_config);
     info!("gefach exited cleanly");
     Ok(())

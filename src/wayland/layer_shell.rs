@@ -157,59 +157,24 @@ impl LayerMap {
 
         for (handle, geo) in &mut self.layers {
             let st = handle.inner.lock().unwrap();
-            let (mut req_w, mut req_h) = (st.size.0 as i32, st.size.1 as i32);
+            let (req_w, req_h) = (st.size.0 as i32, st.size.1 as i32);
             let anchor = st.anchor;
             let (mt, mr, mb, ml) = st.margin;
             let excl = st.exclusive_zone;
             let surf_sz = SurfaceData::logical_size(&st.wl_surface);
             drop(st);
 
-            let area_w = (right - left).max(1);
-            let area_h = (bottom - top).max(1);
-
-            let h_both = anchor.contains(Anchor::Left | Anchor::Right);
-            let v_both = anchor.contains(Anchor::Top | Anchor::Bottom);
-
-            if req_w == 0 && h_both {
-                req_w = (area_w - ml - mr).max(1);
-            } else if req_w == 0 {
-                req_w = surf_sz.w.max(0);
-            }
-            if req_h == 0 && v_both {
-                req_h = (area_h - mt - mb).max(1);
-            } else if req_h == 0 {
-                req_h = surf_sz.h.max(0);
-            }
-
-            let x = if anchor.contains(Anchor::Left) {
-                left + ml
-            } else if anchor.contains(Anchor::Right) {
-                right - mr - req_w
-            } else {
-                left + (area_w - req_w) / 2
-            };
-
-            let y = if anchor.contains(Anchor::Top) {
-                top + mt
-            } else if anchor.contains(Anchor::Bottom) {
-                bottom - mb - req_h
-            } else {
-                top + (area_h - req_h) / 2
-            };
-
-            *geo = Rectangle::new(Point::new(x, y), Size::new(req_w.max(0), req_h.max(0)));
-
-            if excl > 0 {
-                if anchor.contains(Anchor::Top) && !anchor.contains(Anchor::Bottom) {
-                    top = (top + mt + excl).min(bottom - 1);
-                } else if anchor.contains(Anchor::Bottom) && !anchor.contains(Anchor::Top) {
-                    bottom = (bottom - mb - excl).max(top + 1);
-                } else if anchor.contains(Anchor::Left) && !anchor.contains(Anchor::Right) {
-                    left = (left + ml + excl).min(right - 1);
-                } else if anchor.contains(Anchor::Right) && !anchor.contains(Anchor::Left) {
-                    right = (right - mr - excl).max(left + 1);
-                }
-            }
+            let (geo_rect, next_zone) = compute_layer_geometry(
+                output_size,
+                (left, top, right, bottom),
+                (req_w, req_h),
+                anchor,
+                (mt, mr, mb, ml),
+                excl,
+                surf_sz,
+            );
+            *geo = geo_rect;
+            (left, top, right, bottom) = next_zone;
         }
 
         self.non_exclusive_zone = Rectangle::new(
@@ -217,6 +182,74 @@ impl LayerMap {
             Size::new((right - left).max(1), (bottom - top).max(1)),
         );
     }
+}
+
+fn compute_layer_geometry(
+    output_size: Size<i32, Logical>,
+    zone: (i32, i32, i32, i32),
+    requested_size: (i32, i32),
+    anchor: Anchor,
+    margin: (i32, i32, i32, i32),
+    excl: i32,
+    surf_sz: Size<i32, Logical>,
+) -> (Rectangle<i32, Logical>, (i32, i32, i32, i32)) {
+    let (mut left, mut top, mut right, mut bottom) = zone;
+    let (mut req_w, mut req_h) = requested_size;
+    let (mt, mr, mb, ml) = margin;
+
+    let (bounds_l, bounds_t, bounds_r, bounds_b) = if excl == -1 {
+        (0, 0, output_size.w.max(1), output_size.h.max(1))
+    } else {
+        (left, top, right, bottom)
+    };
+    let area_w = (bounds_r - bounds_l).max(1);
+    let area_h = (bounds_b - bounds_t).max(1);
+
+    let h_both = anchor.contains(Anchor::Left | Anchor::Right);
+    let v_both = anchor.contains(Anchor::Top | Anchor::Bottom);
+
+    if req_w == 0 && h_both {
+        req_w = (area_w - ml - mr).max(1);
+    } else if req_w == 0 {
+        req_w = surf_sz.w.max(0);
+    }
+    if req_h == 0 && v_both {
+        req_h = (area_h - mt - mb).max(1);
+    } else if req_h == 0 {
+        req_h = surf_sz.h.max(0);
+    }
+
+    let x = if anchor.contains(Anchor::Left) {
+        bounds_l + ml
+    } else if anchor.contains(Anchor::Right) {
+        bounds_r - mr - req_w
+    } else {
+        bounds_l + (area_w - req_w) / 2
+    };
+
+    let y = if anchor.contains(Anchor::Top) {
+        bounds_t + mt
+    } else if anchor.contains(Anchor::Bottom) {
+        bounds_b - mb - req_h
+    } else {
+        bounds_t + (area_h - req_h) / 2
+    };
+
+    let geo = Rectangle::new(Point::new(x, y), Size::new(req_w.max(0), req_h.max(0)));
+
+    if excl > 0 {
+        if anchor.contains(Anchor::Top) && !anchor.contains(Anchor::Bottom) {
+            top = (top + mt + excl).min(bottom - 1);
+        } else if anchor.contains(Anchor::Bottom) && !anchor.contains(Anchor::Top) {
+            bottom = (bottom - mb - excl).max(top + 1);
+        } else if anchor.contains(Anchor::Left) && !anchor.contains(Anchor::Right) {
+            left = (left + ml + excl).min(right - 1);
+        } else if anchor.contains(Anchor::Right) && !anchor.contains(Anchor::Left) {
+            right = (right - mr - excl).max(left + 1);
+        }
+    }
+
+    (geo, (left, top, right, bottom))
 }
 
 pub struct LayerShellState {
@@ -361,4 +394,53 @@ impl Dispatch<ZwlrLayerSurfaceV1, LayerSurfaceHandle> for GefachState {
 
 pub fn layer_surface_wl_output(output: Option<&WlOutput>) -> Option<WlOutput> {
     output.cloned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layer_map_exclusive_zone_minus_one_ignores_panel_zone() {
+        let out_size = Size::new(2560, 1440);
+        let initial_zone = (0, 0, out_size.w, out_size.h);
+
+        // Top panel reserving 32px.
+        let (panel_geo, zone_after_panel) = compute_layer_geometry(
+            out_size,
+            initial_zone,
+            (0, 32),
+            Anchor::Top | Anchor::Left | Anchor::Right,
+            (0, 0, 0, 0),
+            32,
+            Size::new(0, 0),
+        );
+        assert_eq!(panel_geo, Rectangle::new(Point::new(0, 0), Size::new(2560, 32)));
+        assert_eq!(zone_after_panel, (0, 32, 2560, 1440));
+
+        // Fullscreen overlay (e.g. slurp) with exclusive_zone == -1 must cover full output.
+        let (overlay_geo, zone_after_overlay) = compute_layer_geometry(
+            out_size,
+            zone_after_panel,
+            (0, 0),
+            Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right,
+            (0, 0, 0, 0),
+            -1,
+            Size::new(0, 0),
+        );
+        assert_eq!(overlay_geo, Rectangle::new(Point::new(0, 0), Size::new(2560, 1440)));
+        assert_eq!(zone_after_overlay, zone_after_panel);
+
+        // Normal surface with exclusive_zone == 0 still respects the panel zone.
+        let (normal_geo, _) = compute_layer_geometry(
+            out_size,
+            zone_after_panel,
+            (0, 0),
+            Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right,
+            (0, 0, 0, 0),
+            0,
+            Size::new(0, 0),
+        );
+        assert_eq!(normal_geo, Rectangle::new(Point::new(0, 32), Size::new(2560, 1408)));
+    }
 }

@@ -151,6 +151,55 @@ pub fn handle_input_event(state: &mut GefachState, event: InputEvent) {
     }
 }
 
+/// Tracks pure modifier-chord keybind state (e.g. `Alt+Shift` or `Super`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ModifierChordState {
+    pub peak: Modifiers,
+    pub dirty: bool,
+}
+
+impl ModifierChordState {
+    pub fn on_key_press(&mut self, mod_bit: Option<Modifiers>, norm_mods: Modifiers) {
+        if let Some(bit) = mod_bit {
+            if self.peak.is_empty() {
+                self.dirty = false;
+            }
+            self.peak |= norm_mods | bit;
+        } else if !norm_mods.is_empty() || !self.peak.is_empty() {
+            self.dirty = true;
+        }
+    }
+
+    pub fn on_pointer_activity(&mut self) {
+        if !self.peak.is_empty() {
+            self.dirty = true;
+        }
+    }
+
+    /// Evaluate a modifier key release; returns `Some(chord_peak)` if a clean chord should fire.
+    pub fn candidate_on_modifier_release(
+        &self,
+        cycle_active: bool,
+        menu_active: bool,
+    ) -> Option<Modifiers> {
+        if !self.dirty && !self.peak.is_empty() && !cycle_active && !menu_active {
+            Some(self.peak)
+        } else {
+            None
+        }
+    }
+
+    pub fn finish_modifier_release(&mut self, fired: bool, norm_mods: Modifiers) {
+        if fired {
+            self.dirty = true;
+        }
+        if norm_mods.is_empty() {
+            self.peak = Modifiers::empty();
+            self.dirty = false;
+        }
+    }
+}
+
 fn handle_keyboard(state: &mut GefachState, keycode: u32, key_state: KeyState, time: u32) {
     let serial = next_serial();
     let is_release = key_state == KeyState::Released;
@@ -167,8 +216,10 @@ fn handle_keyboard(state: &mut GefachState, keycode: u32, key_state: KeyState, t
     let mut step_cycle: Option<bool> = None;
     let mut menu_nav: Option<MenuNav> = None;
 
-    let mut mod_chord_peak = state.mod_chord_peak;
-    let mut mod_chord_dirty = state.mod_chord_dirty;
+    let mut chord = ModifierChordState {
+        peak: state.mod_chord_peak,
+        dirty: state.mod_chord_dirty,
+    };
 
     state.seat.keyboard.process_key(keycode, !is_release, serial, time, |mods, info| {
         let raw_sym = info.modified_sym;
@@ -179,11 +230,7 @@ fn handle_keyboard(state: &mut GefachState, keycode: u32, key_state: KeyState, t
         let mod_bit = modifier_bit_for_keysym(base_sym);
 
         if !is_release {
-            if mod_bit.is_some() {
-                mod_chord_peak |= norm_mods;
-            } else {
-                mod_chord_dirty = true;
-            }
+            chord.on_key_press(mod_bit, norm_mods);
         }
 
         // Ctrl+Alt+F1..F12 VT switch
@@ -195,20 +242,36 @@ fn handle_keyboard(state: &mut GefachState, keycode: u32, key_state: KeyState, t
         }
 
         // Release Alt commits Alt-Tab window switcher cycle
-        if cycle_active && is_release && !mods.alt {
-            commit_cycle = true;
+        if cycle_active {
+            if is_release && !mods.alt {
+                chord.finish_modifier_release(true, norm_mods);
+                commit_cycle = true;
+                return KeyFilterResult::Intercept;
+            }
+            if !is_release {
+                match raw_sym.raw() {
+                    keysyms::KEY_Escape => {
+                        cancel_cycle = true;
+                    }
+                    keysyms::KEY_Return | keysyms::KEY_KP_Enter => {
+                        commit_cycle = true;
+                    }
+                    keysyms::KEY_Tab | keysyms::KEY_ISO_Left_Tab => {
+                        step_cycle = Some(!mods.shift);
+                    }
+                    keysyms::KEY_Down | keysyms::KEY_Right => {
+                        step_cycle = Some(true);
+                    }
+                    keysyms::KEY_Up | keysyms::KEY_Left => {
+                        step_cycle = Some(false);
+                    }
+                    _ => {}
+                }
+            }
+            if is_release {
+                chord.finish_modifier_release(false, norm_mods);
+            }
             return KeyFilterResult::Intercept;
-        }
-
-        if cycle_active && !is_release {
-            if raw_sym.raw() == keysyms::KEY_Escape {
-                cancel_cycle = true;
-                return KeyFilterResult::Intercept;
-            }
-            if raw_sym.raw() == keysyms::KEY_Tab || raw_sym.raw() == keysyms::KEY_ISO_Left_Tab {
-                step_cycle = Some(!mods.shift);
-                return KeyFilterResult::Intercept;
-            }
         }
 
         if menu_active && !is_release {
@@ -235,7 +298,7 @@ fn handle_keyboard(state: &mut GefachState, keycode: u32, key_state: KeyState, t
 
         // Fire pure modifier chord binds (e.g. Alt+Shift) cleanly on release.
         if is_release && mod_bit.is_some() {
-            if !mod_chord_dirty && !mod_chord_peak.is_empty() && !cycle_active && !menu_active {
+            if let Some(peak) = chord.candidate_on_modifier_release(cycle_active, menu_active) {
                 for kb in &keybinds {
                     if !matches!(kb.trigger, KeybindTrigger::ModifierChord(_)) {
                         continue;
@@ -251,21 +314,14 @@ fn handle_keyboard(state: &mut GefachState, keycode: u32, key_state: KeyState, t
                     {
                         continue;
                     }
-                    if kb.matches_modifier_chord(mod_chord_peak) {
+                    if kb.matches_modifier_chord(peak) {
                         pending_actions = kb.actions.clone();
-                        mod_chord_dirty = true;
-                        if norm_mods.is_empty() {
-                            mod_chord_peak = Modifiers::empty();
-                            mod_chord_dirty = false;
-                        }
+                        chord.finish_modifier_release(true, norm_mods);
                         return KeyFilterResult::Forward;
                     }
                 }
             }
-            if norm_mods.is_empty() {
-                mod_chord_peak = Modifiers::empty();
-                mod_chord_dirty = false;
-            }
+            chord.finish_modifier_release(false, norm_mods);
         }
 
         let mods_for_match = if is_release {
@@ -297,8 +353,8 @@ fn handle_keyboard(state: &mut GefachState, keycode: u32, key_state: KeyState, t
         KeyFilterResult::Forward
     });
 
-    state.mod_chord_peak = mod_chord_peak;
-    state.mod_chord_dirty = mod_chord_dirty;
+    state.mod_chord_peak = chord.peak;
+    state.mod_chord_dirty = chord.dirty;
 
     if let Some(vt) = vt_switch {
         state.pending_vt_switch = Some(vt);
@@ -311,8 +367,7 @@ fn handle_keyboard(state: &mut GefachState, keycode: u32, key_state: KeyState, t
     if commit_cycle {
         if let Some(c) = state.cycle.take() {
             if let Some(vid) = c.selected_view_id() {
-                state.raise_view(vid);
-                state.focus_view(Some(vid));
+                state.activate_view(vid);
             }
         }
         return;
@@ -360,11 +415,13 @@ fn handle_menu_nav(state: &mut GefachState, nav: MenuNav) {
                 match item {
                     MenuItem::Action {
                         actions,
+                        target_view_id: item_target,
                         ..
                     } => {
                         state.open_menu = None;
+                        let effective_target = item_target.or(target_vid);
                         for act in actions {
-                            state.execute_action(&act, target_vid);
+                            state.execute_action(&act, effective_target);
                         }
                     }
                     MenuItem::Submenu {
@@ -459,6 +516,14 @@ fn handle_pointer_button(
     state.cursor_hidden = false;
 
     let Some(mouse_btn) = MouseButton::from_evdev(button_code) else {
+        if btn_state == ButtonState::Pressed {
+            let mut chord = ModifierChordState {
+                peak: state.mod_chord_peak,
+                dirty: state.mod_chord_dirty,
+            };
+            chord.on_pointer_activity();
+            state.mod_chord_dirty = chord.dirty;
+        }
         state.seat.pointer.button(button_code, btn_state == ButtonState::Pressed, serial, time);
         state.seat.pointer.frame();
         return;
@@ -536,6 +601,13 @@ fn handle_pointer_button(
         return;
     }
 
+    let mut chord = ModifierChordState {
+        peak: state.mod_chord_peak,
+        dirty: state.mod_chord_dirty,
+    };
+    chord.on_pointer_activity();
+    state.mod_chord_dirty = chord.dirty;
+
     // Button press inside open server-side menu
     if state.open_menu.is_some() {
         let hit = state.open_menu.as_ref().and_then(|m| {
@@ -547,11 +619,13 @@ fn handle_pointer_button(
             match item {
                 MenuItem::Action {
                     actions,
+                    target_view_id: item_target,
                     ..
                 } => {
                     state.open_menu = None;
+                    let effective_target = item_target.or(target_vid);
                     for act in actions {
-                        state.execute_action(&act, target_vid);
+                        state.execute_action(&act, effective_target);
                     }
                 }
                 MenuItem::Submenu {
@@ -577,6 +651,16 @@ fn handle_pointer_button(
         state.seat.pointer.frame();
         return;
     }
+
+    // Route clicks directly to active XDG popups (menus, dropdowns, URL bar).
+    if let Some((_root_vid, surf, local)) = state.popup_under(pos) {
+        state.seat.pointer.motion(Some((surf, local)), serial, time);
+        state.seat.pointer.frame();
+        state.seat.pointer.button(button_code, true, next_serial(), time);
+        state.seat.pointer.frame();
+        return;
+    }
+    state.dismiss_grabbed_popups();
 
     let mods = Modifiers::from_state(&state.seat.keyboard.modifier_state());
     let (target_view_id, part, ctx) = match state.view_under(pos) {
@@ -639,7 +723,13 @@ fn handle_pointer_button(
     }
 
     if is_client || target_view_id.is_none() {
-        state.seat.pointer.button(button_code, true, serial, time);
+        let under = state.surface_under(pos);
+        let current_focus = state.seat.pointer.focused_surface().cloned();
+        if current_focus.as_ref() != under.as_ref().map(|(s, _)| s) {
+            state.seat.pointer.motion(under, next_serial(), time);
+            state.seat.pointer.frame();
+        }
+        state.seat.pointer.button(button_code, true, next_serial(), time);
         state.seat.pointer.frame();
     }
 }
@@ -653,6 +743,13 @@ fn handle_pointer_axis(
     source: AxisSource,
     time_msec: u32,
 ) {
+    let mut chord = ModifierChordState {
+        peak: state.mod_chord_peak,
+        dirty: state.mod_chord_dirty,
+    };
+    chord.on_pointer_activity();
+    state.mod_chord_dirty = chord.dirty;
+
     let mods = Modifiers::from_state(&state.seat.keyboard.modifier_state());
     let (target_vid, ctx) = if let Some((vid, part)) = state.view_under(state.cursor_pos) {
         (Some(vid), part.to_mouse_context())

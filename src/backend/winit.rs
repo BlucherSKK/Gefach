@@ -21,7 +21,7 @@ use anyhow::{Result, bail};
 use calloop::EventLoop;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
 use tracing::{info, warn};
-use wayland_server::Display;
+use wayland_server::{Display, Resource};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton as WinitMouseButton, MouseScrollDelta, WindowEvent};
@@ -384,6 +384,17 @@ pub fn run_winit(
         let now_msec = data.state.now_msec();
         let views: Vec<_> = data.state.views.iter().map(|v| v.toplevel.wl_surface()).collect();
         for s in views {
+            send_surface_frame_callbacks(&s, now_msec);
+        }
+        let popups: Vec<_> = data
+            .state
+            .xdg_shell_state
+            .popups
+            .iter()
+            .filter(|p| p.wl_surface.is_alive())
+            .map(|p| p.wl_surface.clone())
+            .collect();
+        for s in popups {
             send_surface_frame_callbacks(&s, now_msec);
         }
         if let Some(out) = data.state.outputs.first() {

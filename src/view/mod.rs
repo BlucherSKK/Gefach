@@ -110,11 +110,35 @@ impl View {
         self.toplevel.app_id()
     }
 
-    pub fn is_visible_on_workspace(&self, ws: usize, show_desktop: bool) -> bool {
-        if self.minimized || show_desktop {
-            return false;
-        }
+    pub fn is_on_workspace(&self, ws: usize) -> bool {
         self.omnipresent || self.workspace == ws
+    }
+
+    pub fn is_visible_on_workspace(&self, ws: usize) -> bool {
+        !self.minimized && self.is_on_workspace(ws)
+    }
+
+    pub fn is_alive(&self) -> bool {
+        self.toplevel.is_alive()
+    }
+
+    pub fn display_label(&self) -> String {
+        let app = self.app_id();
+        let title = self.title();
+        let base = if !app.is_empty() && !title.is_empty() && !app.eq_ignore_ascii_case(&title) {
+            format!("{app} - {title}")
+        } else if !title.is_empty() {
+            title
+        } else if !app.is_empty() {
+            app
+        } else {
+            "Window".to_string()
+        };
+        if self.minimized {
+            format!("{base} [minimized]")
+        } else {
+            base
+        }
     }
 
     /// Logical client geometry (content area matching xdg geometry).

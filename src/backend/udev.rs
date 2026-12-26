@@ -16,6 +16,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::io::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -565,7 +566,18 @@ fn open_gpu(
     if state.dmabuf_state.is_none() && egl.can_import_dmabuf() {
         let fmts = egl.query_dmabuf_formats();
         if !fmts.is_empty() {
-            state.dmabuf_state = Some(DmabufState::new(&state.display_handle, fmts, 0));
+            let main_device = resolve_drm_main_device(path);
+            info!(
+                "Registered zwp_linux_dmabuf_v1 (v{}, main_device=0x{:x}, {} format/modifier pairs)",
+                if main_device != 0 {
+                    4
+                } else {
+                    3
+                },
+                main_device,
+                fmts.len()
+            );
+            state.dmabuf_state = Some(DmabufState::new(&state.display_handle, fmts, main_device));
         }
     }
 
@@ -957,6 +969,17 @@ fn render_output_surface(data: &mut UdevData, gpu_idx: usize, crtc_h: crtc::Hand
     for s in views {
         send_surface_frame_callbacks(&s, now_msec);
     }
+    let popups: Vec<_> = data
+        .state
+        .xdg_shell_state
+        .popups
+        .iter()
+        .filter(|p| p.wl_surface.is_alive())
+        .map(|p| p.wl_surface.clone())
+        .collect();
+    for s in popups {
+        send_surface_frame_callbacks(&s, now_msec);
+    }
     if let Some(out) = data.state.outputs.get(out_idx) {
         for ls in out.layer_map.layers() {
             ls.send_frame(now_msec);
@@ -1214,6 +1237,8 @@ pub fn run_udev(
             } else if !pause && !data.active {
                 info!("Session resumed (VT switch back)");
                 data.active = true;
+                data.state.mod_chord_peak = crate::config::keybind::Modifiers::empty();
+                data.state.mod_chord_dirty = false;
                 let _ = data.libinput.resume();
                 for gpu in &mut data.gpus {
                     for surf in gpu.surfaces.values_mut() {
@@ -1270,9 +1295,36 @@ pub fn run_udev(
     Ok(())
 }
 
+/// Resolve the DRM render node `dev_t` (falling back to the card node) for `zwp_linux_dmabuf_feedback_v1`.
+pub(crate) fn resolve_drm_main_device(card_path: &Path) -> u64 {
+    if let Some(card_name) = card_path.file_name().and_then(|n| n.to_str()) {
+        let sys_drm_dir = Path::new("/sys/class/drm").join(card_name).join("device/drm");
+        if let Ok(entries) = std::fs::read_dir(&sys_drm_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(name_str) = name.to_str() else {
+                    continue;
+                };
+                if name_str.starts_with("renderD") {
+                    let render_path = Path::new("/dev/dri").join(name_str);
+                    if let Ok(meta) = std::fs::metadata(&render_path) {
+                        return meta.rdev();
+                    }
+                }
+            }
+        }
+    }
+    std::fs::metadata(card_path).map(|m| m.rdev()).unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolve_drm_main_device_nonexistent_returns_zero() {
+        assert_eq!(resolve_drm_main_device(Path::new("/nonexistent/card99")), 0);
+    }
 
     #[test]
     fn parse_drm_device_list_splits_trims_and_deduplicates() {

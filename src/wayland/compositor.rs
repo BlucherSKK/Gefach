@@ -51,6 +51,42 @@ pub enum SurfaceRole {
     Cursor,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RegionOp {
+    Add(Rectangle<i32, Logical>),
+    Subtract(Rectangle<i32, Logical>),
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RegionState {
+    pub ops: Vec<RegionOp>,
+}
+
+impl RegionState {
+    pub fn contains(&self, pt: Point<f64, Logical>) -> bool {
+        let mut inside = false;
+        for op in &self.ops {
+            match op {
+                RegionOp::Add(r) if r.contains_f64(pt) => inside = true,
+                RegionOp::Subtract(r) if r.contains_f64(pt) => inside = false,
+                _ => {}
+            }
+        }
+        inside
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RegionData {
+    pub inner: Arc<Mutex<RegionState>>,
+}
+
+impl RegionData {
+    pub fn snapshot(&self) -> RegionState {
+        self.inner.lock().unwrap().clone()
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct SurfacePending {
     pub buffer: Option<Option<WlBuffer>>,
@@ -60,6 +96,7 @@ pub struct SurfacePending {
     pub frame_callbacks: Vec<WlCallback>,
     pub viewport_src: Option<Option<(f64, f64, f64, f64)>>,
     pub viewport_dst: Option<Option<(i32, i32)>>,
+    pub input_region: Option<Option<RegionState>>,
 }
 
 #[derive(Debug)]
@@ -71,6 +108,7 @@ pub struct SurfaceState {
     pub commit_serial: u64,
     pub viewport_src: Option<(f64, f64, f64, f64)>,
     pub viewport_dst: Option<(i32, i32)>,
+    pub input_region: Option<RegionState>,
     pub frame_callbacks: Vec<WlCallback>,
     pub pending: SurfacePending,
     pub subsurfaces: Vec<WlSurface>,
@@ -89,6 +127,7 @@ impl Default for SurfaceState {
             commit_serial: 0,
             viewport_src: None,
             viewport_dst: None,
+            input_region: None,
             frame_callbacks: Vec::new(),
             pending: SurfacePending::default(),
             subsurfaces: Vec::new(),
@@ -161,7 +200,7 @@ pub fn surface_hit_test(
     pt: Point<f64, Logical>,
 ) -> Option<(WlSurface, Point<f64, Logical>)> {
     let data = SurfaceData::of(surface)?;
-    let (size, subs) = {
+    let (size, input_region, subs) = {
         let st = data.inner.lock().unwrap();
         let list: Vec<(WlSurface, Point<i32, Logical>)> = st
             .subsurfaces
@@ -172,7 +211,7 @@ pub fn surface_hit_test(
                 Some((s.clone(), pos))
             })
             .collect();
-        (st.logical_size(), list)
+        (st.logical_size(), st.input_region.clone(), list)
     };
 
     for (sub, pos) in subs.into_iter().rev() {
@@ -182,7 +221,11 @@ pub fn surface_hit_test(
         }
     }
 
-    if size.w > 0 && size.h > 0 && Rectangle::from_size(size).contains_f64(pt) {
+    if size.w > 0
+        && size.h > 0
+        && Rectangle::from_size(size).contains_f64(pt)
+        && input_region.as_ref().is_none_or(|r| r.contains(pt))
+    {
         return Some((surface.clone(), pt));
     }
     None
@@ -239,23 +282,53 @@ impl Dispatch<WlCompositor, ()> for GefachState {
             wl_compositor::Request::CreateRegion {
                 id,
             } => {
-                data_init.init(id, ());
+                data_init.init(id, RegionData::default());
             }
             _ => {}
         }
     }
 }
 
-impl Dispatch<WlRegion, ()> for GefachState {
+impl Dispatch<WlRegion, RegionData> for GefachState {
     fn request(
         _state: &mut Self,
         _client: &Client,
         _resource: &WlRegion,
-        _request: wl_region::Request,
-        _data: &(),
+        request: wl_region::Request,
+        data: &RegionData,
         _dhandle: &DisplayHandle,
         _data_init: &mut DataInit<'_, Self>,
     ) {
+        match request {
+            wl_region::Request::Add {
+                x,
+                y,
+                width,
+                height,
+            } => {
+                if width > 0 && height > 0 {
+                    data.inner.lock().unwrap().ops.push(RegionOp::Add(Rectangle::new(
+                        Point::new(x, y),
+                        Size::new(width, height),
+                    )));
+                }
+            }
+            wl_region::Request::Subtract {
+                x,
+                y,
+                width,
+                height,
+            } => {
+                if width > 0 && height > 0 {
+                    data.inner.lock().unwrap().ops.push(RegionOp::Subtract(Rectangle::new(
+                        Point::new(x, y),
+                        Size::new(width, height),
+                    )));
+                }
+            }
+            wl_region::Request::Destroy => {}
+            _ => {}
+        }
     }
 }
 
@@ -312,10 +385,21 @@ impl Dispatch<WlSurface, SurfaceData> for GefachState {
                     data.inner.lock().unwrap().pending.buffer_transform = Some(t);
                 }
             }
+            wl_surface::Request::SetInputRegion {
+                region,
+            } => {
+                // Snapshot immediately because clients (e.g. Firefox/GTK3) often destroy
+                // the wl_region right after set_input_region and before wl_surface.commit.
+                let snapshot = region.map(|r| {
+                    r.data::<RegionData>().map(RegionData::snapshot).unwrap_or_default()
+                });
+                data.inner.lock().unwrap().pending.input_region = Some(snapshot);
+            }
             wl_surface::Request::Commit => {
                 let old_buf = {
                     let mut st = data.inner.lock().unwrap();
                     let pending = std::mem::take(&mut st.pending);
+                    let scale_changed = pending.buffer_scale.is_some();
                     if let Some(sc) = pending.buffer_scale {
                         st.buffer_scale = sc.max(1);
                     }
@@ -324,6 +408,9 @@ impl Dispatch<WlSurface, SurfaceData> for GefachState {
                     }
                     if let Some(vd) = pending.viewport_dst {
                         st.viewport_dst = vd;
+                    }
+                    if let Some(ir) = pending.input_region {
+                        st.input_region = ir;
                     }
                     st.frame_callbacks.extend(pending.frame_callbacks);
                     let mut released = None;
@@ -343,6 +430,15 @@ impl Dispatch<WlSurface, SurfaceData> for GefachState {
                         }
                         st.buffer = maybe_buf;
                         st.commit_serial = st.commit_serial.wrapping_add(1);
+                    } else if scale_changed {
+                        if let Some(ref b) = st.buffer {
+                            let (bw, bh) = b
+                                .data::<BufferData>()
+                                .map(BufferData::dimensions)
+                                .unwrap_or((0, 0));
+                            let sc = st.buffer_scale.max(1);
+                            st.buffer_size = Size::new(bw / sc, bh / sc);
+                        }
                     }
                     released
                 };

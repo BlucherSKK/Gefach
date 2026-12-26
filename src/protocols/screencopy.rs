@@ -227,6 +227,10 @@ pub fn finish_screencopy(
     tv_sec: u64,
     tv_nsec: u32,
 ) {
+    if !copy.frame.is_alive() {
+        return;
+    }
+
     let copied = with_shm_buffer_contents_mut(&copy.buffer, |dst, buf_data| {
         let dst_stride = buf_data.stride as usize;
         let row_bytes = (copy.width as usize) * 4;
@@ -254,10 +258,10 @@ pub fn finish_screencopy(
     .unwrap_or(false);
 
     if copied {
+        copy.frame.flags(Flags::empty());
         if copy.with_damage {
             copy.frame.damage(0, 0, copy.width, copy.height);
         }
-        copy.frame.flags(Flags::empty());
         let sec_hi = (tv_sec >> 32) as u32;
         let sec_lo = (tv_sec & 0xffff_ffff) as u32;
         copy.frame.ready(sec_hi, sec_lo, tv_nsec);

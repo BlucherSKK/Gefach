@@ -14,6 +14,7 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 //! Workspace management and workspace switcher OSD rendering.
 
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use crate::types::{Fourcc, Logical, PixelBuffer, Size, Transform};
@@ -30,6 +31,8 @@ pub struct WorkspaceManager {
     pub current: usize,
     pub last: usize,
     pub show_desktop: bool,
+    pub show_desktop_views: HashMap<usize, Vec<u64>>,
+    pub show_desktop_active: HashMap<usize, u64>,
     pub osd_visible_until: Option<Instant>,
     pub osd_buffer: Option<(PixelBuffer, Size<i32, Logical>)>,
 }
@@ -51,6 +54,8 @@ impl WorkspaceManager {
             current,
             last: current,
             show_desktop: false,
+            show_desktop_views: HashMap::new(),
+            show_desktop_active: HashMap::new(),
             osd_visible_until: None,
             osd_buffer: None,
         }
@@ -116,6 +121,49 @@ impl WorkspaceManager {
         }
     }
 
+    pub fn record_show_desktop(
+        &mut self,
+        ws: usize,
+        view_ids: Vec<u64>,
+        prev_active: Option<u64>,
+    ) {
+        self.show_desktop_views.insert(ws, view_ids);
+        if let Some(id) = prev_active {
+            self.show_desktop_active.insert(ws, id);
+        } else {
+            self.show_desktop_active.remove(&ws);
+        }
+        if ws == self.current {
+            self.show_desktop = true;
+        }
+    }
+
+    pub fn take_show_desktop(&mut self, ws: usize) -> (Vec<u64>, Option<u64>) {
+        let views = self.show_desktop_views.remove(&ws).unwrap_or_default();
+        let active = self.show_desktop_active.remove(&ws);
+        if ws == self.current {
+            self.show_desktop = false;
+        }
+        (views, active)
+    }
+
+    pub fn clear_show_desktop(&mut self, ws: usize) {
+        self.show_desktop_views.remove(&ws);
+        self.show_desktop_active.remove(&ws);
+        if ws == self.current {
+            self.show_desktop = false;
+        }
+    }
+
+    pub fn remove_show_desktop_view(&mut self, view_id: u64) {
+        self.show_desktop_views.retain(|_, ids| {
+            ids.retain(|&id| id != view_id);
+            !ids.is_empty()
+        });
+        self.show_desktop_active.retain(|_, &mut id| id != view_id);
+        self.show_desktop = self.show_desktop_views.contains_key(&self.current);
+    }
+
     pub fn switch_to(
         &mut self,
         idx: usize,
@@ -129,7 +177,7 @@ impl WorkspaceManager {
         }
         self.last = self.current;
         self.current = idx;
-        self.show_desktop = false;
+        self.show_desktop = self.show_desktop_views.contains_key(&idx);
         if popup_time_ms > 0 && self.count() > 1 {
             self.osd_visible_until = Some(Instant::now() + Duration::from_millis(popup_time_ms));
             self.osd_buffer = Some(render_workspace_osd(self, theme, font, font_size));

@@ -31,7 +31,7 @@ use wayland_protocols::xdg::decoration::zv1::server::{
 };
 use wayland_protocols::xdg::shell::server::{
     xdg_popup::{self, XdgPopup},
-    xdg_positioner::{self, XdgPositioner},
+    xdg_positioner::{self, Anchor, Gravity, XdgPositioner},
     xdg_surface::{self, XdgSurface},
     xdg_toplevel::{self, State as XdgState, XdgToplevel},
     xdg_wm_base::{self, XdgWmBase},
@@ -53,18 +53,56 @@ use crate::wayland::compositor::{
 };
 use crate::wayland::output::OutputHandle;
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct PositionerState {
     pub size: (i32, i32),
     pub anchor_rect: (i32, i32, i32, i32),
     pub offset: (i32, i32),
+    pub anchor: Anchor,
+    pub gravity: Gravity,
+}
+
+impl Default for PositionerState {
+    fn default() -> Self {
+        Self {
+            size: (0, 0),
+            anchor_rect: (0, 0, 0, 0),
+            offset: (0, 0),
+            anchor: Anchor::None,
+            gravity: Gravity::None,
+        }
+    }
 }
 
 impl PositionerState {
     pub fn get_geometry(&self) -> Rectangle<i32, Logical> {
-        let x = self.anchor_rect.0 + self.offset.0;
-        let y = self.anchor_rect.1 + self.anchor_rect.3 + self.offset.1;
-        Rectangle::new(Point::new(x, y), Size::new(self.size.0.max(1), self.size.1.max(1)))
+        let (rx, ry, rw, rh) = self.anchor_rect;
+        let w = self.size.0.max(1);
+        let h = self.size.1.max(1);
+
+        let ax = match self.anchor {
+            Anchor::Left | Anchor::TopLeft | Anchor::BottomLeft => rx,
+            Anchor::Right | Anchor::TopRight | Anchor::BottomRight => rx + rw,
+            _ => rx + rw / 2,
+        };
+        let ay = match self.anchor {
+            Anchor::Top | Anchor::TopLeft | Anchor::TopRight => ry,
+            Anchor::Bottom | Anchor::BottomLeft | Anchor::BottomRight => ry + rh,
+            _ => ry + rh / 2,
+        };
+
+        let px = match self.gravity {
+            Gravity::Left | Gravity::TopLeft | Gravity::BottomLeft => ax - w,
+            Gravity::Right | Gravity::TopRight | Gravity::BottomRight => ax,
+            _ => ax - w / 2,
+        };
+        let py = match self.gravity {
+            Gravity::Top | Gravity::TopLeft | Gravity::TopRight => ay - h,
+            Gravity::Bottom | Gravity::BottomLeft | Gravity::BottomRight => ay,
+            _ => ay - h / 2,
+        };
+
+        Rectangle::new(Point::new(px + self.offset.0, py + self.offset.1), Size::new(w, h))
     }
 }
 
@@ -98,8 +136,16 @@ pub struct ToplevelHandle {
 }
 
 impl ToplevelHandle {
+    pub fn try_wl_surface(&self) -> Option<WlSurface> {
+        self.inner.lock().unwrap().wl_surface.clone()
+    }
+
     pub fn wl_surface(&self) -> WlSurface {
-        self.inner.lock().unwrap().wl_surface.clone().expect("toplevel wl_surface")
+        self.try_wl_surface().expect("toplevel wl_surface")
+    }
+
+    pub fn is_alive(&self) -> bool {
+        self.inner.lock().unwrap().wl_surface.as_ref().is_none_or(Resource::is_alive)
     }
 
     pub fn title(&self) -> String {
@@ -212,9 +258,14 @@ pub struct PopupHandle {
     pub xdg_surface: XdgSurface,
     pub xdg_popup: XdgPopup,
     pub geometry: Rectangle<i32, Logical>,
+    pub grabbed: bool,
 }
 
 impl PopupHandle {
+    pub fn window_geometry(&self) -> Option<Rectangle<i32, Logical>> {
+        self.xdg_surface.data::<Arc<Mutex<XdgSurfaceData>>>()?.lock().unwrap().geometry
+    }
+
     pub fn send_configure(&self) {
         if self.xdg_popup.is_alive() {
             self.xdg_popup.configure(
@@ -342,6 +393,20 @@ impl Dispatch<XdgPositioner, Arc<Mutex<PositionerState>>> for GefachState {
                 x,
                 y,
             } => p.offset = (x, y),
+            xdg_positioner::Request::SetAnchor {
+                anchor,
+            } => {
+                if let WEnum::Value(a) = anchor {
+                    p.anchor = a;
+                }
+            }
+            xdg_positioner::Request::SetGravity {
+                gravity,
+            } => {
+                if let WEnum::Value(g) = gravity {
+                    p.gravity = g;
+                }
+            }
             _ => {}
         }
     }
@@ -417,6 +482,7 @@ impl Dispatch<XdgSurface, Arc<Mutex<XdgSurfaceData>>> for GefachState {
                     xdg_surface: resource.clone(),
                     xdg_popup: xp,
                     geometry: geo,
+                    grabbed: false,
                 };
                 ph.send_configure();
                 state.xdg_shell_state.popups.push(ph);
@@ -532,13 +598,21 @@ impl Dispatch<XdgToplevel, ToplevelHandle> for GefachState {
                 if let Some(idx) = state.view_index_by_surface(&wl) {
                     let id = state.views[idx].id;
                     state.views.remove(idx);
+                    state.workspaces.remove_show_desktop_view(id);
+                    if state
+                        .cycle
+                        .as_ref()
+                        .is_some_and(|c| c.entries.iter().any(|e| e.view_id == id))
+                    {
+                        state.cycle = None;
+                    }
                     if state.active_view_id == Some(id) {
                         let ws = state.workspaces.current;
                         let next = state
                             .views
                             .iter()
                             .rev()
-                            .find(|v| v.is_visible_on_workspace(ws, false))
+                            .find(|v| v.is_visible_on_workspace(ws))
                             .map(|v| v.id);
                         state.active_view_id = None;
                         state.focus_view(next);
@@ -561,6 +635,15 @@ impl Dispatch<XdgPopup, WlSurface> for GefachState {
         _data_init: &mut DataInit<'_, Self>,
     ) {
         match request {
+            xdg_popup::Request::Grab {
+                ..
+            } => {
+                if let Some(p) =
+                    state.xdg_shell_state.popups.iter_mut().find(|p| p.wl_surface == *wl)
+                {
+                    p.grabbed = true;
+                }
+            }
             xdg_popup::Request::Reposition {
                 positioner,
                 token,

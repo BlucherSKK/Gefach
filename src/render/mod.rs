@@ -19,6 +19,7 @@ pub mod gles;
 pub mod software;
 
 use wayland_protocols_wlr::layer_shell::v1::server::zwlr_layer_shell_v1::Layer;
+use wayland_server::Resource;
 use wayland_server::protocol::wl_surface::WlSurface;
 
 use crate::state::GefachState;
@@ -124,7 +125,6 @@ pub fn collect_output_render_items(
     // 4. Views (back-to-front: Bottom -> Normal -> Top)
     let active_view_id = state.active_view_id;
     let current_ws = state.workspaces.current;
-    let show_desktop = state.workspaces.show_desktop;
     let font = state.font.clone();
     let theme = state.theme.clone();
     let rc = state.rc.clone();
@@ -137,7 +137,7 @@ pub fn collect_output_render_items(
     ] {
         for idx in 0..state.views.len() {
             let v = &state.views[idx];
-            if v.stacking == layer && v.is_visible_on_workspace(current_ws, show_desktop) {
+            if v.stacking == layer && v.is_visible_on_workspace(current_ws) {
                 order.push(idx);
             }
         }
@@ -178,17 +178,13 @@ pub fn collect_output_render_items(
         }
     }
 
-    // 5. XDG popups above all views
-    for &idx in &order {
-        let view = &state.views[idx];
-        let geo = view.client_geometry();
-        let wl = view.toplevel.wl_surface();
-        for popup in state.xdg_shell_state.popups_for_parent(&wl) {
-            let origin = to_local(Point::new(
-                geo.loc.x + popup.geometry.loc.x,
-                geo.loc.y + popup.geometry.loc.y,
-            ));
-            push_surface_tree(&mut items, &popup.wl_surface, origin);
+    // 5. XDG popups above all views (supports nested popups and xdg_surface geometry offsets)
+    for popup in &state.xdg_shell_state.popups {
+        if !popup.wl_surface.is_alive() {
+            continue;
+        }
+        if let Some((_, surf_origin)) = state.popup_surface_origin(popup) {
+            push_surface_tree(&mut items, &popup.wl_surface, to_local(surf_origin));
         }
     }
 
@@ -223,14 +219,16 @@ pub fn collect_output_render_items(
     }
 
     // 11. Alt-Tab cycle OSD
-    if let Some(ref cycle) = state.cycle {
-        if let Some((ref buf, sz)) = cycle.osd_buffer {
-            let pos = Point::new((out_geo.size.w - sz.w) / 2, (out_geo.size.h - sz.h) / 2);
-            items.push(RenderItem::Pixel {
-                buffer: buf.clone(),
-                pos,
-                size: sz,
-            });
+    if state.should_show_switcher_osd_on_output(out_idx) {
+        if let Some(ref cycle) = state.cycle {
+            if let Some((ref buf, sz)) = cycle.osd_buffer {
+                let pos = Point::new((out_geo.size.w - sz.w) / 2, (out_geo.size.h - sz.h) / 2);
+                items.push(RenderItem::Pixel {
+                    buffer: buf.clone(),
+                    pos,
+                    size: sz,
+                });
+            }
         }
     }
 

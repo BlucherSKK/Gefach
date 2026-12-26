@@ -34,6 +34,7 @@ pub enum MenuItem {
     Action {
         label: String,
         actions: Vec<Action>,
+        target_view_id: Option<u64>,
     },
     Separator {
         label: Option<String>,
@@ -83,6 +84,11 @@ impl MenuConfig {
                         actions: vec![Action::Execute {
                             command: "foot".to_string(),
                         }],
+                        target_view_id: None,
+                    },
+                    MenuItem::Submenu {
+                        id: "client-list-combined-menu".to_string(),
+                        label: "Windows".to_string(),
                     },
                     MenuItem::Separator {
                         label: None,
@@ -90,10 +96,12 @@ impl MenuConfig {
                     MenuItem::Action {
                         label: "Reconfigure".to_string(),
                         actions: vec![Action::Reconfigure],
+                        target_view_id: None,
                     },
                     MenuItem::Action {
                         label: "Exit".to_string(),
                         actions: vec![Action::Exit],
+                        target_view_id: None,
                     },
                 ],
             },
@@ -107,6 +115,7 @@ impl MenuConfig {
                     MenuItem::Action {
                         label: "Minimize".to_string(),
                         actions: vec![Action::Iconify],
+                        target_view_id: None,
                     },
                     MenuItem::Action {
                         label: "Maximize".to_string(),
@@ -114,22 +123,27 @@ impl MenuConfig {
                             horizontal: true,
                             vertical: true,
                         }],
+                        target_view_id: None,
                     },
                     MenuItem::Action {
                         label: "Fullscreen".to_string(),
                         actions: vec![Action::ToggleFullscreen],
+                        target_view_id: None,
                     },
                     MenuItem::Action {
                         label: "Roll Up/Down".to_string(),
                         actions: vec![Action::ToggleShade],
+                        target_view_id: None,
                     },
                     MenuItem::Action {
                         label: "Decorations".to_string(),
                         actions: vec![Action::ToggleDecorations],
+                        target_view_id: None,
                     },
                     MenuItem::Action {
                         label: "Always on Top".to_string(),
                         actions: vec![Action::ToggleAlwaysOnTop],
+                        target_view_id: None,
                     },
                     MenuItem::Separator {
                         label: None,
@@ -137,6 +151,7 @@ impl MenuConfig {
                     MenuItem::Action {
                         label: "Close".to_string(),
                         actions: vec![Action::Close],
+                        target_view_id: None,
                     },
                 ],
             },
@@ -169,6 +184,7 @@ impl MenuConfig {
                     items.push(MenuItem::Action {
                         label: item_label,
                         actions,
+                        target_view_id: None,
                     });
                 }
                 "separator" => {

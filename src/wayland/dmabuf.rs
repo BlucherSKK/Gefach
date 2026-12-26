@@ -14,7 +14,8 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 //! Direct `zwp_linux_dmabuf_v1` implementation for zero-copy GPU client buffers.
 
-use std::os::unix::io::{AsRawFd, OwnedFd};
+use std::io::{Seek, SeekFrom, Write};
+use std::os::unix::io::{AsFd, AsRawFd, OwnedFd};
 use std::sync::{Arc, Mutex};
 
 use wayland_protocols::wp::linux_dmabuf::zv1::server::{
@@ -64,6 +65,21 @@ pub struct DmabufFormatEntry {
     pub modifier: u64,
 }
 
+/// Pack `DmabufFormatEntry` values into the `zwp_linux_dmabuf_feedback_v1` format table
+/// (16 bytes per entry: `u32 format`, `u32 pad = 0`, `u64 modifier`) and `u16` tranche indices.
+pub fn build_feedback_format_table(formats: &[DmabufFormatEntry]) -> (Vec<u8>, Vec<u8>) {
+    let count = formats.len().min(u16::MAX as usize);
+    let mut table = Vec::with_capacity(count * 16);
+    let mut indices = Vec::with_capacity(count * 2);
+    for (i, entry) in formats.iter().take(count).enumerate() {
+        table.extend_from_slice(&entry.format.to_ne_bytes());
+        table.extend_from_slice(&0u32.to_ne_bytes());
+        table.extend_from_slice(&entry.modifier.to_ne_bytes());
+        indices.extend_from_slice(&(i as u16).to_ne_bytes());
+    }
+    (table, indices)
+}
+
 pub struct DmabufState {
     _global: GlobalId,
     pub formats: Vec<DmabufFormatEntry>,
@@ -72,13 +88,46 @@ pub struct DmabufState {
 
 impl DmabufState {
     pub fn new(display: &DisplayHandle, formats: Vec<DmabufFormatEntry>, main_device: u64) -> Self {
-        // Advertise v3 (modifier event + create_immed) so Mesa/GTK/Chromium/Firefox work cleanly.
-        let global = display.create_global::<GefachState, ZwpLinuxDmabufV1, ()>(3, ());
+        // Advertise v4 (dmabuf feedback with main_device + format_table) when we have a real
+        // DRM device ID so xdg-desktop-portal-wlr 0.8.4+ initializes GBM instead of crashing.
+        let version = if main_device != 0 {
+            4
+        } else {
+            3
+        };
+        let global = display.create_global::<GefachState, ZwpLinuxDmabufV1, ()>(version, ());
         Self {
             _global: global,
             formats,
             main_device,
         }
+    }
+
+    pub fn send_feedback(&self, fb: &ZwpLinuxDmabufFeedbackV1) {
+        if self.main_device == 0 {
+            fb.done();
+            return;
+        }
+        let (table, indices) = build_feedback_format_table(&self.formats);
+        if !table.is_empty() {
+            if let Ok(mut file) = tempfile::tempfile() {
+                if file.write_all(&table).is_ok()
+                    && file.flush().is_ok()
+                    && file.seek(SeekFrom::Start(0)).is_ok()
+                {
+                    fb.format_table(file.as_fd(), table.len() as u32);
+                }
+            }
+        }
+        let dev_bytes = self.main_device.to_ne_bytes().to_vec();
+        fb.main_device(dev_bytes.clone());
+        if !indices.is_empty() {
+            fb.tranche_target_device(dev_bytes);
+            fb.tranche_flags(zwp_linux_dmabuf_feedback_v1::TrancheFlags::empty());
+            fb.tranche_formats(indices);
+            fb.tranche_done();
+        }
+        fb.done();
     }
 }
 
@@ -92,17 +141,19 @@ impl GlobalDispatch<ZwpLinuxDmabufV1, ()> for GefachState {
         data_init: &mut DataInit<'_, Self>,
     ) {
         let dmabuf = data_init.init(resource, ());
-        if let Some(ref ds) = state.dmabuf_state {
-            let mut seen_formats = Vec::new();
-            for entry in &ds.formats {
-                if !seen_formats.contains(&entry.format) {
-                    dmabuf.format(entry.format);
-                    seen_formats.push(entry.format);
-                }
-                if dmabuf.version() >= 3 {
-                    let mod_hi = (entry.modifier >> 32) as u32;
-                    let mod_lo = (entry.modifier & 0xffff_ffff) as u32;
-                    dmabuf.modifier(entry.format, mod_hi, mod_lo);
+        if dmabuf.version() < 4 {
+            if let Some(ref ds) = state.dmabuf_state {
+                let mut seen_formats = Vec::new();
+                for entry in &ds.formats {
+                    if !seen_formats.contains(&entry.format) {
+                        dmabuf.format(entry.format);
+                        seen_formats.push(entry.format);
+                    }
+                    if dmabuf.version() >= 3 {
+                        let mod_hi = (entry.modifier >> 32) as u32;
+                        let mod_lo = (entry.modifier & 0xffff_ffff) as u32;
+                        dmabuf.modifier(entry.format, mod_hi, mod_lo);
+                    }
                 }
             }
         }
@@ -111,7 +162,7 @@ impl GlobalDispatch<ZwpLinuxDmabufV1, ()> for GefachState {
 
 impl Dispatch<ZwpLinuxDmabufV1, ()> for GefachState {
     fn request(
-        _state: &mut Self,
+        state: &mut Self,
         _client: &Client,
         _resource: &ZwpLinuxDmabufV1,
         request: zwp_linux_dmabuf_v1::Request,
@@ -129,14 +180,22 @@ impl Dispatch<ZwpLinuxDmabufV1, ()> for GefachState {
                 id,
             } => {
                 let fb = data_init.init(id, ());
-                fb.done();
+                if let Some(ref ds) = state.dmabuf_state {
+                    ds.send_feedback(&fb);
+                } else {
+                    fb.done();
+                }
             }
             zwp_linux_dmabuf_v1::Request::GetSurfaceFeedback {
                 id,
                 ..
             } => {
                 let fb = data_init.init(id, ());
-                fb.done();
+                if let Some(ref ds) = state.dmabuf_state {
+                    ds.send_feedback(&fb);
+                } else {
+                    fb.done();
+                }
             }
             zwp_linux_dmabuf_v1::Request::Destroy => {}
             _ => {}
