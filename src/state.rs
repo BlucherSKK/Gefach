@@ -697,7 +697,11 @@ impl GefachState {
             self.views[idx].toplevel.try_wl_surface()
         });
 
+        let focus_client = focus_surface.as_ref().and_then(|surface| surface.client());
         self.seat.keyboard.set_focus(focus_surface, next_serial());
+        let primary = self.rc.primary_selection;
+        let dh = self.display_handle.clone();
+        self.data_device_state.on_keyboard_focus(&dh, focus_client.as_ref(), primary);
     }
 
     pub fn activate_view(&mut self, view_id: u64) {

@@ -71,11 +71,34 @@ impl ActiveSelection {
 
     fn send(&self, mime: String, fd: std::os::unix::io::OwnedFd) {
         match self {
-            Self::DataSource(s, _) if s.is_alive() => s.send(mime, fd.as_fd()),
+            Self::DataSource(s, _) if s.is_alive() => {
+                s.target(Some(mime.clone()));
+                s.send(mime, fd.as_fd());
+            }
             Self::WlrSource(s, _) if s.is_alive() => s.send(mime, fd.as_fd()),
             Self::ExtSource(s, _) if s.is_alive() => s.send(mime, fd.as_fd()),
             Self::PrimarySource(s, _) if s.is_alive() => s.send(mime, fd.as_fd()),
             _ => {}
+        }
+    }
+
+    fn cancel(&self) {
+        match self {
+            Self::DataSource(s, _) if s.is_alive() => s.cancelled(),
+            Self::WlrSource(s, _) if s.is_alive() => s.cancelled(),
+            Self::ExtSource(s, _) if s.is_alive() => s.cancelled(),
+            Self::PrimarySource(s, _) if s.is_alive() => s.cancelled(),
+            _ => {}
+        }
+    }
+
+    fn same_source(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::DataSource(a, _), Self::DataSource(b, _)) => a == b,
+            (Self::WlrSource(a, _), Self::WlrSource(b, _)) => a == b,
+            (Self::ExtSource(a, _), Self::ExtSource(b, _)) => a == b,
+            (Self::PrimarySource(a, _), Self::PrimarySource(b, _)) => a == b,
+            _ => false,
         }
     }
 }
@@ -111,6 +134,297 @@ impl DataDeviceState {
             ext_devices: Vec::new(),
         }
     }
+
+    pub fn set_clipboard(
+        &mut self,
+        dh: &DisplayHandle,
+        next: Option<ActiveSelection>,
+        focus: Option<&Client>,
+    ) {
+        if self.replace(true, next) {
+            self.announce_clipboard(dh, focus);
+        }
+    }
+
+    pub fn set_primary(
+        &mut self,
+        dh: &DisplayHandle,
+        next: Option<ActiveSelection>,
+        focus: Option<&Client>,
+        enabled: bool,
+    ) {
+        if !enabled {
+            return;
+        }
+        if self.replace(false, next) {
+            self.announce_primary(dh, focus);
+        }
+    }
+
+    /// Keyboard focus moved. Seat devices of the new client learn the current selections.
+    /// Data-control devices already heard about the selection when it changed.
+    pub fn on_keyboard_focus(&mut self, dh: &DisplayHandle, focus: Option<&Client>, primary: bool) {
+        self.retain_alive();
+        let Some(focus) = focus else {
+            return;
+        };
+        let clipboard = self.clipboard.clone();
+        for dev in &self.data_devices {
+            if dev.client().as_ref() == Some(focus) {
+                send_wl_selection(dh, dev, clipboard.clone());
+            }
+        }
+        if !primary {
+            return;
+        }
+        let primary_sel = self.primary.clone();
+        for dev in &self.primary_devices {
+            if dev.client().as_ref() == Some(focus) {
+                send_primary_selection(dh, dev, primary_sel.clone());
+            }
+        }
+    }
+
+    fn replace(&mut self, clipboard: bool, next: Option<ActiveSelection>) -> bool {
+        let slot = if clipboard {
+            &mut self.clipboard
+        } else {
+            &mut self.primary
+        };
+        if slot.as_ref().is_some_and(|prev| next.as_ref().is_some_and(|n| prev.same_source(n))) {
+            return false;
+        }
+        if let Some(prev) = slot.take() {
+            prev.cancel();
+        }
+        *slot = next;
+        true
+    }
+
+    fn announce_clipboard(&mut self, dh: &DisplayHandle, focus: Option<&Client>) {
+        self.retain_alive();
+        let sel = self.clipboard.clone();
+        if let Some(focus) = focus {
+            for dev in &self.data_devices {
+                if dev.client().as_ref() == Some(focus) {
+                    send_wl_selection(dh, dev, sel.clone());
+                }
+            }
+        }
+        for dev in &self.wlr_devices {
+            send_wlr_selection(dh, dev, sel.clone());
+        }
+        for dev in &self.ext_devices {
+            send_ext_selection(dh, dev, sel.clone());
+        }
+    }
+
+    fn announce_primary(&mut self, dh: &DisplayHandle, focus: Option<&Client>) {
+        self.retain_alive();
+        let sel = self.primary.clone();
+        if let Some(focus) = focus {
+            for dev in &self.primary_devices {
+                if dev.client().as_ref() == Some(focus) {
+                    send_primary_selection(dh, dev, sel.clone());
+                }
+            }
+        }
+        for dev in &self.wlr_devices {
+            if dev.version() >= 2 {
+                send_wlr_primary(dh, dev, sel.clone());
+            }
+        }
+        for dev in &self.ext_devices {
+            send_ext_primary(dh, dev, sel.clone());
+        }
+    }
+
+    fn retain_alive(&mut self) {
+        self.data_devices.retain(Resource::is_alive);
+        self.primary_devices.retain(Resource::is_alive);
+        self.wlr_devices.retain(Resource::is_alive);
+        self.ext_devices.retain(Resource::is_alive);
+    }
+}
+
+fn send_wl_selection(dh: &DisplayHandle, dev: &WlDataDevice, sel: Option<ActiveSelection>) {
+    if !dev.is_alive() {
+        return;
+    }
+    let Some(sel) = sel else {
+        dev.selection(None);
+        return;
+    };
+    let Some(client) = dev.client() else {
+        return;
+    };
+    let Ok(offer) = client.create_resource::<WlDataOffer, Option<ActiveSelection>, GefachState>(
+        dh,
+        dev.version(),
+        Some(sel.clone()),
+    ) else {
+        return;
+    };
+    dev.data_offer(&offer);
+    for mime in sel.mime_types() {
+        offer.offer(mime);
+    }
+    dev.selection(Some(&offer));
+}
+
+fn send_primary_selection(
+    dh: &DisplayHandle,
+    dev: &ZwpPrimarySelectionDeviceV1,
+    sel: Option<ActiveSelection>,
+) {
+    if !dev.is_alive() {
+        return;
+    }
+    let Some(sel) = sel else {
+        dev.selection(None);
+        return;
+    };
+    let Some(client) = dev.client() else {
+        return;
+    };
+    let Ok(offer) = client
+        .create_resource::<ZwpPrimarySelectionOfferV1, Option<ActiveSelection>, GefachState>(
+            dh,
+            1,
+            Some(sel.clone()),
+        )
+    else {
+        return;
+    };
+    dev.data_offer(&offer);
+    for mime in sel.mime_types() {
+        offer.offer(mime);
+    }
+    dev.selection(Some(&offer));
+}
+
+fn send_wlr_selection(
+    dh: &DisplayHandle,
+    dev: &ZwlrDataControlDeviceV1,
+    sel: Option<ActiveSelection>,
+) {
+    if !dev.is_alive() {
+        return;
+    }
+    let Some(sel) = sel else {
+        dev.selection(None);
+        return;
+    };
+    let Some(client) = dev.client() else {
+        return;
+    };
+    let Ok(offer) = client
+        .create_resource::<ZwlrDataControlOfferV1, Option<ActiveSelection>, GefachState>(
+            dh,
+            1,
+            Some(sel.clone()),
+        )
+    else {
+        return;
+    };
+    dev.data_offer(&offer);
+    for mime in sel.mime_types() {
+        offer.offer(mime);
+    }
+    dev.selection(Some(&offer));
+}
+
+fn send_wlr_primary(
+    dh: &DisplayHandle,
+    dev: &ZwlrDataControlDeviceV1,
+    sel: Option<ActiveSelection>,
+) {
+    if !dev.is_alive() || dev.version() < 2 {
+        return;
+    }
+    let Some(sel) = sel else {
+        dev.primary_selection(None);
+        return;
+    };
+    let Some(client) = dev.client() else {
+        return;
+    };
+    let Ok(offer) = client
+        .create_resource::<ZwlrDataControlOfferV1, Option<ActiveSelection>, GefachState>(
+            dh,
+            1,
+            Some(sel.clone()),
+        )
+    else {
+        return;
+    };
+    dev.data_offer(&offer);
+    for mime in sel.mime_types() {
+        offer.offer(mime);
+    }
+    dev.primary_selection(Some(&offer));
+}
+
+fn send_ext_selection(
+    dh: &DisplayHandle,
+    dev: &ExtDataControlDeviceV1,
+    sel: Option<ActiveSelection>,
+) {
+    if !dev.is_alive() {
+        return;
+    }
+    let Some(sel) = sel else {
+        dev.selection(None);
+        return;
+    };
+    let Some(client) = dev.client() else {
+        return;
+    };
+    let Ok(offer) = client
+        .create_resource::<ExtDataControlOfferV1, Option<ActiveSelection>, GefachState>(
+            dh,
+            1,
+            Some(sel.clone()),
+        )
+    else {
+        return;
+    };
+    dev.data_offer(&offer);
+    for mime in sel.mime_types() {
+        offer.offer(mime);
+    }
+    dev.selection(Some(&offer));
+}
+
+fn send_ext_primary(
+    dh: &DisplayHandle,
+    dev: &ExtDataControlDeviceV1,
+    sel: Option<ActiveSelection>,
+) {
+    if !dev.is_alive() {
+        return;
+    }
+    let Some(sel) = sel else {
+        dev.primary_selection(None);
+        return;
+    };
+    let Some(client) = dev.client() else {
+        return;
+    };
+    let Ok(offer) = client
+        .create_resource::<ExtDataControlOfferV1, Option<ActiveSelection>, GefachState>(
+            dh,
+            1,
+            Some(sel.clone()),
+        )
+    else {
+        return;
+    };
+    dev.data_offer(&offer);
+    for mime in sel.mime_types() {
+        offer.offer(mime);
+    }
+    dev.primary_selection(Some(&offer));
 }
 
 impl GlobalDispatch<WlDataDeviceManager, ()> for GefachState {
@@ -189,12 +503,19 @@ impl Dispatch<WlDataDevice, ()> for GefachState {
             ..
         } = request
         {
-            state.data_device_state.clipboard = source.map(|s| {
+            let next = source.map(|s| {
                 let m = s.data::<SourceMimes>().map(|d| d.mimes.clone()).unwrap_or_default();
                 ActiveSelection::DataSource(s, m)
             });
+            let focus = keyboard_focus_client(state);
+            let dh = state.display_handle.clone();
+            state.data_device_state.set_clipboard(&dh, next, focus.as_ref());
         }
     }
+}
+
+fn keyboard_focus_client(state: &GefachState) -> Option<Client> {
+    state.seat.keyboard.focused_surface().and_then(|surface| surface.client())
 }
 
 impl Dispatch<WlDataOffer, Option<ActiveSelection>> for GefachState {
@@ -207,15 +528,26 @@ impl Dispatch<WlDataOffer, Option<ActiveSelection>> for GefachState {
         _dhandle: &DisplayHandle,
         _data_init: &mut DataInit<'_, Self>,
     ) {
-        if let wl_data_offer::Request::Receive {
-            mime_type,
-            fd,
-        } = request
-        {
-            if let Some(sel) = data {
-                let _ = sel.mime_types();
-                sel.send(mime_type, fd);
+        match request {
+            wl_data_offer::Request::Receive {
+                mime_type,
+                fd,
+            } => {
+                if let Some(sel) = data {
+                    sel.send(mime_type, fd);
+                }
             }
+            wl_data_offer::Request::Accept {
+                mime_type,
+                ..
+            } => {
+                if let Some(ActiveSelection::DataSource(src, _)) = data {
+                    if src.is_alive() {
+                        src.target(mime_type);
+                    }
+                }
+            }
+            _ => {}
         }
     }
 }
@@ -296,10 +628,14 @@ impl Dispatch<ZwpPrimarySelectionDeviceV1, ()> for GefachState {
             ..
         } = request
         {
-            state.data_device_state.primary = source.map(|s| {
+            let next = source.map(|s| {
                 let m = s.data::<SourceMimes>().map(|d| d.mimes.clone()).unwrap_or_default();
                 ActiveSelection::PrimarySource(s, m)
             });
+            let focus = keyboard_focus_client(state);
+            let dh = state.display_handle.clone();
+            let enabled = state.rc.primary_selection;
+            state.data_device_state.set_primary(&dh, next, focus.as_ref(), enabled);
         }
     }
 }
@@ -360,6 +696,14 @@ impl Dispatch<ZwlrDataControlManagerV1, ()> for GefachState {
                 ..
             } => {
                 let dev = data_init.init(id, ());
+                let dh = state.display_handle.clone();
+                let clipboard = state.data_device_state.clipboard.clone();
+                let primary = state.data_device_state.primary.clone();
+                let primary_on = state.rc.primary_selection;
+                send_wlr_selection(&dh, &dev, clipboard);
+                if primary_on {
+                    send_wlr_primary(&dh, &dev, primary);
+                }
                 state.data_device_state.wlr_devices.retain(Resource::is_alive);
                 state.data_device_state.wlr_devices.push(dev);
             }
@@ -401,18 +745,25 @@ impl Dispatch<ZwlrDataControlDeviceV1, ()> for GefachState {
             zwlr_data_control_device_v1::Request::SetSelection {
                 source,
             } => {
-                state.data_device_state.clipboard = source.map(|s| {
+                let next = source.map(|s| {
                     let m = s.data::<SourceMimes>().map(|d| d.mimes.clone()).unwrap_or_default();
                     ActiveSelection::WlrSource(s, m)
                 });
+                let focus = keyboard_focus_client(state);
+                let dh = state.display_handle.clone();
+                state.data_device_state.set_clipboard(&dh, next, focus.as_ref());
             }
             zwlr_data_control_device_v1::Request::SetPrimarySelection {
                 source,
             } => {
-                state.data_device_state.primary = source.map(|s| {
+                let next = source.map(|s| {
                     let m = s.data::<SourceMimes>().map(|d| d.mimes.clone()).unwrap_or_default();
                     ActiveSelection::WlrSource(s, m)
                 });
+                let focus = keyboard_focus_client(state);
+                let dh = state.display_handle.clone();
+                let enabled = state.rc.primary_selection;
+                state.data_device_state.set_primary(&dh, next, focus.as_ref(), enabled);
             }
             _ => {}
         }
@@ -475,6 +826,14 @@ impl Dispatch<ExtDataControlManagerV1, ()> for GefachState {
                 ..
             } => {
                 let dev = data_init.init(id, ());
+                let dh = state.display_handle.clone();
+                let clipboard = state.data_device_state.clipboard.clone();
+                let primary = state.data_device_state.primary.clone();
+                let primary_on = state.rc.primary_selection;
+                send_ext_selection(&dh, &dev, clipboard);
+                if primary_on {
+                    send_ext_primary(&dh, &dev, primary);
+                }
                 state.data_device_state.ext_devices.retain(Resource::is_alive);
                 state.data_device_state.ext_devices.push(dev);
             }
@@ -516,18 +875,25 @@ impl Dispatch<ExtDataControlDeviceV1, ()> for GefachState {
             ext_data_control_device_v1::Request::SetSelection {
                 source,
             } => {
-                state.data_device_state.clipboard = source.map(|s| {
+                let next = source.map(|s| {
                     let m = s.data::<SourceMimes>().map(|d| d.mimes.clone()).unwrap_or_default();
                     ActiveSelection::ExtSource(s, m)
                 });
+                let focus = keyboard_focus_client(state);
+                let dh = state.display_handle.clone();
+                state.data_device_state.set_clipboard(&dh, next, focus.as_ref());
             }
             ext_data_control_device_v1::Request::SetPrimarySelection {
                 source,
             } => {
-                state.data_device_state.primary = source.map(|s| {
+                let next = source.map(|s| {
                     let m = s.data::<SourceMimes>().map(|d| d.mimes.clone()).unwrap_or_default();
                     ActiveSelection::ExtSource(s, m)
                 });
+                let focus = keyboard_focus_client(state);
+                let dh = state.display_handle.clone();
+                let enabled = state.rc.primary_selection;
+                state.data_device_state.set_primary(&dh, next, focus.as_ref(), enabled);
             }
             _ => {}
         }

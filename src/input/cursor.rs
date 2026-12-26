@@ -124,6 +124,10 @@ fn xcursor_names(icon: CursorIcon) -> &'static [&'static str] {
     }
 }
 
+fn cursor_drm_bytes(img: &xcursor::parser::Image) -> &[u8] {
+    &img.pixels_rgba
+}
+
 fn load_xcursor_icon(theme: &str, icon: CursorIcon, size: u32) -> Option<CursorImage> {
     let dirs = cursor_search_paths(theme);
     let names = xcursor_names(icon);
@@ -141,9 +145,11 @@ fn load_xcursor_icon(theme: &str, icon: CursorIcon, size: u32) -> Option<CursorI
             if best.width == 0 || best.height == 0 {
                 continue;
             }
-            // xcursor pixels are already ARGB8888 (B, G, R, A on little-endian)
+            // On disk an Xcursor pixel is a little-endian 0xAARRGGBB word, which is
+            // DRM ARGB8888 (B, G, R, A). `pixels_rgba` is those file bytes.
+            // `pixels_argb` reorders them as A,R,G,B and turns a red accent blue.
             let buf = PixelBuffer::from_slice(
-                &best.pixels_argb,
+                cursor_drm_bytes(&best),
                 Fourcc::ARGB8888,
                 (best.width as i32, best.height as i32),
                 1,
@@ -296,5 +302,41 @@ fn procedural_cursor(icon: CursorIcon, size: u32) -> CursorImage {
         buffer,
         size: Size::new(s as i32, s as i32),
         hotspot,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cursor_drm_bytes;
+
+    /// One-pixel Xcursor: little-endian 0xFFFF0000 (opaque red).
+    fn red_pixel_xcursor() -> Vec<u8> {
+        let mut file = Vec::new();
+        file.extend_from_slice(b"Xcur");
+        file.extend_from_slice(&16u32.to_le_bytes());
+        file.extend_from_slice(&0x0001_0000u32.to_le_bytes());
+        file.extend_from_slice(&1u32.to_le_bytes());
+        file.extend_from_slice(&0xfffd_0002u32.to_le_bytes());
+        file.extend_from_slice(&0u32.to_le_bytes());
+        file.extend_from_slice(&28u32.to_le_bytes());
+        file.extend_from_slice(&0x24u32.to_le_bytes());
+        file.extend_from_slice(&0xfffd_0002u32.to_le_bytes());
+        file.extend_from_slice(&1u32.to_le_bytes());
+        file.extend_from_slice(&1u32.to_le_bytes());
+        file.extend_from_slice(&1u32.to_le_bytes());
+        file.extend_from_slice(&1u32.to_le_bytes());
+        file.extend_from_slice(&0u32.to_le_bytes());
+        file.extend_from_slice(&0u32.to_le_bytes());
+        file.extend_from_slice(&0u32.to_le_bytes());
+        file.extend_from_slice(&[0, 0, 255, 255]);
+        file
+    }
+
+    #[test]
+    fn xcursor_red_pixel_stays_drm_argb8888() {
+        let imgs = xcursor::parser::parse_xcursor(&red_pixel_xcursor()).expect("xcursor");
+        let stored = cursor_drm_bytes(&imgs[0]);
+        assert_eq!(stored, &[0, 0, 255, 255]);
+        assert_ne!(&imgs[0].pixels_argb[..4], stored);
     }
 }
