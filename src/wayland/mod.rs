@@ -12,7 +12,7 @@
 //
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
-//! Gefach's custom Wayland compositor protocol layer (zero `smithay`).
+//! Gefach's custom Wayland compositor protocol layer.
 
 pub mod compositor;
 pub mod data_device;

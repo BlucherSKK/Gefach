@@ -12,7 +12,7 @@
 //
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
-//! Headless backend powered by Gefach's pure-Rust `SoftwareRenderer` (zero Smithay, zero Pixman).
+//! Headless backend powered by Gefach's pure-Rust `SoftwareRenderer` (zero Pixman).
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 

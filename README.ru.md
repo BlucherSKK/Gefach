@@ -8,7 +8,7 @@
 
 # Gefach
 
-Лёгкий стековый Wayland-композитор на чистом Rust с **собственным стеком Wayland + DRM/GBM/EGL/GLES2** (без `smithay`, без `libxkbcommon` / `xkb-data`, без `pixman`), встроенными блоками `<environment>` и `<autostart>` прямо в `rc.xml`, декларативным переключением раскладок и Unix-сокетом для Waybar.
+Лёгкий стековый Wayland-композитор на чистом Rust с **собственным стеком Wayland + DRM/GBM/EGL/GLES2** (без `libxkbcommon` / `xkb-data`, без `pixman`), встроенными блоками `<environment>` и `<autostart>` прямо в `rc.xml`, декларативным переключением раскладок и Unix-сокетом для Waybar.
 
 ## Философия
 

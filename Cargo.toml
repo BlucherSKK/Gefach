@@ -6,7 +6,7 @@ rust-version = "1.95"
 authors = ["BlucherSKK <rus.bondarenko2007@gmail.com>"]
 license = "GPL-3.0-only"
 repository = "https://github.com/BlucherSKK/Gefach"
-description = "Gefach — lightweight pure-Rust Wayland stacking compositor (custom DRM/GBM/EGL/GLES2 stack, zero Smithay, zero libxkbcommon)"
+description = "Gefach — lightweight pure-Rust Wayland stacking compositor (custom Wayland + DRM/GBM/EGL/GLES2 stack, zero libxkbcommon)"
 
 [lib]
 name = "gefach"

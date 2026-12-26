@@ -12,7 +12,7 @@
 //
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
-//! Minimal compatibility markers for smithay's `Debug` and layout constant imports.
+//! Minimal compatibility markers for `Debug` and layout constant imports.
 
 #![allow(non_camel_case_types)]
 

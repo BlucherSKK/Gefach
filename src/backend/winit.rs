@@ -12,7 +12,7 @@
 //
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
-//! Nested Winit 0.30 + EGL/GLES2 backend for local development (zero Smithay).
+//! Nested Winit 0.30 + EGL/GLES2 backend for local development.
 
 use std::ffi::c_void;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};

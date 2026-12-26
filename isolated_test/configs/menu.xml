@@ -11,7 +11,7 @@
       <action name="NextLayout" />
     </item>
     <item label="Test gefnag">
-      <action name="Execute" command="gefnag -m 'Gefach Rust/Smithay 3-monitor test' -b 'OK'" />
+      <action name="Execute" command="gefnag -m 'Gefach Pure-Rust 3-monitor test' -b 'OK'" />
     </item>
     <separator />
     <item label="Reconfigure">

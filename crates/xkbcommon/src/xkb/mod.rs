@@ -12,7 +12,7 @@
 //
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
-//! Pure-Rust drop-in subset of `xkbcommon::xkb` used by `smithay 0.7.1`.
+//! Pure-Rust drop-in subset of `xkbcommon::xkb` used by Gefach.
 
 pub mod ffi;
 mod keymap_gen;

@@ -12,7 +12,7 @@
 //
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
-//! Direct DRM/KMS + GBM + EGL/GLES2 + libseat + udev + libinput backend (zero Smithay).
+//! Direct DRM/KMS + GBM + EGL/GLES2 + libseat + udev + libinput backend.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -814,7 +814,7 @@ pub fn run_udev(
         )
         .map_err(|e| anyhow::anyhow!("drm event source error: {e}"))?;
 
-    info!("DRM/KMS event loop running (zero Smithay)");
+    info!("DRM/KMS event loop running");
 
     while data.state.running {
         let _ = data.seat.lock().unwrap().dispatch(0);

@@ -266,7 +266,7 @@ pub fn draw_titlebar_button_icon(
     }
 }
 
-/// Convert a `tiny_skia::Pixmap` (premultiplied RGBA) into an ARGB8888 buffer for Smithay
+/// Convert a `tiny_skia::Pixmap` (premultiplied RGBA) into an ARGB8888 buffer
 /// `MemoryRenderBuffer::from_slice(..., Fourcc::Argb8888, ...)`.
 pub fn pixmap_to_argb8888(pixmap: &Pixmap) -> Vec<u8> {
     let src = pixmap.data();

@@ -12,7 +12,7 @@
 //
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
-//! Minimal direct EGL 1.5 + GLES2 + `libwayland-egl` FFI wrapper (zero `smithay`).
+//! Minimal direct EGL 1.5 + GLES2 + `libwayland-egl` FFI wrapper.
 
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use std::ptr;

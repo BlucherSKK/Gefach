@@ -19,7 +19,7 @@ use xkbcommon::xkb::{KEYSYM_CASE_INSENSITIVE, KEYSYM_NO_FLAGS, Keysym, keysym_fr
 
 use crate::actions::Action;
 
-/// Lightweight modifier state (replaces `smithay::input::keyboard::ModifiersState`).
+/// Lightweight keyboard modifier state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ModifiersState {
     pub shift: bool,

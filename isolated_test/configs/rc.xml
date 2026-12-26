@@ -17,8 +17,8 @@
   <autostart>
     <exec delay="1000">wlr-randr &gt;/tmp/wlr-randr.txt 2&gt;&amp;1 || true</exec>
     <exec delay="1000">waybar &gt;/tmp/waybar.log 2&gt;&amp;1</exec>
-    <exec delay="1000">gefnag -e bottom -m "Gefach (Rust/Smithay) | Primary: 1280x720@60 | Left: 720x480@75 | Right: 720x360@30 (90deg)" -b "OK"</exec>
-    <exec delay="1000">foot -T "Gefach 3-Monitor Status" sh -c 'echo "=== Gefach (Rust/Smithay, pure-Rust XKB) ==="; echo; wlr-randr 2&gt;&amp;1; echo; exec sh'</exec>
+    <exec delay="1000">gefnag -e bottom -m "Gefach (Pure-Rust) | Primary: 1280x720@60 | Left: 720x480@75 | Right: 720x360@30 (90deg)" -b "OK"</exec>
+    <exec delay="1000">foot -T "Gefach 3-Monitor Status" sh -c 'echo "=== Gefach (Pure-Rust, pure-Rust XKB) ==="; echo; wlr-randr 2&gt;&amp;1; echo; exec sh'</exec>
   </autostart>
 
   <placement>
