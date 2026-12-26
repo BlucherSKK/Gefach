@@ -617,7 +617,7 @@ impl Dispatch<XdgToplevel, ToplevelHandle> for GefachState {
                         .as_ref()
                         .is_some_and(|c| c.entries.iter().any(|e| e.view_id == id))
                     {
-                        state.cycle = None;
+                        state.dismiss_switcher(true);
                     }
                     if state.active_view_id == Some(id) {
                         let ws = state.workspaces.current;

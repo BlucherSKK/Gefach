@@ -223,16 +223,22 @@ pub fn collect_output_render_items(
     // 11. Window-switcher outline on every output the selected window intersects.
     push_switcher_outline(&mut items, state, out_loc, out_geo.size);
 
-    // 12. Alt-Tab cycle OSD
+    // 12. Alt-Tab cycle OSD, then live thumbnails in the wells of style="thumbnail".
     if state.should_show_switcher_osd_on_output(out_idx) {
-        if let Some(ref cycle) = state.cycle {
-            if let Some((ref buf, sz)) = cycle.osd_buffer {
+        let osd = state.cycle.as_ref().and_then(|cycle| {
+            cycle.osd_buffer.as_ref().map(|(buf, sz)| {
                 let pos = Point::new((out_geo.size.w - sz.w) / 2, (out_geo.size.h - sz.h) / 2);
-                items.push(RenderItem::Pixel {
-                    buffer: buf.clone(),
-                    pos,
-                    size: sz,
-                });
+                (buf.clone(), pos, *sz, cycle.thumbs.clone())
+            })
+        });
+        if let Some((buf, pos, sz, thumbs)) = osd {
+            items.push(RenderItem::Pixel {
+                buffer: buf,
+                pos,
+                size: sz,
+            });
+            for slot in thumbs {
+                push_switcher_thumbnail(&mut items, state, slot.view_id, pos, slot.rect);
             }
         }
     }
@@ -243,6 +249,44 @@ pub fn collect_output_render_items(
     }
 
     items
+}
+
+fn push_switcher_thumbnail(
+    items: &mut Vec<RenderItem>,
+    state: &GefachState,
+    view_id: u64,
+    osd_origin: Point<i32, Logical>,
+    well: Rectangle<i32, Logical>,
+) {
+    let Some(view) = state.views.iter().find(|v| v.id == view_id) else {
+        return;
+    };
+    let Some(surface) = view.toplevel.try_wl_surface() else {
+        return;
+    };
+    let src = SurfaceData::logical_size(&surface);
+    if src.w <= 0 || src.h <= 0 || well.size.w <= 0 || well.size.h <= 0 {
+        return;
+    }
+    let fitted = fit_inside(
+        src,
+        Rectangle::new(Point::new(osd_origin.x + well.loc.x, osd_origin.y + well.loc.y), well.size),
+    );
+    items.push(RenderItem::Surface {
+        surface,
+        pos: fitted.loc,
+        size: fitted.size,
+    });
+}
+
+fn fit_inside(src: Size<i32, Logical>, dst: Rectangle<i32, Logical>) -> Rectangle<i32, Logical> {
+    let scale = (dst.size.w as f64 / src.w as f64).min(dst.size.h as f64 / src.h as f64);
+    let w = ((src.w as f64) * scale).round().max(1.0) as i32;
+    let h = ((src.h as f64) * scale).round().max(1.0) as i32;
+    Rectangle::new(
+        Point::new(dst.loc.x + (dst.size.w - w) / 2, dst.loc.y + (dst.size.h - h) / 2),
+        Size::new(w.min(dst.size.w).max(1), h.min(dst.size.h).max(1)),
+    )
 }
 
 fn push_switcher_outline(

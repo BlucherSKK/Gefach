@@ -382,15 +382,11 @@ fn handle_keyboard(state: &mut GefachState, keycode: u32, key_state: KeyState, t
         return;
     }
     if cancel_cycle {
-        state.cycle = None;
+        state.dismiss_switcher(true);
         return;
     }
     if commit_cycle {
-        if let Some(c) = state.cycle.take() {
-            if let Some(vid) = c.selected_view_id() {
-                state.activate_view(vid);
-            }
-        }
+        state.commit_switcher();
         return;
     }
     if let Some(fwd) = step_cycle {
@@ -400,6 +396,7 @@ fn handle_keyboard(state: &mut GefachState, keycode: u32, key_state: KeyState, t
         if let Some(ref mut c) = state.cycle {
             c.step(fwd, &theme, &font, font_sz);
         }
+        state.sync_switcher_visuals();
         return;
     }
     if let Some(nav) = menu_nav {

@@ -99,4 +99,21 @@ impl Rgba {
     pub fn to_argb_bytes(self) -> [u8; 4] {
         [self.b, self.g, self.r, self.a]
     }
+
+    /// `fg` is drawn over `self`. The result is opaque.
+    pub fn over(self, fg: Self) -> Self {
+        let a = fg.a as u32;
+        let inv = 255 - a;
+        Self::rgb(
+            ((fg.r as u32 * a + self.r as u32 * inv) / 255) as u8,
+            ((fg.g as u32 * a + self.g as u32 * inv) / 255) as u8,
+            ((fg.b as u32 * a + self.b as u32 * inv) / 255) as u8,
+        )
+    }
+
+    pub fn with_alpha_percent(self, percent: u8) -> Self {
+        let mut color = self;
+        color.a = ((self.a as u16 * percent as u16) / 100) as u8;
+        color
+    }
 }

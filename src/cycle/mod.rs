@@ -15,7 +15,8 @@
 //! Alt-Tab window cycling state and classic OSD renderer.
 
 use crate::config::keybind::Modifiers;
-use crate::types::{Fourcc, Logical, PixelBuffer, Size, Transform};
+use crate::config::rcxml::WindowSwitcherOsdStyle;
+use crate::types::{Fourcc, Logical, PixelBuffer, Point, Rectangle, Size, Transform};
 use tiny_skia::Pixmap;
 
 use crate::theme::Theme;
@@ -28,6 +29,22 @@ pub struct CycleEntry {
     pub label: String,
 }
 
+/// Window state to put back when the highlight moves or the switcher is cancelled.
+#[derive(Clone)]
+pub struct SwitcherRestore {
+    pub focus: Option<u64>,
+    pub order: Vec<u64>,
+    pub shaded: Vec<u64>,
+    pub minimized: Vec<u64>,
+}
+
+/// Thumbnail well inside the OSD pixmap, origin at the OSD's top-left.
+#[derive(Clone)]
+pub struct ThumbSlot {
+    pub view_id: u64,
+    pub rect: Rectangle<i32, Logical>,
+}
+
 #[derive(Clone)]
 pub struct CycleState {
     pub entries: Vec<CycleEntry>,
@@ -35,23 +52,22 @@ pub struct CycleState {
     pub osd_buffer: Option<(PixelBuffer, Size<i32, Logical>)>,
     /// Alt and/or Super that opened the cycle. It commits when those are released.
     pub held_mods: Modifiers,
+    pub style: WindowSwitcherOsdStyle,
+    pub preview: bool,
+    pub unshade: bool,
+    pub restore: SwitcherRestore,
+    pub thumbs: Vec<ThumbSlot>,
 }
 
 impl CycleState {
-    pub fn start(
-        entries: Vec<CycleEntry>,
-        forward: bool,
-        theme: &Theme,
-        font: &FontRenderer,
-        font_size: f32,
-    ) -> Option<Self> {
-        Self::start_with_active(entries, forward, true, theme, font, font_size)
-    }
-
     pub fn start_with_active(
         entries: Vec<CycleEntry>,
         forward: bool,
-        has_active_first: bool,
+        active_index: Option<usize>,
+        style: WindowSwitcherOsdStyle,
+        preview: bool,
+        unshade: bool,
+        restore: SwitcherRestore,
         theme: &Theme,
         font: &FontRenderer,
         font_size: f32,
@@ -59,22 +75,30 @@ impl CycleState {
         if entries.is_empty() {
             return None;
         }
-        let selected = if entries.len() == 1 {
+        let len = entries.len();
+        let selected = if len == 1 {
             0
-        } else if forward {
-            if has_active_first {
-                1
+        } else if let Some(current) = active_index.filter(|i| *i < len) {
+            if forward {
+                (current + 1) % len
             } else {
-                0
+                (current + len - 1) % len
             }
+        } else if forward {
+            0
         } else {
-            entries.len() - 1
+            len - 1
         };
         let mut st = Self {
             entries,
             selected,
             osd_buffer: None,
             held_mods: Modifiers::empty(),
+            style,
+            preview,
+            unshade,
+            restore,
+            thumbs: Vec::new(),
         };
         st.rebuild_osd(theme, font, font_size);
         Some(st)
@@ -98,6 +122,11 @@ impl CycleState {
     }
 
     fn rebuild_osd(&mut self, theme: &Theme, font: &FontRenderer, font_size: f32) {
+        self.thumbs.clear();
+        if self.style == WindowSwitcherOsdStyle::Thumbnail {
+            self.rebuild_thumbnail_osd(theme, font, font_size);
+            return;
+        }
         let pad = theme.osd_switcher_padding;
         let bw = theme.osd_border_width;
         let item_px = theme.osd_switcher_item_padding_x;
@@ -124,6 +153,18 @@ impl CycleState {
         let inner_w = (w as i32 - bw * 2 - pad * 2) as f32;
         for (i, entry) in self.entries.iter().enumerate() {
             let iy = (bw + pad + i as i32 * item_h) as f32;
+            if i != self.selected {
+                if let Some(bg) = theme.osd_switcher_item_bg_color {
+                    fill_rect(
+                        &mut pixmap,
+                        (bw + pad) as f32,
+                        iy,
+                        inner_w,
+                        item_h as f32,
+                        bg,
+                    );
+                }
+            }
             if i == self.selected {
                 fill_rect(
                     &mut pixmap,
@@ -156,6 +197,102 @@ impl CycleState {
                 theme.osd_label_text_color,
                 Justification::Left,
             );
+        }
+
+        let bytes = pixmap_to_argb8888(&pixmap);
+        let buf = PixelBuffer::from_slice(
+            &bytes,
+            Fourcc::ARGB8888,
+            (w as i32, h as i32),
+            1,
+            Transform::Normal,
+        );
+        self.osd_buffer = Some((buf, Size::from((w as i32, h as i32))));
+    }
+
+    fn rebuild_thumbnail_osd(&mut self, theme: &Theme, font: &FontRenderer, font_size: f32) {
+        let n = self.entries.len().max(1);
+        let cols = n.min(4);
+        let rows = (n + cols - 1) / cols;
+        let gap = 8i32;
+        let thumb_w = 160i32;
+        let thumb_h = 96i32;
+        let line_h = (font.line_height(font_size).ceil() as i32).max(14);
+        let label_h = line_h + 6;
+        let cell_w = thumb_w;
+        let cell_h = thumb_h + label_h;
+        let bw = theme.osd_border_width;
+        let pad = theme.osd_switcher_padding.max(6);
+        let w = (bw * 2 + pad * 2 + cols as i32 * cell_w + (cols as i32 - 1) * gap).max(1) as u32;
+        let h = (bw * 2 + pad * 2 + rows as i32 * cell_h + (rows as i32 - 1) * gap).max(1) as u32;
+
+        let mut pixmap = Pixmap::new(w, h).expect("cycle thumbnail pixmap");
+        fill_rect(&mut pixmap, 0.0, 0.0, w as f32, h as f32, theme.osd_bg_color);
+        if bw > 0 {
+            stroke_rect(
+                &mut pixmap,
+                0.0,
+                0.0,
+                w as f32,
+                h as f32,
+                bw as f32,
+                theme.osd_border_color,
+            );
+        }
+
+        let inset = 3i32;
+        for (i, entry) in self.entries.iter().enumerate() {
+            let col = (i % cols) as i32;
+            let row = (i / cols) as i32;
+            let x = bw + pad + col * (cell_w + gap);
+            let y = bw + pad + row * (cell_h + gap);
+            if i == self.selected {
+                fill_rect(
+                    &mut pixmap,
+                    x as f32,
+                    y as f32,
+                    cell_w as f32,
+                    cell_h as f32,
+                    theme.osd_switcher_item_active_bg_color,
+                );
+                if theme.osd_switcher_item_active_border_width > 0 {
+                    stroke_rect(
+                        &mut pixmap,
+                        x as f32,
+                        y as f32,
+                        cell_w as f32,
+                        cell_h as f32,
+                        theme.osd_switcher_item_active_border_width as f32,
+                        theme.osd_switcher_item_active_border_color,
+                    );
+                }
+            }
+            fill_rect(
+                &mut pixmap,
+                (x + inset) as f32,
+                (y + inset) as f32,
+                (thumb_w - inset * 2) as f32,
+                (thumb_h - inset * 2) as f32,
+                theme.osd_border_color,
+            );
+            font.draw_text(
+                &mut pixmap,
+                &entry.label,
+                (x + 4) as f32,
+                (y + thumb_h) as f32,
+                (cell_w - 8) as f32,
+                label_h as f32,
+                font_size,
+                theme.osd_label_text_color,
+                Justification::Left,
+            );
+            self.thumbs.push(ThumbSlot {
+                view_id: entry.view_id,
+                rect: Rectangle::new(
+                    Point::new(x + inset, y + inset),
+                    Size::new(thumb_w - inset * 2, thumb_h - inset * 2),
+                ),
+            });
         }
 
         let bytes = pixmap_to_argb8888(&pixmap);

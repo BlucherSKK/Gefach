@@ -2257,10 +2257,11 @@ fn window_switcher_osd_config_parsing_and_output_filtering() {
     assert!(has_osd(&mut state, "DP-1"));
     assert!(has_osd(&mut state, "HDMI-A-1"));
 
-    // Focused -> only HDMI-A-1 (where active view B lives)
+    // Focused follows keyboard focus. preview moves it to the highlighted window,
+    // which is A at 0,0 on DP-1 (B was focused, so the first step selects A).
     state.rc.switcher_output_filter = WindowSwitcherOutputFilter::Focused;
-    assert!(!has_osd(&mut state, "DP-1"));
-    assert!(has_osd(&mut state, "HDMI-A-1"));
+    assert!(has_osd(&mut state, "DP-1"));
+    assert!(!has_osd(&mut state, "HDMI-A-1"));
 
     // Cursor -> only DP-1 (where cursor at 100,100 lives)
     state.rc.switcher_output_filter = WindowSwitcherOutputFilter::Cursor;
@@ -2425,4 +2426,112 @@ fn super_tab_holds_switcher_until_super_release() {
     assert!(state.cycle.is_some(), "Alt+Tab stays open after Tab is released");
     tap_key(&mut state, alt, false);
     assert!(state.cycle.is_none(), "releasing Alt commits the switcher");
+}
+
+#[test]
+fn window_switcher_order_preview_unshade_and_thumbnail_style() {
+    use gefach::config::rcxml::{WindowSwitcherOrder, WindowSwitcherOsdStyle};
+
+    let mut rc = RcXml::default();
+    rc.merge_xml(
+        r#"<gefach_config><windowSwitcher preview="no" unshade="no" order="age">
+            <osd style="thumbnail" />
+           </windowSwitcher></gefach_config>"#,
+    )
+    .unwrap();
+    assert!(!rc.switcher_preview);
+    assert!(!rc.switcher_unshade);
+    assert_eq!(rc.switcher_order, WindowSwitcherOrder::Age);
+    assert_eq!(rc.switcher_osd_style, WindowSwitcherOsdStyle::Thumbnail);
+    rc.merge_xml(
+        r#"<gefach_config><windowSwitcher>
+            <preview>yes</preview><unshade>yes</unshade><order>focus</order>
+           </windowSwitcher></gefach_config>"#,
+    )
+    .unwrap();
+    assert!(rc.switcher_preview);
+    assert!(rc.switcher_unshade);
+    assert_eq!(rc.switcher_order, WindowSwitcherOrder::Focus);
+
+    let (_display, mut state, _tmp, ids) = make_headless_state_with_views(&[
+        ("app-a", "Window A", 0),
+        ("app-b", "Window B", 0),
+        ("app-c", "Window C", 0),
+    ]);
+    let (a, b, c) = (ids[0], ids[1], ids[2]);
+    state.focus_view(Some(c));
+    state.focus_view(Some(a));
+    state.rc.switcher_preview = false;
+    state.rc.switcher_unshade = false;
+
+    state.rc.switcher_order = WindowSwitcherOrder::Focus;
+    state.execute_action(&Action::NextWindow, None);
+    let focus_ids: Vec<u64> =
+        state.cycle.as_ref().unwrap().entries.iter().map(|e| e.view_id).collect();
+    assert_eq!(focus_ids, vec![a, c, b]);
+    assert_eq!(state.cycle.as_ref().unwrap().selected_view_id(), Some(c));
+    assert!(state.cycle.as_ref().unwrap().thumbs.is_empty());
+    let order_before: Vec<u64> = state.views.iter().map(|v| v.id).collect();
+    assert_eq!(order_before, vec![a, b, c], "preview=no does not raise the highlighted window");
+    state.dismiss_switcher(true);
+
+    state.rc.switcher_order = WindowSwitcherOrder::Age;
+    state.execute_action(&Action::NextWindow, None);
+    let age_ids: Vec<u64> =
+        state.cycle.as_ref().unwrap().entries.iter().map(|e| e.view_id).collect();
+    assert_eq!(age_ids, vec![a, b, c]);
+    assert_eq!(state.cycle.as_ref().unwrap().selected_view_id(), Some(b));
+    state.dismiss_switcher(true);
+
+    state.rc.switcher_order = WindowSwitcherOrder::Focus;
+    state.rc.switcher_osd_style = WindowSwitcherOsdStyle::Thumbnail;
+    state.execute_action(&Action::NextWindow, None);
+    let cycle = state.cycle.as_ref().unwrap();
+    assert_eq!(cycle.thumbs.len(), cycle.entries.len());
+    assert!(cycle.thumbs.iter().all(|slot| slot.rect.size.w > 0 && slot.rect.size.h > 0));
+    state.dismiss_switcher(true);
+    state.rc.switcher_osd_style = WindowSwitcherOsdStyle::Classic;
+
+    state.views.iter_mut().find(|v| v.id == a).unwrap().shaded = true;
+    state.rc.switcher_unshade = true;
+    state.rc.switcher_preview = false;
+    state.execute_action(&Action::NextWindow, None);
+    // Focus order starts on the previously focused window, so force the shaded one.
+    {
+        let cycle = state.cycle.as_mut().unwrap();
+        cycle.selected = cycle.entries.iter().position(|e| e.view_id == a).unwrap();
+    }
+    state.sync_switcher_visuals();
+    assert!(!state.views.iter().find(|v| v.id == a).unwrap().shaded);
+    state.dismiss_switcher(true);
+    assert!(state.views.iter().find(|v| v.id == a).unwrap().shaded);
+
+    state.execute_action(&Action::NextWindow, None);
+    {
+        let cycle = state.cycle.as_mut().unwrap();
+        cycle.selected = cycle.entries.iter().position(|e| e.view_id == a).unwrap();
+    }
+    state.sync_switcher_visuals();
+    state.commit_switcher();
+    assert!(!state.views.iter().find(|v| v.id == a).unwrap().shaded);
+    assert_eq!(state.active_view_id, Some(a));
+
+    state.views.iter_mut().find(|v| v.id == b).unwrap().minimized = true;
+    state.rc.switcher_preview = true;
+    state.rc.switcher_unshade = false;
+    state.focus_view(Some(a));
+    let order_before: Vec<u64> = state.views.iter().map(|v| v.id).collect();
+    state.execute_action(&Action::NextWindow, None);
+    {
+        let cycle = state.cycle.as_mut().unwrap();
+        cycle.selected = cycle.entries.iter().position(|e| e.view_id == b).unwrap();
+    }
+    state.sync_switcher_visuals();
+    assert!(!state.views.iter().find(|v| v.id == b).unwrap().minimized);
+    assert_eq!(state.views.last().map(|v| v.id), Some(b));
+    state.dismiss_switcher(true);
+    assert!(state.views.iter().find(|v| v.id == b).unwrap().minimized);
+    let order_after: Vec<u64> = state.views.iter().map(|v| v.id).collect();
+    assert_eq!(order_after, order_before);
+    assert_eq!(state.active_view_id, Some(a));
 }

@@ -107,6 +107,9 @@ pub struct Theme {
     pub osd_switcher_item_active_border_width: i32,
     pub osd_switcher_item_active_border_color: Rgba,
     pub osd_switcher_item_active_bg_color: Rgba,
+    /// Inactive switcher row. `None` means the OSD background shows through.
+    pub osd_switcher_item_bg_color: Option<Rgba>,
+    osd_set: OsdSet,
     pub osd_workspace_box_width: i32,
     pub osd_workspace_box_height: i32,
     pub osd_workspace_box_border_width: i32,
@@ -197,6 +200,8 @@ impl Default for Theme {
             osd_switcher_item_active_border_width: 2,
             osd_switcher_item_active_border_color: Rgba::rgb(0x70, 0x6f, 0x6d),
             osd_switcher_item_active_bg_color: Rgba::rgb(0xbf, 0xbc, 0xba),
+            osd_switcher_item_bg_color: None,
+            osd_set: OsdSet::default(),
             osd_workspace_box_width: 20,
             osd_workspace_box_height: 20,
             osd_workspace_box_border_width: 2,
@@ -272,6 +277,7 @@ impl Theme {
         }
         self.titlebar_height =
             (self.window_button_height + 2 * self.titlebar_padding_height).max(18);
+        self.finish_osd();
     }
 
     pub fn button_color(&self, active: bool, btn: TitlebarButton) -> Rgba {
@@ -526,21 +532,36 @@ impl Theme {
             "osd.bg.color" => {
                 if let Some(c) = parse_c() {
                     self.osd_bg_color = c;
+                    self.osd_set.bg = true;
                 }
             }
             "osd.border.color" => {
                 if let Some(c) = parse_c() {
                     self.osd_border_color = c;
+                    self.osd_set.border_color = true;
                 }
             }
             "osd.border.width" => {
                 if let Some(n) = parse_i() {
                     self.osd_border_width = n.max(0);
+                    self.osd_set.border_width = true;
                 }
             }
             "osd.label.text.color" => {
                 if let Some(c) = parse_c() {
                     self.osd_label_text_color = c;
+                    self.osd_set.label = true;
+                }
+            }
+            "osd.hilight.bg.color" => {
+                if let Some(c) = parse_c() {
+                    self.osd_switcher_item_active_bg_color = c;
+                    self.osd_set.item_active_bg = true;
+                }
+            }
+            "osd.unhilight.bg.color" => {
+                if let Some(c) = parse_c() {
+                    self.osd_switcher_item_bg_color = Some(c);
                 }
             }
             "osd.window-switcher.style-classic.width" => {
@@ -556,11 +577,13 @@ impl Theme {
             "osd.window-switcher.style-classic.item.active.bg.color" => {
                 if let Some(c) = parse_c() {
                     self.osd_switcher_item_active_bg_color = c;
+                    self.osd_set.item_active_bg = true;
                 }
             }
             "osd.window-switcher.style-classic.item.active.border.color" => {
                 if let Some(c) = parse_c() {
                     self.osd_switcher_item_active_border_color = c;
+                    self.osd_set.item_active_border = true;
                 }
             }
             "osd.window-switcher.style-classic.item.active.border.width" => {
@@ -638,4 +661,72 @@ impl Theme {
             }
         }
     }
+
+    /// Themes that only style titlebars still color the OSD. Labwc uses the same fallbacks.
+    fn finish_osd(&mut self) {
+        if !self.osd_set.bg {
+            self.osd_bg_color = self.active.title_bg.color;
+        }
+        if !self.osd_set.label {
+            self.osd_label_text_color = self.active.label_text_color;
+        }
+        if !self.osd_set.border_color {
+            self.osd_border_color = self.osd_label_text_color;
+        }
+        if !self.osd_set.border_width {
+            self.osd_border_width = self.border_width;
+        }
+        if !self.osd_set.item_active_border {
+            self.osd_switcher_item_active_border_color =
+                self.osd_label_text_color.with_alpha_percent(50);
+        }
+        if !self.osd_set.item_active_bg {
+            let tint = self.osd_label_text_color.with_alpha_percent(15);
+            self.osd_switcher_item_active_bg_color = self.osd_bg_color.over(tint);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn osd_inherits_active_title_when_themerc_omits_osd() {
+        let mut theme = Theme::default();
+        theme.apply_str(
+            "window.active.title.bg.color: #2f3050\n\
+             window.active.label.text.color: #ffffff\n\
+             border.width: 2\n",
+        );
+        assert_eq!(theme.osd_bg_color, Rgba::rgb(0x2f, 0x30, 0x50));
+        assert_eq!(theme.osd_label_text_color, Rgba::rgb(255, 255, 255));
+        assert_eq!(theme.osd_border_color, Rgba::rgb(255, 255, 255));
+        assert_eq!(theme.osd_border_width, 2);
+        assert_ne!(theme.osd_switcher_item_active_bg_color, Rgba::rgb(0xbf, 0xbc, 0xba));
+    }
+
+    #[test]
+    fn explicit_osd_and_hilight_colors_win() {
+        let mut theme = Theme::default();
+        theme.apply_str(
+            "window.active.title.bg.color: #2f3050\n\
+             osd.bg.color: #112233\n\
+             osd.hilight.bg.color: #4A90D9\n\
+             osd.unhilight.bg.color: #747474\n",
+        );
+        assert_eq!(theme.osd_bg_color, Rgba::rgb(0x11, 0x22, 0x33));
+        assert_eq!(theme.osd_switcher_item_active_bg_color, Rgba::rgb(0x4a, 0x90, 0xd9));
+        assert_eq!(theme.osd_switcher_item_bg_color, Some(Rgba::rgb(0x74, 0x74, 0x74)));
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct OsdSet {
+    bg: bool,
+    border_color: bool,
+    border_width: bool,
+    label: bool,
+    item_active_bg: bool,
+    item_active_border: bool,
 }

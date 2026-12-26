@@ -41,11 +41,11 @@ use crate::wayland::xdg_shell::{
 use crate::actions::Action;
 use crate::config::keybind::Modifiers;
 use crate::config::rcxml::{
-    KeyboardLayoutConfig, PlacementPolicy, RcXml, WindowSwitcherOutputFilter,
+    KeyboardLayoutConfig, PlacementPolicy, RcXml, WindowSwitcherOrder, WindowSwitcherOutputFilter,
 };
 use crate::config::session::{apply_environment, spawn_async};
 use crate::config::{ensure_user_config_initialized, find_config_file};
-use crate::cycle::{CycleEntry, CycleState};
+use crate::cycle::{CycleEntry, CycleState, SwitcherRestore};
 use crate::input::cursor::CursorManager;
 use crate::ipc::{LayoutIpcServer, LayoutSnapshot};
 use crate::menu::{MenuConfig, OpenMenu};
@@ -129,6 +129,8 @@ pub struct GefachState {
     pub views: Vec<View>,
     pub next_view_id: u64,
     pub active_view_id: Option<u64>,
+    /// Most recently focused view ids, front is newest. `order="focus"` reads this.
+    pub focus_history: Vec<u64>,
     pub workspaces: WorkspaceManager,
     pub open_menu: Option<OpenMenu>,
     pub cycle: Option<CycleState>,
@@ -246,6 +248,7 @@ impl GefachState {
             views: Vec::new(),
             next_view_id: 1,
             active_view_id: None,
+            focus_history: Vec::new(),
             workspaces,
             open_menu: None,
             cycle: None,
@@ -501,7 +504,7 @@ impl GefachState {
         self.cursor_manager.reload();
         self.workspaces.reconfigure(&self.rc);
         self.open_menu = None;
-        self.cycle = None;
+        self.dismiss_switcher(true);
         self.mod_chord_peak = Modifiers::empty();
         self.mod_chord_dirty = false;
         // Re-apply keyboard layouts & repeat info from rc.xml
@@ -644,6 +647,7 @@ impl GefachState {
             close_foreign_toplevel(self, id);
         }
         self.views.retain(|v| v.is_alive());
+        self.focus_history.retain(|id| !dead_ids.contains(id));
         for &id in &dead_ids {
             self.workspaces.remove_show_desktop_view(id);
         }
@@ -652,7 +656,7 @@ impl GefachState {
             .as_ref()
             .is_some_and(|c| c.entries.iter().any(|e| dead_ids.contains(&e.view_id)))
         {
-            self.cycle = None;
+            self.dismiss_switcher(true);
         }
         if self.active_view_id.is_some_and(|id| dead_ids.contains(&id)) {
             self.active_view_id = None;
@@ -677,10 +681,16 @@ impl GefachState {
             }
         }
         if self.active_view_id == target_id {
+            if let Some(id) = target_id {
+                self.note_focus(id);
+            }
             return;
         }
         let prev = self.active_view_id;
         self.active_view_id = target_id;
+        if let Some(id) = target_id {
+            self.note_focus(id);
+        }
 
         if let Some(pid) = prev {
             if let Some(idx) = self.view_index_by_id(pid) {
@@ -727,39 +737,42 @@ impl GefachState {
         self.focus_view(Some(view_id));
     }
 
-    pub fn switcher_entries_for_current_workspace(&mut self) -> (Vec<CycleEntry>, bool) {
+    fn note_focus(&mut self, id: u64) {
+        self.focus_history.retain(|existing| *existing != id);
+        self.focus_history.insert(0, id);
+    }
+
+    pub fn switcher_entries_for_current_workspace(&mut self) -> (Vec<CycleEntry>, Option<usize>) {
         self.prune_dead_views();
         let ws = self.workspaces.current;
-        let mut ordered_ids = Vec::new();
-        let mut has_active_first = false;
-
-        if let Some(active_id) = self.active_view_id {
-            if self.views.iter().any(|v| {
-                v.id == active_id && v.is_on_workspace(ws) && !v.minimized && !v.skip_taskbar
-            }) {
-                ordered_ids.push(active_id);
-                has_active_first = true;
+        let stack_index: HashMap<u64, usize> =
+            self.views.iter().enumerate().map(|(i, v)| (v.id, i)).collect();
+        let mut ordered_ids: Vec<u64> = self
+            .views
+            .iter()
+            .filter(|v| v.is_on_workspace(ws) && !v.skip_taskbar)
+            .map(|v| v.id)
+            .collect();
+        let history = self.focus_history.clone();
+        match self.rc.switcher_order {
+            WindowSwitcherOrder::Focus => {
+                ordered_ids.sort_by(|a, b| {
+                    let ha = history.iter().position(|id| id == a);
+                    let hb = history.iter().position(|id| id == b);
+                    match (ha, hb) {
+                        (Some(i), Some(j)) => i.cmp(&j),
+                        (Some(_), None) => std::cmp::Ordering::Less,
+                        (None, Some(_)) => std::cmp::Ordering::Greater,
+                        (None, None) => {
+                            stack_index.get(b).unwrap_or(&0).cmp(stack_index.get(a).unwrap_or(&0))
+                        }
+                    }
+                });
             }
+            WindowSwitcherOrder::Age => ordered_ids.sort_unstable(),
         }
-        for v in self.views.iter().rev() {
-            if v.is_on_workspace(ws)
-                && !v.minimized
-                && !v.skip_taskbar
-                && !ordered_ids.contains(&v.id)
-            {
-                ordered_ids.push(v.id);
-            }
-        }
-        for v in self.views.iter().rev() {
-            if v.is_on_workspace(ws)
-                && v.minimized
-                && !v.skip_taskbar
-                && !ordered_ids.contains(&v.id)
-            {
-                ordered_ids.push(v.id);
-            }
-        }
-
+        let active_index =
+            self.active_view_id.and_then(|id| ordered_ids.iter().position(|x| *x == id));
         let entries = ordered_ids
             .into_iter()
             .filter_map(|id| {
@@ -770,7 +783,128 @@ impl GefachState {
                 })
             })
             .collect();
-        (entries, has_active_first)
+        (entries, active_index)
+    }
+
+    fn switcher_restore_snapshot(&self) -> SwitcherRestore {
+        SwitcherRestore {
+            focus: self.active_view_id,
+            order: self.views.iter().map(|v| v.id).collect(),
+            shaded: self.views.iter().filter(|v| v.shaded).map(|v| v.id).collect(),
+            minimized: self.views.iter().filter(|v| v.minimized).map(|v| v.id).collect(),
+        }
+    }
+
+    fn restore_switcher_baseline(&mut self, restore: &SwitcherRestore) {
+        let mut ordered = Vec::with_capacity(self.views.len());
+        for id in &restore.order {
+            if let Some(idx) = self.views.iter().position(|v| v.id == *id) {
+                ordered.push(self.views.remove(idx));
+            }
+        }
+        ordered.append(&mut self.views);
+        self.views = ordered;
+        let shaded: HashSet<u64> = restore.shaded.iter().copied().collect();
+        let minimized: HashSet<u64> = restore.minimized.iter().copied().collect();
+        for view in &mut self.views {
+            let want_shaded = shaded.contains(&view.id);
+            let want_minimized = minimized.contains(&view.id);
+            if view.shaded != want_shaded || view.minimized != want_minimized {
+                view.shaded = want_shaded;
+                view.minimized = want_minimized;
+                view.mark_ssd_dirty();
+            }
+        }
+    }
+
+    /// Raise, unminimize and temporarily unshade the highlighted window.
+    pub fn sync_switcher_visuals(&mut self) {
+        let (restore, selected, preview, unshade) = {
+            let Some(cycle) = self.cycle.as_ref() else {
+                return;
+            };
+            (cycle.restore.clone(), cycle.selected_view_id(), cycle.preview, cycle.unshade)
+        };
+        self.restore_switcher_baseline(&restore);
+        let Some(id) = selected else {
+            return;
+        };
+        if unshade {
+            if let Some(view) = self.views.iter_mut().find(|v| v.id == id) {
+                if view.shaded {
+                    view.shaded = false;
+                    view.mark_ssd_dirty();
+                }
+            }
+        }
+        if !preview {
+            return;
+        }
+        if let Some(view) = self.views.iter_mut().find(|v| v.id == id) {
+            if view.minimized {
+                view.minimized = false;
+                view.mark_ssd_dirty();
+            }
+        }
+        self.raise_view(id);
+        self.focus_for_switcher_preview(id);
+    }
+
+    fn focus_for_switcher_preview(&mut self, id: u64) {
+        if self.active_view_id == Some(id) {
+            return;
+        }
+        let prev = self.active_view_id;
+        self.active_view_id = Some(id);
+        if let Some(pid) = prev {
+            if let Some(idx) = self.view_index_by_id(pid) {
+                self.views[idx].mark_ssd_dirty();
+                self.views[idx].send_configure(false, None);
+            }
+        }
+        let focus_surface = self.view_index_by_id(id).and_then(|idx| {
+            self.views[idx].mark_ssd_dirty();
+            self.views[idx].send_configure(true, None);
+            self.views[idx].toplevel.try_wl_surface()
+        });
+        let focus_client = focus_surface.as_ref().and_then(|surface| surface.client());
+        self.seat.keyboard.set_focus(focus_surface, next_serial());
+        let primary = self.rc.primary_selection;
+        let dh = self.display_handle.clone();
+        self.data_device_state.on_keyboard_focus(&dh, focus_client.as_ref(), primary);
+    }
+
+    pub fn dismiss_switcher(&mut self, restore_focus: bool) {
+        let Some(cycle) = self.cycle.take() else {
+            return;
+        };
+        let restore = cycle.restore.clone();
+        self.restore_switcher_baseline(&restore);
+        if restore_focus {
+            self.focus_view(restore.focus);
+            // focus_view unminimizes its target. Put shade and minimize back.
+            self.restore_switcher_baseline(&restore);
+        }
+    }
+
+    pub fn commit_switcher(&mut self) {
+        let Some(cycle) = self.cycle.take() else {
+            return;
+        };
+        let selected = cycle.selected_view_id();
+        let unshade = cycle.unshade;
+        let was_shaded = selected.is_some_and(|id| cycle.restore.shaded.contains(&id));
+        self.restore_switcher_baseline(&cycle.restore);
+        if let Some(id) = selected {
+            if unshade && was_shaded {
+                if let Some(view) = self.views.iter_mut().find(|v| v.id == id) {
+                    view.shaded = false;
+                    view.mark_ssd_dirty();
+                }
+            }
+            self.activate_view(id);
+            self.note_focus(id);
+        }
     }
 
     pub fn raise_view(&mut self, id: u64) {
@@ -1812,7 +1946,7 @@ impl GefachState {
             }
             Action::ToggleShowDesktop => {
                 self.prune_dead_views();
-                self.cycle = None;
+                self.dismiss_switcher(true);
                 let ws = self.workspaces.current;
                 let visible_ids: Vec<u64> = self
                     .views
@@ -1865,15 +1999,27 @@ impl GefachState {
             Action::NextWindow | Action::PreviousWindow => {
                 let forward = matches!(action, Action::NextWindow);
                 let font_sz = self.rc.font_osd.size + 2.0;
-                if let Some(ref mut c) = self.cycle {
-                    c.step(forward, &self.theme, &self.font, font_sz);
+                if self.cycle.is_some() {
+                    let theme = self.theme.clone();
+                    let font = self.font.clone();
+                    if let Some(ref mut c) = self.cycle {
+                        c.step(forward, &theme, &font, font_sz);
+                    }
                 } else {
-                    let (entries, has_active_first) = self.switcher_entries_for_current_workspace();
+                    let (entries, active_index) = self.switcher_entries_for_current_workspace();
                     let opener = self.switcher_opener_mods();
+                    let restore = self.switcher_restore_snapshot();
+                    let style = self.rc.switcher_osd_style;
+                    let preview = self.rc.switcher_preview;
+                    let unshade = self.rc.switcher_unshade;
                     self.cycle = CycleState::start_with_active(
                         entries,
                         forward,
-                        has_active_first,
+                        active_index,
+                        style,
+                        preview,
+                        unshade,
+                        restore,
                         &self.theme,
                         &self.font,
                         font_sz,
@@ -1882,23 +2028,36 @@ impl GefachState {
                         c.held_mods = opener;
                     }
                 }
+                self.sync_switcher_visuals();
             }
             Action::NextWindowImmediate | Action::PreviousWindowImmediate => {
-                let (entries, has_active_first) = self.switcher_entries_for_current_workspace();
+                let (entries, active_index) = self.switcher_entries_for_current_workspace();
                 if !entries.is_empty() {
                     let forward = matches!(action, Action::NextWindowImmediate);
-                    let target_idx = if entries.len() == 1 {
+                    let len = entries.len();
+                    let target_idx = if len == 1 {
                         0
-                    } else if forward {
-                        if has_active_first {
-                            1
+                    } else if let Some(current) = active_index.filter(|i| *i < len) {
+                        if forward {
+                            (current + 1) % len
                         } else {
-                            0
+                            (current + len - 1) % len
                         }
+                    } else if forward {
+                        0
                     } else {
-                        entries.len() - 1
+                        len - 1
                     };
-                    self.activate_view(entries[target_idx].view_id);
+                    let id = entries[target_idx].view_id;
+                    if self.rc.switcher_unshade {
+                        if let Some(view) = self.views.iter_mut().find(|v| v.id == id) {
+                            if view.shaded {
+                                view.shaded = false;
+                                view.mark_ssd_dirty();
+                            }
+                        }
+                    }
+                    self.activate_view(id);
                 }
             }
             Action::MoveToOutput {

@@ -993,6 +993,22 @@ impl RcXml {
                 "show" if !text.is_empty() => {
                     self.switcher_osd_show = parse_bool(text, true);
                 }
+                "preview" if !text.is_empty() => {
+                    self.switcher_preview = parse_bool(text, true);
+                }
+                "outlines" if !text.is_empty() => {
+                    self.switcher_outlines = parse_bool(text, true);
+                }
+                "unshade" if !text.is_empty() => {
+                    self.switcher_unshade = parse_bool(text, true);
+                }
+                "order" if !text.is_empty() => {
+                    self.switcher_order = if text.eq_ignore_ascii_case("age") {
+                        WindowSwitcherOrder::Age
+                    } else {
+                        WindowSwitcherOrder::Focus
+                    };
+                }
                 "output" if !text.is_empty() => {
                     self.switcher_output_filter = parse_switcher_output_filter(text);
                 }
