@@ -121,12 +121,7 @@ impl WorkspaceManager {
         }
     }
 
-    pub fn record_show_desktop(
-        &mut self,
-        ws: usize,
-        view_ids: Vec<u64>,
-        prev_active: Option<u64>,
-    ) {
+    pub fn record_show_desktop(&mut self, ws: usize, view_ids: Vec<u64>, prev_active: Option<u64>) {
         self.show_desktop_views.insert(ws, view_ids);
         if let Some(id) = prev_active {
             self.show_desktop_active.insert(ws, id);

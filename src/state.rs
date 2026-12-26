@@ -212,7 +212,7 @@ impl GefachState {
         let workspaces = WorkspaceManager::new(&rc);
 
         let compositor_state = CompositorState::new(&display_handle);
-        let xdg_shell_state = XdgShellState::new(&display_handle, rc.server_side_deco);
+        let xdg_shell_state = XdgShellState::new(&display_handle, rc.decoration.draw_ssd());
         let layer_shell_state = LayerShellState::new(&display_handle);
         let shm_state = ShmState::new(&display_handle);
         let output_manager_state = OutputManagerState::new_with_xdg_output(&display_handle);
@@ -932,6 +932,29 @@ impl GefachState {
                 let rel = Point::from((pt.x - surf_origin.x, pt.y - surf_origin.y));
                 if let Some((surf, offset)) = v.toplevel.surface_under(rel) {
                     return Some((surf, offset));
+                }
+                // The pointer is inside the window the client declared, but no
+                // surface accepted it. Firefox paints into a subsurface with an
+                // empty input region while the GTK toplevel buffer can be smaller
+                // than xdg window geometry, so a size-only hit test drops the click
+                // and the browser never sees the pointer. Keyboard focus is unaffected.
+                if let Some(wl) = v.toplevel.try_wl_surface() {
+                    let inside_window = win_geo.size.w > 0
+                        && win_geo.size.h > 0
+                        && Rectangle::new(win_geo.loc, win_geo.size).contains_f64(rel);
+                    let input_allows = crate::wayland::compositor::SurfaceData::of(&wl)
+                        .map(|d| {
+                            d.inner
+                                .lock()
+                                .unwrap()
+                                .input_region
+                                .as_ref()
+                                .is_none_or(|r| r.contains(rel))
+                        })
+                        .unwrap_or(true);
+                    if inside_window && input_allows {
+                        return Some((wl, rel));
+                    }
                 }
             }
         }

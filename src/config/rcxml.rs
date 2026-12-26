@@ -347,10 +347,36 @@ impl Default for FontConfig {
     }
 }
 
+/// How window titlebars are handled.
+///
+/// `None` draws nothing and still tells the client to use server decorations,
+/// so GTK/Firefox do not paint their own header either.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DecorationMode {
+    #[default]
+    Server,
+    Client,
+    None,
+}
+
+impl DecorationMode {
+    pub fn draw_ssd(self) -> bool {
+        matches!(self, Self::Server)
+    }
+
+    pub fn from_config(text: &str) -> Self {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "client" => Self::Client,
+            "no" | "none" | "false" | "off" | "0" => Self::None,
+            _ => Self::Server,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RcXml {
     // core
-    pub server_side_deco: bool,
+    pub decoration: DecorationMode,
     pub hide_maximized_titlebar: bool,
     pub gap: i32,
     pub adaptive_sync: AdaptiveSyncMode,
@@ -453,7 +479,7 @@ pub struct RcXml {
 impl Default for RcXml {
     fn default() -> Self {
         Self {
-            server_side_deco: true,
+            decoration: DecorationMode::Server,
             hide_maximized_titlebar: false,
             gap: 0,
             adaptive_sync: AdaptiveSyncMode::Disabled,
@@ -600,7 +626,7 @@ impl RcXml {
             let text = c.text().unwrap_or("").trim();
             match c.tag_name().name() {
                 "decoration" => {
-                    self.server_side_deco = !text.eq_ignore_ascii_case("client");
+                    self.decoration = DecorationMode::from_config(text);
                 }
                 "gap" => {
                     if let Ok(v) = text.parse() {

@@ -390,9 +390,8 @@ impl Dispatch<WlSurface, SurfaceData> for GefachState {
             } => {
                 // Snapshot immediately because clients (e.g. Firefox/GTK3) often destroy
                 // the wl_region right after set_input_region and before wl_surface.commit.
-                let snapshot = region.map(|r| {
-                    r.data::<RegionData>().map(RegionData::snapshot).unwrap_or_default()
-                });
+                let snapshot = region
+                    .map(|r| r.data::<RegionData>().map(RegionData::snapshot).unwrap_or_default());
                 data.inner.lock().unwrap().pending.input_region = Some(snapshot);
             }
             wl_surface::Request::Commit => {

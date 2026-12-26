@@ -46,6 +46,7 @@ use wayland_server::{
     Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource, WEnum,
 };
 
+use crate::config::DecorationMode;
 use crate::state::GefachState;
 use crate::types::{Logical, Point, Rectangle, Size, next_serial};
 use crate::wayland::compositor::{
@@ -442,7 +443,7 @@ impl Dispatch<XdgSurface, Arc<Mutex<XdgSurfaceData>>> for GefachState {
                         sd.inner.lock().unwrap().role = SurfaceRole::XdgToplevel;
                     }
                 }
-                let ssd_enabled = state.rc.server_side_deco;
+                let ssd_enabled = state.rc.decoration.draw_ssd();
                 let handle = ToplevelHandle {
                     inner: Arc::new(Mutex::new(ToplevelInner {
                         wl_surface: wl,
@@ -456,11 +457,7 @@ impl Dispatch<XdgSurface, Arc<Mutex<XdgSurfaceData>>> for GefachState {
                         fullscreen: false,
                         activated: false,
                         resizing: false,
-                        decoration_mode: Some(if ssd_enabled {
-                            XdgDecoMode::ServerSide
-                        } else {
-                            XdgDecoMode::ClientSide
-                        }),
+                        decoration_mode: Some(protocol_deco_mode(state.rc.decoration)),
                         geometry: data.lock().unwrap().geometry,
                     })),
                 };
@@ -682,6 +679,44 @@ impl Dispatch<XdgPopup, WlSurface> for GefachState {
     }
 }
 
+fn protocol_deco_mode(pref: DecorationMode) -> XdgDecoMode {
+    if pref == DecorationMode::Client {
+        XdgDecoMode::ClientSide
+    } else {
+        XdgDecoMode::ServerSide
+    }
+}
+
+/// `(draw SSD, mode told to the client)`.
+/// `DecorationMode::None` keeps the client on server-side so it does not draw a titlebar.
+fn resolve_deco_request(pref: DecorationMode, requested_client: bool) -> (bool, XdgDecoMode) {
+    match pref {
+        DecorationMode::None => (false, XdgDecoMode::ServerSide),
+        DecorationMode::Client => (false, XdgDecoMode::ClientSide),
+        DecorationMode::Server => {
+            if requested_client {
+                (false, XdgDecoMode::ClientSide)
+            } else {
+                (true, XdgDecoMode::ServerSide)
+            }
+        }
+    }
+}
+
+fn resolve_kde_deco(pref: DecorationMode, requested_server: bool) -> (bool, KdeMode) {
+    match pref {
+        DecorationMode::None => (false, KdeMode::Server),
+        DecorationMode::Client => (false, KdeMode::Client),
+        DecorationMode::Server => {
+            if requested_server {
+                (true, KdeMode::Server)
+            } else {
+                (false, KdeMode::Client)
+            }
+        }
+    }
+}
+
 impl GlobalDispatch<ZxdgDecorationManagerV1, ()> for GefachState {
     fn bind(
         _state: &mut Self,
@@ -714,11 +749,7 @@ impl Dispatch<ZxdgDecorationManagerV1, ()> for GefachState {
                 let _ = data_init.init(id, ToplevelHandle::default());
                 return;
             };
-            let mode = if state.rc.server_side_deco {
-                XdgDecoMode::ServerSide
-            } else {
-                XdgDecoMode::ClientSide
-            };
+            let mode = protocol_deco_mode(state.rc.decoration);
             let deco = data_init.init(id, handle.clone());
             deco.configure(mode);
             {
@@ -746,13 +777,10 @@ impl Dispatch<ZxdgToplevelDecorationV1, ToplevelHandle> for GefachState {
                 mode,
             } => {
                 if let WEnum::Value(m) = mode {
-                    let use_ssd =
-                        !matches!(m, XdgDecoMode::ClientSide) && state.rc.server_side_deco;
-                    let resolved = if use_ssd {
-                        XdgDecoMode::ServerSide
-                    } else {
-                        XdgDecoMode::ClientSide
-                    };
+                    let (use_ssd, resolved) = resolve_deco_request(
+                        state.rc.decoration,
+                        matches!(m, XdgDecoMode::ClientSide),
+                    );
                     data.inner.lock().unwrap().decoration_mode = Some(resolved);
                     resource.configure(resolved);
                     let wl = data.wl_surface();
@@ -763,12 +791,7 @@ impl Dispatch<ZxdgToplevelDecorationV1, ToplevelHandle> for GefachState {
                 }
             }
             zxdg_toplevel_decoration_v1::Request::UnsetMode => {
-                let use_ssd = state.rc.server_side_deco;
-                let resolved = if use_ssd {
-                    XdgDecoMode::ServerSide
-                } else {
-                    XdgDecoMode::ClientSide
-                };
+                let (use_ssd, resolved) = resolve_deco_request(state.rc.decoration, false);
                 data.inner.lock().unwrap().decoration_mode = Some(resolved);
                 resource.configure(resolved);
                 let wl = data.wl_surface();
@@ -795,10 +818,10 @@ impl GlobalDispatch<OrgKdeKwinServerDecorationManager, ()> for GefachState {
         data_init: &mut DataInit<'_, Self>,
     ) {
         let mgr = data_init.init(resource, ());
-        mgr.default_mode(if state.rc.server_side_deco {
-            org_kde_kwin_server_decoration_manager::Mode::Server
-        } else {
+        mgr.default_mode(if state.rc.decoration == DecorationMode::Client {
             org_kde_kwin_server_decoration_manager::Mode::Client
+        } else {
+            org_kde_kwin_server_decoration_manager::Mode::Server
         });
     }
 }
@@ -819,13 +842,10 @@ impl Dispatch<OrgKdeKwinServerDecorationManager, ()> for GefachState {
         } = request
         {
             let deco = data_init.init(id, surface.clone());
-            deco.mode(if state.rc.server_side_deco {
-                KdeMode::Server
-            } else {
-                KdeMode::Client
-            });
+            let (use_ssd, kde_mode) = resolve_kde_deco(state.rc.decoration, true);
+            deco.mode(kde_mode);
             if let Some(idx) = state.view_index_by_surface(&surface) {
-                state.views[idx].ssd_enabled = state.rc.server_side_deco;
+                state.views[idx].ssd_enabled = use_ssd;
                 state.views[idx].mark_ssd_dirty();
             }
         }
@@ -846,12 +866,9 @@ impl Dispatch<OrgKdeKwinServerDecoration, WlSurface> for GefachState {
             mode,
         } = request
         {
-            let use_ssd = matches!(mode, WEnum::Value(KdeMode::Server));
-            resource.mode(if use_ssd {
-                KdeMode::Server
-            } else {
-                KdeMode::Client
-            });
+            let requested_server = !matches!(mode, WEnum::Value(KdeMode::Client));
+            let (use_ssd, kde_mode) = resolve_kde_deco(state.rc.decoration, requested_server);
+            resource.mode(kde_mode);
             if let Some(idx) = state.view_index_by_surface(surface) {
                 state.views[idx].ssd_enabled = use_ssd;
                 state.views[idx].mark_ssd_dirty();

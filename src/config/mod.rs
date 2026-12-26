@@ -30,10 +30,10 @@ pub use keybind::{
 };
 pub use mousebind::{MouseAction, MouseBind, MouseButton, MouseContext};
 pub use rcxml::{
-    AdaptiveSyncMode, AutostartEntry, EnvVarConfig, KeyboardLayoutConfig, MarginOverride,
-    OutputConfig, OutputTransform, PlacementPolicy, RcXml, RegionConfig, ResizeIndicatorMode,
-    TearingMode, TilingEventsMode, TitlebarButton, WindowSwitcherOrder, WindowSwitcherOsdStyle,
-    WindowSwitcherOutputFilter,
+    AdaptiveSyncMode, AutostartEntry, DecorationMode, EnvVarConfig, KeyboardLayoutConfig,
+    MarginOverride, OutputConfig, OutputTransform, PlacementPolicy, RcXml, RegionConfig,
+    ResizeIndicatorMode, TearingMode, TilingEventsMode, TitlebarButton, WindowSwitcherOrder,
+    WindowSwitcherOsdStyle, WindowSwitcherOutputFilter,
 };
 pub use session::{
     apply_environment, run_autostart_entries, run_shutdown, spawn_async, spawn_primary_client,

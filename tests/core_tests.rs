@@ -63,7 +63,7 @@ fn parse_rcxml_outputs_three_monitor_setup() {
 
     let mut rc = RcXml::default();
     rc.merge_xml(xml).expect("valid rc.xml");
-    assert!(rc.server_side_deco);
+    assert_eq!(rc.decoration, gefach::config::DecorationMode::Server);
     assert_eq!(rc.gap, 4);
     assert_eq!(rc.placement_policy, PlacementPolicy::Center);
     assert_eq!(rc.workspace_names, vec!["WS 1", "WS 2", "WS 3", "WS 4"]);
@@ -1661,7 +1661,7 @@ fn firefox_subsurface_empty_input_region_passes_clicks_to_parent() {
     let hit_solid = state
         .surface_under(Point::from(((view_loc.x + 250) as f64, (view_loc.y + 200) as f64)))
         .map(|(s, _)| s);
-    assert_eq!(hit_hole, Some(server_parent_wl));
+    assert_eq!(hit_hole, Some(server_parent_wl.clone()));
     assert_eq!(hit_solid, Some(server_child_wl.clone()));
 
     // set_input_region(None) resets subsurface to accept input everywhere again.
@@ -1673,6 +1673,73 @@ fn firefox_subsurface_empty_input_region_passes_clicks_to_parent() {
         .surface_under(Point::from(((view_loc.x + 100) as f64, (view_loc.y + 100) as f64)))
         .map(|(s, _)| s);
     assert_eq!(hit_reset, Some(server_child_wl));
+
+    // GTK toplevel buffer smaller than xdg window geometry, render subsurface
+    // refuses input. The click must still enter the parent surface.
+    let tiny = pool.create_buffer(0, 1, 1, 4, wl_shm::Format::Argb8888, &qh, ());
+    xdg_surf.set_window_geometry(0, 0, w, h);
+    parent.attach(Some(&tiny), 0, 0);
+    parent.commit();
+    let empty_again = comp.create_region(&qh, ());
+    child.set_input_region(Some(&empty_again));
+    empty_again.destroy();
+    child.commit();
+    parent.commit();
+    pump(&conn, &mut display, &mut state, &mut eq, &mut cdata);
+
+    let hit_tiny = state
+        .surface_under(Point::from(((view_loc.x + 100) as f64, (view_loc.y + 100) as f64)))
+        .map(|(s, _)| s);
+    assert_eq!(
+        hit_tiny,
+        Some(server_parent_wl.clone()),
+        "tiny toplevel buffer must still hit the parent"
+    );
+
+    cdata.enter_surfaces.clear();
+    cdata.buttons.clear();
+    handle_input_event(
+        &mut state,
+        InputEvent::PointerMotionAbsolute {
+            norm_x: cx,
+            norm_y: cy,
+            time_msec: 20,
+        },
+    );
+    handle_input_event(
+        &mut state,
+        InputEvent::PointerButton {
+            button_code: 0x110,
+            state: ButtonState::Pressed,
+            time_msec: 21,
+        },
+    );
+    pump(&conn, &mut display, &mut state, &mut eq, &mut cdata);
+    assert!(
+        cdata.enter_surfaces.is_empty() || cdata.enter_surfaces == vec![parent.id()],
+        "unexpected pointer enter: {:?}",
+        cdata.enter_surfaces
+    );
+    assert_eq!(cdata.buttons, vec![(0x110, wl_pointer::ButtonState::Pressed)]);
+}
+
+#[test]
+fn decoration_no_disables_titlebar_without_client_csd() {
+    use gefach::config::DecorationMode;
+
+    let mut rc = RcXml::default();
+    rc.merge_xml(r#"<gefach_config><core><decoration>no</decoration></core></gefach_config>"#)
+        .unwrap();
+    assert_eq!(rc.decoration, DecorationMode::None);
+    assert!(!rc.decoration.draw_ssd());
+
+    rc.merge_xml(r#"<gefach_config><core><decoration>client</decoration></core></gefach_config>"#)
+        .unwrap();
+    assert_eq!(rc.decoration, DecorationMode::Client);
+
+    rc.merge_xml(r#"<gefach_config><core><decoration>none</decoration></core></gefach_config>"#)
+        .unwrap();
+    assert_eq!(rc.decoration, DecorationMode::None);
 }
 
 #[test]
