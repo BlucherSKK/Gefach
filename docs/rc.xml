@@ -13,7 +13,6 @@
   </environment>
 
   <autostart>
-    <exec>gefach-auto-outputs --if-unconfigured</exec>
     <exec>waybar</exec>
   </autostart>
 

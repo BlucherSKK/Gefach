@@ -211,7 +211,8 @@ if [[ "${EUID}" -eq 0 && -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]]; the
   chown -R "${TARGET_USER}:${TARGET_GROUP}" "${USER_CFG_DIR}"
 fi
 
-# Auto-detect monitor preferred modes and primary output via wlr-randr (or DRM sysfs fallback).
+# Auto-detect monitor preferred modes via wlr-randr (or DRM sysfs fallback) and
+# interactively prompt the user to pick the primary monitor by number.
 if [[ "${NO_AUTO_OUTPUTS}" -eq 0 ]]; then
   AUTO_ARGS=(--if-unconfigured --allow-drm-fallback --write-config "${USER_CFG_DIR}/rc.xml")
   if [[ "${EUID}" -eq 0 && -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]]; then

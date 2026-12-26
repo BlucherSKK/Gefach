@@ -100,8 +100,8 @@ sudo ./install.sh          # or: ./install.sh --user-only
 The installer:
 - Installs `gefach`, `gefnag`, `gefach-sensible-terminal`, and `gefach-auto-outputs`, desktop/portal/systemd files, and icons.
 - Installs system defaults to `/etc/xdg/gefach/` and copies default `rc.xml`, `menu.xml`, and `themerc-override` into `~/.config/gefach/` without overwriting existing user configs (use `--force-config` to overwrite).
-- Runs `gefach-auto-outputs` (backed by `wlr-randr`), which selects each monitor's **preferred resolution**, sets the monitor with the **largest resolution** (`width * height`) as `primary` (picking **randomly** on ties), applies the layout, and saves `<outputs>` into `~/.config/gefach/rc.xml`.
-- On first start, `gefach` also automatically seeds `~/.config/gefach/` if missing and applies the same largest/random primary selection when `<outputs>` is not explicitly set.
+- Runs `gefach-auto-outputs` (backed by `wlr-randr`), which selects each monitor's **preferred resolution**, prints a numbered list of detected monitors, asks you to choose the `primary` monitor by number, applies the layout, and saves `<outputs>` into `~/.config/gefach/rc.xml`.
+- On first start, `gefach` also automatically seeds `~/.config/gefach/` if missing.
 
 Options: `--user-only`, `--force-config`, `--no-auto-outputs`.
 

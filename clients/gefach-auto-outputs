@@ -16,10 +16,10 @@
 """Auto-configure Gefach monitor preferred resolutions and primary output via wlr-randr.
 
 Picks each connected monitor's preferred resolution (falling back to the largest
-resolution / highest refresh rate if no preferred mode is marked), sets the monitor
-with the largest pixel area (width * height) as primary (choosing randomly when
-multiple monitors tie), applies the layout with wlr-randr, and persists the
-<outputs> section into ~/.config/gefach/rc.xml.
+resolution / highest refresh rate if no preferred mode is marked), prints a
+numbered list of detected monitors so the user selects the primary monitor,
+applies the layout with wlr-randr, and persists the <outputs> section into
+~/.config/gefach/rc.xml.
 """
 
 from __future__ import annotations
@@ -28,7 +28,6 @@ import argparse
 import glob
 import json
 import os
-import random
 import re
 import shutil
 import subprocess
@@ -204,26 +203,40 @@ def probe_drm_sysfs() -> list[OutputInfo]:
     return outputs
 
 
-def select_primary_and_layout(
-    outputs: list[OutputInfo],
-    seed: Optional[int] = None,
-) -> list[OutputInfo]:
-    """Choose primary (largest area, random on ties) and lay out outputs left-to-right."""
+def prompt_primary_index(outputs: list[OutputInfo]) -> int:
+    """Display a numbered list of detected monitors and prompt for the primary index."""
+    print("Detected monitors:")
+    for idx, o in enumerate(outputs, start=1):
+        refresh = format_refresh_xml(o.mode.refresh)
+        pref_tag = " (preferred)" if o.mode.preferred else ""
+        print(f"  {idx}) {o.name} — {o.mode.width}x{o.mode.height}@{refresh}Hz{pref_tag}")
+
+    count = len(outputs)
+    while True:
+        try:
+            raw = input(f"Select primary monitor [1-{count}]: ").strip()
+        except (EOFError, KeyboardInterrupt) as exc:
+            raise RuntimeError("Primary monitor selection cancelled.") from exc
+
+        try:
+            choice = int(raw)
+        except ValueError:
+            print(f"Invalid choice '{raw}'. Please enter a number between 1 and {count}.")
+            continue
+
+        if 1 <= choice <= count:
+            return choice - 1
+        print(f"Invalid choice '{raw}'. Please enter a number between 1 and {count}.")
+
+
+def apply_primary_and_layout(outputs: list[OutputInfo], primary_idx: int) -> list[OutputInfo]:
+    """Mark the selected output as primary at (0, 0) and place others to the right."""
     if not outputs:
         return outputs
-
-    max_area = max(o.mode.width * o.mode.height for o in outputs)
-    tied_indices = [
-        idx for idx, o in enumerate(outputs) if o.mode.width * o.mode.height == max_area
-    ]
-
-    rng = random.Random(seed) if seed is not None else random.SystemRandom()
-    primary_idx = rng.choice(tied_indices)
 
     for idx, o in enumerate(outputs):
         o.primary = idx == primary_idx
 
-    # Place primary at (0, 0), remaining outputs sequentially to the right.
     primary = outputs[primary_idx]
     primary.pos_x = 0
     primary.pos_y = 0
@@ -398,7 +411,7 @@ def build_wlr_randr_command(outputs: list[OutputInfo]) -> list[str]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Auto-detect preferred monitor resolutions and primary output via wlr-randr."
+        description="Auto-detect preferred monitor resolutions via wlr-randr and interactively select the primary output."
     )
     apply_group = parser.add_mutually_exclusive_group()
     apply_group.add_argument(
@@ -449,12 +462,6 @@ def main() -> int:
         metavar="PATH",
         help="Read mock wlr-randr --json data from a file instead of invoking wlr-randr.",
     )
-    parser.add_argument(
-        "--seed",
-        type=int,
-        default=None,
-        help="Optional PRNG seed for deterministic tie-breaking when resolutions match.",
-    )
     args = parser.parse_args()
 
     rc_path: Optional[Path] = None
@@ -477,7 +484,13 @@ def main() -> int:
         )
         return 0
 
-    select_primary_and_layout(outputs, seed=args.seed)
+    try:
+        primary_idx = prompt_primary_index(outputs)
+    except RuntimeError as exc:
+        print(f"gefach-auto-outputs: {exc}", file=sys.stderr)
+        return 1
+
+    apply_primary_and_layout(outputs, primary_idx)
     outputs_xml = render_outputs_xml(outputs)
     apply_cmd = build_wlr_randr_command(outputs)
 
