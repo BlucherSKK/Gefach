@@ -39,19 +39,22 @@ use input::event::{Event as LiEvent, KeyboardEvent, PointerEvent};
 use input::{Libinput, LibinputInterface};
 use libseat::{Device as SeatDevice, Seat, SeatEvent};
 use tracing::{debug, error, info, warn};
-use wayland_server::Display;
+use wayland_server::backend::ObjectId;
+use wayland_server::{Display, Resource};
 
+use crate::config::rcxml::OutputConfig;
 use crate::input::{AxisSource, ButtonState, InputEvent, KeyState, handle_input_event};
 use crate::output::layout::select_best_mode_index;
 use crate::output::{OutputModeInfo, OutputState};
 use crate::protocols::screencopy::finish_screencopy;
 use crate::render::egl::{EGLSurface, EglDevice};
 use crate::render::gles::GlesRenderer;
-use crate::render::{backdrop_color, collect_output_render_items};
+use crate::render::{RenderItem, backdrop_color, collect_output_render_items};
 use crate::state::GefachState;
 use crate::types::{Color32F, Point, Subpixel, Transform};
-use crate::wayland::compositor::send_surface_frame_callbacks;
-use crate::wayland::dmabuf::DmabufState;
+use crate::wayland::compositor::{SurfaceData, send_surface_frame_callbacks};
+use crate::wayland::dmabuf::{DmabufData, DmabufState};
+use crate::wayland::shm::BufferData;
 
 /// Shared DRM device fd wrapper implementing `AsFd`, `drm::Device`, and `drm::control::Device`.
 #[derive(Debug)]
@@ -133,12 +136,13 @@ struct CrtcSurface {
 }
 
 struct GpuBackend {
+    path: PathBuf,
+    surfaces: HashMap<crtc::Handle, CrtcSurface>,
+    renderer: GlesRenderer,
+    egl: EglDevice,
+    gbm: GbmDevice<Arc<Card>>,
     card: Arc<Card>,
     _seat_dev: SeatDevice,
-    gbm: GbmDevice<Arc<Card>>,
-    egl: EglDevice,
-    renderer: GlesRenderer,
-    surfaces: HashMap<crtc::Handle, CrtcSurface>,
 }
 
 impl Drop for GpuBackend {
@@ -154,6 +158,8 @@ impl Drop for GpuBackend {
             }
             self.egl.destroy_surface(surf.egl_surface);
         }
+        // Drop every GbmSurface while self.gbm is still alive.
+        self.surfaces.clear();
     }
 }
 
@@ -162,7 +168,7 @@ pub struct UdevData {
     pub display: Display<GefachState>,
     seat: Arc<Mutex<Seat>>,
     libinput: Libinput,
-    gpu: Option<GpuBackend>,
+    gpus: Vec<GpuBackend>,
     active: bool,
     pending_pause: Arc<Mutex<Option<bool>>>,
 }
@@ -210,23 +216,137 @@ fn connector_name(info: &connector::Info) -> String {
     format!("{}-{}", prefix, info.interface_id())
 }
 
+fn parse_drm_device_list(raw: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for part in raw.split(':') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let path = PathBuf::from(trimmed);
+        if !out.contains(&path) {
+            out.push(path);
+        }
+    }
+    out
+}
+
+fn card_numeric_index(path: &Path) -> Option<u32> {
+    let fname = path.file_name()?.to_str()?;
+    let num = fname.strip_prefix("card")?;
+    if num.is_empty() || !num.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    num.parse::<u32>().ok()
+}
+
+fn is_boot_vga_sysfs(path: &Path) -> bool {
+    let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let sysfs = PathBuf::from("/sys/class/drm").join(fname).join("device/boot_vga");
+    std::fs::read_to_string(sysfs).is_ok_and(|s| s.trim() == "1")
+}
+
+fn sort_drm_cards_with<F>(cards: &mut [PathBuf], mut is_boot_vga: F)
+where
+    F: FnMut(&Path) -> bool,
+{
+    let mut boot_map: HashMap<PathBuf, bool> = HashMap::with_capacity(cards.len());
+    for card in cards.iter() {
+        boot_map.insert(card.clone(), is_boot_vga(card));
+    }
+    cards.sort_by(|a, b| {
+        let a_boot = boot_map.get(a).copied().unwrap_or(false);
+        let b_boot = boot_map.get(b).copied().unwrap_or(false);
+        (!a_boot, card_numeric_index(a).unwrap_or(u32::MAX), a.as_os_str()).cmp(&(
+            !b_boot,
+            card_numeric_index(b).unwrap_or(u32::MAX),
+            b.as_os_str(),
+        ))
+    });
+}
+
 fn discover_drm_cards() -> Vec<PathBuf> {
+    for var in ["GEFACH_DRM_DEVICE", "WLR_DRM_DEVICES"] {
+        if let Ok(raw) = std::env::var(var) {
+            let parsed = parse_drm_device_list(&raw);
+            if !parsed.is_empty() {
+                let joined =
+                    parsed.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ");
+                info!("Using DRM device list from {var}: {joined}");
+                return parsed;
+            }
+        }
+    }
+
     let mut cards = Vec::new();
     if let Ok(mut enumerator) = udev::Enumerator::new() {
         let _ = enumerator.match_subsystem("drm");
         if let Ok(devices) = enumerator.scan_devices() {
             for dev in devices {
                 if let Some(node) = dev.devnode() {
-                    let fname = node.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                    if fname.starts_with("card") && !fname.contains('-') {
-                        cards.push(node.to_path_buf());
+                    if card_numeric_index(node).is_some() {
+                        let path = node.to_path_buf();
+                        if !cards.contains(&path) {
+                            cards.push(path);
+                        }
                     }
                 }
             }
         }
     }
-    cards.sort();
+    if cards.is_empty() {
+        if let Ok(entries) = std::fs::read_dir("/dev/dri") {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if card_numeric_index(&path).is_some() && !cards.contains(&path) {
+                    cards.push(path);
+                }
+            }
+        }
+    }
+    sort_drm_cards_with(&mut cards, is_boot_vga_sysfs);
     cards
+}
+
+fn unique_output_name(base_name: &str, card_path: &Path, existing: &[&str]) -> String {
+    if !existing.iter().any(|&n| n == base_name) {
+        return base_name.to_string();
+    }
+    let card_tag = card_path.file_name().and_then(|s| s.to_str()).unwrap_or("gpu");
+    let candidate = format!("{card_tag}-{base_name}");
+    if !existing.iter().any(|&n| n == candidate) {
+        return candidate;
+    }
+    let mut suffix = 2u32;
+    loop {
+        let numbered = format!("{candidate}-{suffix}");
+        if !existing.iter().any(|&n| n == numbered) {
+            return numbered;
+        }
+        suffix += 1;
+    }
+}
+
+struct StagedOutput {
+    conn_h: connector::Handle,
+    crtc_h: crtc::Handle,
+    name: String,
+    drm_modes: Vec<Mode>,
+    avail_modes: Vec<OutputModeInfo>,
+    selected_drm_mode: Mode,
+    selected_info: OutputModeInfo,
+    out_cfg: Option<OutputConfig>,
+    transform: Transform,
+    scale: f64,
+    phys_mm: (i32, i32),
+    gbm_surface: GbmSurface<()>,
+    egl_surface: EGLSurface,
+}
+
+fn close_seat_device(seat: &Arc<Mutex<Seat>>, seat_dev: SeatDevice) {
+    let _ = seat.lock().unwrap().close_device(seat_dev);
 }
 
 fn create_gbm_and_egl_surface(
@@ -247,28 +367,34 @@ fn create_gbm_and_egl_surface(
     Ok((gbm_surf, egl_surf))
 }
 
-fn open_gpu(path: &Path, seat: &Arc<Mutex<Seat>>, state: &mut GefachState) -> Result<GpuBackend> {
+fn open_gpu(
+    path: &Path,
+    seat: &Arc<Mutex<Seat>>,
+    state: &mut GefachState,
+    next_auto_x: &mut i32,
+) -> Result<Option<GpuBackend>> {
     let seat_dev = seat
         .lock()
         .unwrap()
         .open_device(&path)
         .map_err(|e| anyhow::anyhow!("libseat open_device({}) failed: {e}", path.display()))?;
-    let card = Arc::new(Card::from_seat_device(&seat_dev)?);
-    let gbm = GbmDevice::new(card.clone()).context("GbmDevice::new failed")?;
-    let egl = EglDevice::from_gbm(gbm.as_raw_mut().cast())?;
-
-    // Register DMA-BUF global before initializing the first client if supported.
-    if egl.can_import_dmabuf() {
-        let fmts = egl.query_dmabuf_formats();
-        if !fmts.is_empty() {
-            state.dmabuf_state = Some(DmabufState::new(&state.display_handle, fmts, 0));
+    let card = match Card::from_seat_device(&seat_dev) {
+        Ok(c) => Arc::new(c),
+        Err(err) => {
+            close_seat_device(seat, seat_dev);
+            return Err(err);
         }
-    }
+    };
 
-    let res_handles = card.resource_handles().context("Failed to fetch DRM resource handles")?;
-    let mut used_crtcs: HashSet<crtc::Handle> = HashSet::new();
-    let mut surfaces: HashMap<crtc::Handle, CrtcSurface> = HashMap::new();
-    let mut next_auto_x = 0i32;
+    let res_handles = match card.resource_handles().context("Failed to fetch DRM resource handles")
+    {
+        Ok(r) => r,
+        Err(err) => {
+            drop(card);
+            close_seat_device(seat, seat_dev);
+            return Err(err);
+        }
+    };
 
     let mut connected: Vec<(connector::Handle, connector::Info, String)> = Vec::new();
     for &conn_h in res_handles.connectors() {
@@ -282,9 +408,43 @@ fn open_gpu(path: &Path, seat: &Arc<Mutex<Seat>>, state: &mut GefachState) -> Re
     }
     connected.sort_by(|a, b| a.2.cmp(&b.2));
 
-    let mut first_egl_surface: EGLSurface = std::ptr::null_mut();
+    if connected.is_empty() {
+        info!("Skipping DRM device {}: no connected outputs", path.display());
+        drop(card);
+        close_seat_device(seat, seat_dev);
+        return Ok(None);
+    }
 
-    for (idx, (conn_h, conn_info, name)) in connected.into_iter().enumerate() {
+    let gbm = match GbmDevice::new(card.clone()).context("GbmDevice::new failed") {
+        Ok(g) => g,
+        Err(err) => {
+            drop(card);
+            close_seat_device(seat, seat_dev);
+            return Err(err);
+        }
+    };
+    let egl = match EglDevice::from_gbm(gbm.as_raw_mut().cast()) {
+        Ok(e) => e,
+        Err(err) => {
+            drop(gbm);
+            drop(card);
+            close_seat_device(seat, seat_dev);
+            return Err(err);
+        }
+    };
+
+    let mut used_crtcs: HashSet<crtc::Handle> = HashSet::new();
+    let mut staged: Vec<StagedOutput> = Vec::new();
+
+    for (conn_h, conn_info, base_name) in connected {
+        let name = {
+            let mut existing: Vec<&str> = state.outputs.iter().map(|o| o.name.as_str()).collect();
+            for st in &staged {
+                existing.push(st.name.as_str());
+            }
+            unique_output_name(&base_name, path, &existing)
+        };
+
         let mut chosen_crtc = None;
         for &enc_h in conn_info.encoders() {
             if let Ok(enc) = card.get_encoder(enc_h) {
@@ -300,7 +460,7 @@ fn open_gpu(path: &Path, seat: &Arc<Mutex<Seat>>, state: &mut GefachState) -> Re
             }
         }
         let Some(crtc_h) = chosen_crtc else {
-            warn!("No free CRTC for connector {}", name);
+            warn!("No free CRTC for connector {} on {}", name, path.display());
             continue;
         };
 
@@ -336,70 +496,135 @@ fn open_gpu(path: &Path, seat: &Arc<Mutex<Seat>>, state: &mut GefachState) -> Re
         let transform =
             out_cfg.as_ref().map(|c| c.transform.to_transform()).unwrap_or(Transform::Normal);
         let scale = out_cfg.as_ref().map(|c| c.scale).unwrap_or(1.0);
-        let primary = out_cfg.as_ref().map(|c| c.primary).unwrap_or(idx == 0);
-        let pos = out_cfg
-            .as_ref()
-            .and_then(|c| c.pos)
-            .map(Point::from)
-            .unwrap_or_else(|| Point::from((next_auto_x, 0)));
         let phys_mm = conn_info.size().map(|(w, h)| (w as i32, h as i32)).unwrap_or((320, 180));
 
-        let (gbm_surface, egl_surface) = create_gbm_and_egl_surface(
+        let (gbm_surface, egl_surface) = match create_gbm_and_egl_surface(
             &gbm,
             &egl,
             selected_info.width as u32,
             selected_info.height as u32,
-        )?;
-        if first_egl_surface.is_null() {
-            first_egl_surface = egl_surface;
+        ) {
+            Ok(pair) => pair,
+            Err(err) => {
+                warn!(
+                    "Failed to create GBM/EGL surface for {} on {}: {err:#}",
+                    name,
+                    path.display()
+                );
+                continue;
+            }
+        };
+
+        used_crtcs.insert(crtc_h);
+        staged.push(StagedOutput {
+            conn_h,
+            crtc_h,
+            name,
+            drm_modes,
+            avail_modes,
+            selected_drm_mode,
+            selected_info,
+            out_cfg,
+            transform,
+            scale,
+            phys_mm,
+            gbm_surface,
+            egl_surface,
+        });
+    }
+
+    if staged.is_empty() {
+        warn!(
+            "Skipping DRM device {}: no usable CRTC/surface for connected outputs",
+            path.display()
+        );
+        drop(egl);
+        drop(gbm);
+        drop(card);
+        close_seat_device(seat, seat_dev);
+        return Ok(None);
+    }
+
+    let renderer = match egl.make_current(staged[0].egl_surface).and_then(|()| GlesRenderer::new())
+    {
+        Ok(r) => r,
+        Err(err) => {
+            for st in &staged {
+                egl.destroy_surface(st.egl_surface);
+            }
+            drop(staged);
+            drop(egl);
+            drop(gbm);
+            drop(card);
+            close_seat_device(seat, seat_dev);
+            return Err(err);
         }
+    };
+
+    // Infallible commit phase: register DMA-BUF global once (from the primary/first working GPU).
+    if state.dmabuf_state.is_none() && egl.can_import_dmabuf() {
+        let fmts = egl.query_dmabuf_formats();
+        if !fmts.is_empty() {
+            state.dmabuf_state = Some(DmabufState::new(&state.display_handle, fmts, 0));
+        }
+    }
+
+    let mut surfaces: HashMap<crtc::Handle, CrtcSurface> = HashMap::new();
+    for st in staged {
+        let primary = st.out_cfg.as_ref().map(|c| c.primary).unwrap_or(state.outputs.is_empty());
+        let pos = st
+            .out_cfg
+            .as_ref()
+            .and_then(|c| c.pos)
+            .map(Point::from)
+            .unwrap_or_else(|| Point::from((*next_auto_x, 0)));
 
         let out_state = OutputState::new(
             &state.display_handle,
-            name.clone(),
-            format!("DRM {}", name),
-            phys_mm,
+            st.name.clone(),
+            format!("DRM {}", st.name),
+            st.phys_mm,
             Subpixel::Unknown,
-            avail_modes,
-            selected_info,
+            st.avail_modes,
+            st.selected_info,
             pos,
-            transform,
-            scale,
+            st.transform,
+            st.scale,
             primary,
         );
         let logical_size = out_state.logical_geometry().size;
-        next_auto_x = next_auto_x.max(pos.x + logical_size.w);
+        *next_auto_x = (*next_auto_x).max(pos.x + logical_size.w);
         let output_index = state.outputs.len();
         state.outputs.push(out_state);
-        used_crtcs.insert(crtc_h);
 
         info!(
-            "Configured DRM output {}: {}x{}@{:.2}Hz pos=({},{}) transform={} scale={} primary={}",
-            name,
-            selected_info.width,
-            selected_info.height,
-            selected_info.refresh_mhz as f64 / 1000.0,
+            "Configured DRM output {} on {}: {}x{}@{:.2}Hz pos=({},{}) transform={} scale={} primary={}",
+            st.name,
+            path.display(),
+            st.selected_info.width,
+            st.selected_info.height,
+            st.selected_info.refresh_mhz as f64 / 1000.0,
             pos.x,
             pos.y,
-            transform,
-            scale,
+            st.transform,
+            st.scale,
             primary
         );
 
         surfaces.insert(
-            crtc_h,
+            st.crtc_h,
             CrtcSurface {
-                output_name: name,
+                output_name: st.name,
                 output_index,
-                connector: conn_h,
-                crtc: crtc_h,
-                gbm_surface,
-                egl_surface,
-                current_mode: selected_drm_mode,
-                drm_modes,
-                width: selected_info.width,
-                height: selected_info.height,
-                transform,
+                connector: st.conn_h,
+                crtc: st.crtc_h,
+                gbm_surface: st.gbm_surface,
+                egl_surface: st.egl_surface,
+                current_mode: st.selected_drm_mode,
+                drm_modes: st.drm_modes,
+                width: st.selected_info.width,
+                height: st.selected_info.height,
+                transform: st.transform,
                 current_front: None,
                 pending_front: None,
                 pending_vblank: false,
@@ -409,29 +634,15 @@ fn open_gpu(path: &Path, seat: &Arc<Mutex<Seat>>, state: &mut GefachState) -> Re
         );
     }
 
-    if first_egl_surface.is_null() {
-        anyhow::bail!("No connected DRM outputs found on {}", path.display());
-    }
-    egl.make_current(first_egl_surface)?;
-    let renderer = GlesRenderer::new()?;
-
-    if let Some(pi) = state.primary_output_index() {
-        let g = state.outputs[pi].logical_geometry();
-        state.cursor_pos = Point::new(
-            g.loc.x as f64 + g.size.w as f64 * 0.5,
-            g.loc.y as f64 + g.size.h as f64 * 0.5,
-        );
-    }
-    state.refresh_outputs_and_notify();
-
-    Ok(GpuBackend {
+    Ok(Some(GpuBackend {
+        path: path.to_path_buf(),
+        surfaces,
+        renderer,
+        egl,
+        gbm,
         card,
         _seat_dev: seat_dev,
-        gbm,
-        egl,
-        renderer,
-        surfaces,
-    })
+    }))
 }
 
 fn handle_pending_output_reconfig(data: &mut UdevData) {
@@ -439,92 +650,208 @@ fn handle_pending_output_reconfig(data: &mut UdevData) {
         return;
     }
     data.state.pending_output_reconfig = false;
-    let Some(ref mut gpu) = data.gpu else {
-        return;
-    };
-    for surf in gpu.surfaces.values_mut() {
-        let Some(out_state) = data.state.outputs.get_mut(surf.output_index) else {
-            continue;
-        };
-        surf.transform = out_state.transform;
-        if let Some(new_mode_info) = out_state.pending_mode_change.take() {
-            let modes_tuple: Vec<(i32, i32, i32, bool)> = surf
-                .drm_modes
-                .iter()
-                .map(|m| (m.size().0 as i32, m.size().1 as i32, mode_refresh_mhz(m), false))
-                .collect();
-            if let Some(mi) = select_best_mode_index(
-                &modes_tuple,
-                new_mode_info.width,
-                new_mode_info.height,
-                Some(new_mode_info.refresh_mhz),
-            ) {
-                let drm_mode = surf.drm_modes[mi];
-                let w = drm_mode.size().0 as i32;
-                let h = drm_mode.size().1 as i32;
-                if drm_mode == surf.current_mode && w == surf.width && h == surf.height {
-                    continue;
-                }
-                if let Ok((new_gbm, new_egl)) =
-                    create_gbm_and_egl_surface(&gpu.gbm, &gpu.egl, w as u32, h as u32)
-                {
-                    let _ = gpu.egl.make_current(new_egl);
-                    if let Some(fb) = surf.pending_front.take() {
-                        let _ = gpu.card.destroy_framebuffer(fb.fb);
+    for gpu in &mut data.gpus {
+        for surf in gpu.surfaces.values_mut() {
+            let Some(out_state) = data.state.outputs.get_mut(surf.output_index) else {
+                continue;
+            };
+            surf.transform = out_state.transform;
+            if let Some(new_mode_info) = out_state.pending_mode_change.take() {
+                let modes_tuple: Vec<(i32, i32, i32, bool)> = surf
+                    .drm_modes
+                    .iter()
+                    .map(|m| (m.size().0 as i32, m.size().1 as i32, mode_refresh_mhz(m), false))
+                    .collect();
+                if let Some(mi) = select_best_mode_index(
+                    &modes_tuple,
+                    new_mode_info.width,
+                    new_mode_info.height,
+                    Some(new_mode_info.refresh_mhz),
+                ) {
+                    let drm_mode = surf.drm_modes[mi];
+                    let w = drm_mode.size().0 as i32;
+                    let h = drm_mode.size().1 as i32;
+                    if drm_mode == surf.current_mode && w == surf.width && h == surf.height {
+                        continue;
                     }
-                    if let Some(fb) = surf.current_front.take() {
-                        let _ = gpu.card.destroy_framebuffer(fb.fb);
+                    if let Ok((new_gbm, new_egl)) =
+                        create_gbm_and_egl_surface(&gpu.gbm, &gpu.egl, w as u32, h as u32)
+                    {
+                        let _ = gpu.egl.make_current(new_egl);
+                        if let Some(fb) = surf.pending_front.take() {
+                            let _ = gpu.card.destroy_framebuffer(fb.fb);
+                        }
+                        if let Some(fb) = surf.current_front.take() {
+                            let _ = gpu.card.destroy_framebuffer(fb.fb);
+                        }
+                        gpu.egl.destroy_surface(surf.egl_surface);
+                        surf.gbm_surface = new_gbm;
+                        surf.egl_surface = new_egl;
+                        surf.current_mode = drm_mode;
+                        surf.width = w;
+                        surf.height = h;
+                        surf.pending_vblank = false;
+                        surf.needs_modeset = true;
                     }
-                    gpu.egl.destroy_surface(surf.egl_surface);
-                    surf.gbm_surface = new_gbm;
-                    surf.egl_surface = new_egl;
-                    surf.current_mode = drm_mode;
-                    surf.width = w;
-                    surf.height = h;
-                    surf.pending_vblank = false;
-                    surf.needs_modeset = true;
                 }
+                surf.next_frame_due = Instant::now();
             }
-            surf.next_frame_due = Instant::now();
         }
     }
 }
 
-fn render_output_surface(data: &mut UdevData, crtc_h: crtc::Handle) {
+/// Ensure DMA-BUF surfaces used by a secondary GPU are cached either via direct import or
+/// via primary-GPU FBO readback. Always restores `secondary_egl_surf` as current after
+/// switching to the primary GPU; returns `false` if restoring fails.
+fn prepare_secondary_gpu_dmabufs(
+    gpus: &mut [GpuBackend],
+    gpu_idx: usize,
+    secondary_egl_surf: EGLSurface,
+    items: &[RenderItem],
+) -> bool {
+    let mut seen: HashSet<ObjectId> = HashSet::new();
+    let mut need_primary: Vec<(ObjectId, u64, Arc<DmabufData>)> = Vec::new();
+
+    {
+        let secondary = &mut gpus[gpu_idx];
+        for item in items {
+            let RenderItem::Surface {
+                surface,
+                ..
+            } = item
+            else {
+                continue;
+            };
+            let sid = surface.id();
+            if !seen.insert(sid.clone()) {
+                continue;
+            }
+            let Some(sd) = SurfaceData::of(surface) else {
+                continue;
+            };
+            let (maybe_buf, serial) = {
+                let st = sd.inner.lock().unwrap();
+                (st.buffer.clone(), st.commit_serial)
+            };
+            let Some(buf) = maybe_buf else {
+                continue;
+            };
+            if secondary.renderer.has_cached_surface(&sid, serial) {
+                continue;
+            }
+            if let Some(BufferData::Dmabuf(dmabuf)) = buf.data::<BufferData>() {
+                if !secondary.renderer.try_import_dmabuf_surface(
+                    &secondary.egl,
+                    &sid,
+                    serial,
+                    dmabuf,
+                ) {
+                    need_primary.push((sid, serial, dmabuf.clone()));
+                }
+            }
+        }
+    }
+
+    if need_primary.is_empty() {
+        return true;
+    }
+
+    let (first, rest) = gpus.split_at_mut(1);
+    let primary = &mut first[0];
+    let secondary = &mut rest[gpu_idx - 1];
+
+    let mut copied: Vec<(ObjectId, u64, Vec<u8>, i32, i32, bool)> = Vec::new();
+    if let Some(p_surf) = primary.surfaces.values().next().map(|s| s.egl_surface) {
+        if primary.egl.make_current(p_surf).is_ok() {
+            for (sid, serial, dmabuf) in need_primary {
+                if let Some((rgba, w, h, force_opaque)) =
+                    primary.renderer.read_dmabuf_rgba(&primary.egl, &dmabuf)
+                {
+                    copied.push((sid, serial, rgba, w, h, force_opaque));
+                }
+            }
+        }
+    }
+
+    if let Err(err) = secondary.egl.make_current(secondary_egl_surf) {
+        warn!(
+            "Failed to restore EGL context on secondary GPU {}: {err:?}",
+            secondary.path.display()
+        );
+        return false;
+    }
+
+    for (sid, serial, rgba, w, h, force_opaque) in copied {
+        secondary.renderer.cache_rgba_surface(
+            &secondary.egl,
+            &sid,
+            serial,
+            &rgba,
+            w,
+            h,
+            force_opaque,
+        );
+    }
+    true
+}
+
+fn render_output_surface(data: &mut UdevData, gpu_idx: usize, crtc_h: crtc::Handle) {
     if !data.active {
         return;
     }
-    let Some(ref mut gpu) = data.gpu else {
-        return;
-    };
-    let Some(surf) = gpu.surfaces.get_mut(&crtc_h) else {
-        return;
-    };
     let now = Instant::now();
-    if surf.pending_vblank || now < surf.next_frame_due {
-        return;
-    }
+    let (out_idx, out_name, egl_surface, width, height, transform) = {
+        let Some(gpu) = data.gpus.get(gpu_idx) else {
+            return;
+        };
+        let Some(surf) = gpu.surfaces.get(&crtc_h) else {
+            return;
+        };
+        if surf.pending_vblank || now < surf.next_frame_due {
+            return;
+        }
+        (
+            surf.output_index,
+            surf.output_name.clone(),
+            surf.egl_surface,
+            surf.width,
+            surf.height,
+            surf.transform,
+        )
+    };
 
     let interval = data
         .state
         .outputs
-        .get(surf.output_index)
+        .get(out_idx)
         .map(|o| o.refresh_interval())
         .unwrap_or_else(|| Duration::from_secs_f64(1.0 / 60.0));
 
-    let out_idx = surf.output_index;
-    let out_name = surf.output_name.clone();
     let bg = backdrop_color(out_idx);
     let clear = Color32F::new(bg[0], bg[1], bg[2], bg[3]);
 
-    if let Err(err) = gpu.egl.make_current(surf.egl_surface) {
+    if let Err(err) = data.gpus[gpu_idx].egl.make_current(egl_surface) {
         warn!("DRM eglMakeCurrent failed for {}: {err:?}", out_name);
-        surf.next_frame_due = now + Duration::from_millis(50);
+        if let Some(surf) = data.gpus[gpu_idx].surfaces.get_mut(&crtc_h) {
+            surf.next_frame_due = now + Duration::from_millis(50);
+        }
         return;
     }
 
     let items = collect_output_render_items(&mut data.state, &out_name, true);
-    gpu.renderer.render_items(&gpu.egl, surf.width, surf.height, surf.transform, clear, &items);
+    if gpu_idx > 0 && !prepare_secondary_gpu_dmabufs(&mut data.gpus, gpu_idx, egl_surface, &items) {
+        if let Some(surf) = data.gpus[gpu_idx].surfaces.get_mut(&crtc_h) {
+            surf.next_frame_due = now + Duration::from_millis(50);
+        }
+        return;
+    }
+
+    let gpu = &mut data.gpus[gpu_idx];
+    let Some(surf) = gpu.surfaces.get_mut(&crtc_h) else {
+        return;
+    };
+
+    gpu.renderer.render_items(&gpu.egl, width, height, transform, clear, &items);
 
     // Fulfill any pending screencopy requests targeting this output.
     let mut keep = Vec::new();
@@ -538,15 +865,14 @@ fn render_output_surface(data: &mut UdevData, crtc_h: crtc::Handle) {
     }
     data.state.screencopy.pending = keep;
     if !take.is_empty() {
-        let (pixels, out_w, out_h) =
-            gpu.renderer.read_pixels_xrgb(surf.width, surf.height, surf.transform);
+        let (pixels, out_w, out_h) = gpu.renderer.read_pixels_xrgb(width, height, transform);
         let dur = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
         for copy in take {
             finish_screencopy(copy, &pixels, out_w, out_h, dur.as_secs(), dur.subsec_nanos());
         }
     }
 
-    if let Err(err) = gpu.egl.swap_buffers(surf.egl_surface) {
+    if let Err(err) = gpu.egl.swap_buffers(egl_surface) {
         warn!("DRM eglSwapBuffers failed for {}: {err:?}", out_name);
         surf.next_frame_due = now + Duration::from_millis(50);
         return;
@@ -757,15 +1083,66 @@ pub fn run_udev(
         .map_err(|_| anyhow::anyhow!("Failed to assign seat '{}' to libinput", seat_name))?;
 
     let cards = discover_drm_cards();
-    let gpu_path = cards.first().cloned().context("No DRM GPU device found in /dev/dri")?;
-    info!("Using DRM device {} (custom GBM/EGL/GLES2 stack)", gpu_path.display());
+    if cards.is_empty() {
+        anyhow::bail!("No DRM GPU device found in /dev/dri");
+    }
 
-    let gpu = open_gpu(&gpu_path, &seat, &mut state)?;
+    let mut gpus: Vec<GpuBackend> = Vec::new();
+    let mut next_auto_x = 0i32;
+    let mut card_errors: Vec<String> = Vec::new();
+    for gpu_path in &cards {
+        match open_gpu(gpu_path, &seat, &mut state, &mut next_auto_x) {
+            Ok(Some(gpu)) => {
+                info!(
+                    "Using DRM device {} ({} output(s), custom GBM/EGL/GLES2 stack)",
+                    gpu.path.display(),
+                    gpu.surfaces.len()
+                );
+                gpus.push(gpu);
+            }
+            Ok(None) => {}
+            Err(err) => {
+                warn!("Failed to open DRM device {}: {err:#}", gpu_path.display());
+                card_errors.push(format!("{}: {err:#}", gpu_path.display()));
+            }
+        }
+    }
+
+    if gpus.is_empty() {
+        let tried = cards.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ");
+        if card_errors.is_empty() {
+            anyhow::bail!("No connected DRM outputs found on any GPU ({tried})");
+        }
+        anyhow::bail!(
+            "No connected DRM outputs found on any GPU ({tried}); errors: {}",
+            card_errors.join("; ")
+        );
+    }
+
+    if let Some(pi) = state.primary_output_index() {
+        let g = state.outputs[pi].logical_geometry();
+        state.cursor_pos = Point::new(
+            g.loc.x as f64 + g.size.w as f64 * 0.5,
+            g.loc.y as f64 + g.size.h as f64 * 0.5,
+        );
+    }
+    state.refresh_outputs_and_notify();
     on_ready(&mut state);
 
-    let drm_dup = unsafe { libc::dup(gpu.card.as_fd().as_raw_fd()) };
-    let drm_poll_file = unsafe { File::from_raw_fd(drm_dup) };
+    let mut drm_poll_files: Vec<(usize, File)> = Vec::with_capacity(gpus.len());
+    for (gpu_idx, gpu) in gpus.iter().enumerate() {
+        let drm_dup = unsafe { libc::dup(gpu.card.as_fd().as_raw_fd()) };
+        if drm_dup < 0 {
+            return Err(std::io::Error::last_os_error())
+                .with_context(|| format!("dup DRM event fd for {}", gpu.path.display()));
+        }
+        drm_poll_files.push((gpu_idx, unsafe { File::from_raw_fd(drm_dup) }));
+    }
+
     let li_dup = unsafe { libc::dup(libinput.as_raw_fd()) };
+    if li_dup < 0 {
+        return Err(std::io::Error::last_os_error()).context("dup libinput fd");
+    }
     let li_poll_file = unsafe { File::from_raw_fd(li_dup) };
 
     let mut data = UdevData {
@@ -773,7 +1150,7 @@ pub fn run_udev(
         display,
         seat,
         libinput,
-        gpu: Some(gpu),
+        gpus,
         active: true,
         pending_pause,
     };
@@ -789,36 +1166,42 @@ pub fn run_udev(
         )
         .map_err(|e| anyhow::anyhow!("libinput source error: {e}"))?;
 
-    handle
-        .insert_source(
-            Generic::new(drm_poll_file, Interest::READ, PollMode::Level),
-            |_, _, d: &mut UdevData| {
-                if let Some(ref mut gpu) = d.gpu {
-                    match gpu.card.receive_events() {
-                        Ok(events) => {
-                            for ev in events {
-                                if let DrmControlEvent::PageFlip(pf) = ev {
-                                    if let Some(surf) = gpu.surfaces.get_mut(&pf.crtc) {
-                                        surf.pending_vblank = false;
-                                        if let Some(new_front) = surf.pending_front.take() {
-                                            if let Some(old) = surf.current_front.replace(new_front)
-                                            {
-                                                let _ = gpu.card.destroy_framebuffer(old.fb);
+    for (gpu_idx, drm_poll_file) in drm_poll_files {
+        handle
+            .insert_source(
+                Generic::new(drm_poll_file, Interest::READ, PollMode::Level),
+                move |_, _, d: &mut UdevData| {
+                    if let Some(gpu) = d.gpus.get_mut(gpu_idx) {
+                        match gpu.card.receive_events() {
+                            Ok(events) => {
+                                for ev in events {
+                                    if let DrmControlEvent::PageFlip(pf) = ev {
+                                        if let Some(surf) = gpu.surfaces.get_mut(&pf.crtc) {
+                                            surf.pending_vblank = false;
+                                            if let Some(new_front) = surf.pending_front.take() {
+                                                if let Some(old) =
+                                                    surf.current_front.replace(new_front)
+                                                {
+                                                    let _ = gpu.card.destroy_framebuffer(old.fb);
+                                                }
                                             }
                                         }
                                     }
                                 }
                             }
+                            Err(err) => error!(
+                                "DRM receive_events error on {}: {err:?}",
+                                gpu.path.display()
+                            ),
                         }
-                        Err(err) => error!("DRM receive_events error: {err:?}"),
                     }
-                }
-                Ok(PostAction::Continue)
-            },
-        )
-        .map_err(|e| anyhow::anyhow!("drm event source error: {e}"))?;
+                    Ok(PostAction::Continue)
+                },
+            )
+            .map_err(|e| anyhow::anyhow!("drm event source error: {e}"))?;
+    }
 
-    info!("DRM/KMS event loop running");
+    info!("DRM/KMS event loop running ({} active GPU(s))", data.gpus.len());
 
     while data.state.running {
         let _ = data.seat.lock().unwrap().dispatch(0);
@@ -832,7 +1215,7 @@ pub fn run_udev(
                 info!("Session resumed (VT switch back)");
                 data.active = true;
                 let _ = data.libinput.resume();
-                if let Some(ref mut gpu) = data.gpu {
+                for gpu in &mut data.gpus {
                     for surf in gpu.surfaces.values_mut() {
                         surf.pending_vblank = false;
                         surf.needs_modeset = true;
@@ -857,21 +1240,27 @@ pub fn run_udev(
 
         let _ = data.display.dispatch_clients(&mut data.state);
 
-        let crtcs: Vec<crtc::Handle> =
-            data.gpu.as_ref().map(|g| g.surfaces.keys().copied().collect()).unwrap_or_default();
-        for crtc_h in crtcs {
-            render_output_surface(&mut data, crtc_h);
+        let targets: Vec<(usize, crtc::Handle)> = data
+            .gpus
+            .iter()
+            .enumerate()
+            .flat_map(|(gpu_idx, g)| {
+                g.surfaces.keys().copied().map(move |crtc_h| (gpu_idx, crtc_h))
+            })
+            .collect();
+        for (gpu_idx, crtc_h) in targets {
+            render_output_surface(&mut data, gpu_idx, crtc_h);
         }
 
         let _ = data.display.flush_clients();
 
         let now = Instant::now();
         let next_wait = data
-            .gpu
-            .as_ref()
-            .and_then(|g| {
-                g.surfaces.values().map(|s| s.next_frame_due.saturating_duration_since(now)).min()
-            })
+            .gpus
+            .iter()
+            .flat_map(|g| g.surfaces.values())
+            .map(|s| s.next_frame_due.saturating_duration_since(now))
+            .min()
             .unwrap_or_else(|| Duration::from_millis(8))
             .clamp(Duration::from_millis(1), Duration::from_millis(16));
 
@@ -879,4 +1268,56 @@ pub fn run_udev(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_drm_device_list_splits_trims_and_deduplicates() {
+        let parsed = parse_drm_device_list(" /dev/dri/card1 : : /dev/dri/card0:/dev/dri/card1 ");
+        assert_eq!(parsed, vec![PathBuf::from("/dev/dri/card1"), PathBuf::from("/dev/dri/card0")]);
+        assert!(parse_drm_device_list("  :  : ").is_empty());
+    }
+
+    #[test]
+    fn card_numeric_index_parses_only_drm_card_nodes() {
+        assert_eq!(card_numeric_index(Path::new("/dev/dri/card0")), Some(0));
+        assert_eq!(card_numeric_index(Path::new("/dev/dri/card12")), Some(12));
+        assert_eq!(card_numeric_index(Path::new("/dev/dri/card0-HDMI-A-1")), None);
+        assert_eq!(card_numeric_index(Path::new("/dev/dri/renderD128")), None);
+        assert_eq!(card_numeric_index(Path::new("/dev/dri/card")), None);
+    }
+
+    #[test]
+    fn sort_drm_cards_prioritizes_boot_vga_then_numeric_index() {
+        let mut cards = vec![
+            PathBuf::from("/dev/dri/card10"),
+            PathBuf::from("/dev/dri/card2"),
+            PathBuf::from("/dev/dri/card0"),
+            PathBuf::from("/dev/dri/card1"),
+        ];
+        sort_drm_cards_with(&mut cards, |p| p == Path::new("/dev/dri/card1"));
+        assert_eq!(
+            cards,
+            vec![
+                PathBuf::from("/dev/dri/card1"),
+                PathBuf::from("/dev/dri/card0"),
+                PathBuf::from("/dev/dri/card2"),
+                PathBuf::from("/dev/dri/card10"),
+            ]
+        );
+    }
+
+    #[test]
+    fn unique_output_name_preserves_unique_and_disambiguates_collisions() {
+        let card1 = Path::new("/dev/dri/card1");
+        assert_eq!(unique_output_name("DP-1", card1, &["HDMI-A-1"]), "DP-1");
+        assert_eq!(unique_output_name("HDMI-A-1", card1, &["HDMI-A-1"]), "card1-HDMI-A-1");
+        assert_eq!(
+            unique_output_name("HDMI-A-1", card1, &["HDMI-A-1", "card1-HDMI-A-1"]),
+            "card1-HDMI-A-1-2"
+        );
+    }
 }

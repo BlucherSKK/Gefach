@@ -28,6 +28,7 @@ use crate::render::RenderItem;
 use crate::render::egl::{EGLImageKHR, EglDevice, create_glow_context};
 use crate::types::{Color32F, Fourcc, PixelBuffer, Transform};
 use crate::wayland::compositor::SurfaceData;
+use crate::wayland::dmabuf::DmabufData;
 use crate::wayland::shm::{BufferData, with_shm_buffer_contents};
 
 const QUAD_VERT_SRC: &str = r#"
@@ -302,6 +303,219 @@ impl GlesRenderer {
         (out, lw as u32, lh as u32)
     }
 
+    /// Return whether `surface_id` already has a cached texture for `commit_serial`.
+    pub fn has_cached_surface(&self, surface_id: &ObjectId, commit_serial: u64) -> bool {
+        self.surface_cache.get(surface_id).is_some_and(|c| c.commit_serial == commit_serial)
+    }
+
+    /// Try importing `dmabuf` directly on `egl` and caching it under `(surface_id, commit_serial)`.
+    pub fn try_import_dmabuf_surface(
+        &mut self,
+        egl: &EglDevice,
+        surface_id: &ObjectId,
+        commit_serial: u64,
+        dmabuf: &DmabufData,
+    ) -> bool {
+        let Some(entry) = self.import_dmabuf_texture(egl, dmabuf) else {
+            return false;
+        };
+        if let Some(old) = self.surface_cache.insert(
+            surface_id.clone(),
+            CachedSurfaceTex {
+                commit_serial,
+                entry,
+            },
+        ) {
+            self.delete_cached_texture(egl, old.entry);
+        }
+        true
+    }
+
+    /// Upload an RGBA8 pixel buffer (top-to-bottom) and cache it under `(surface_id, commit_serial)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn cache_rgba_surface(
+        &mut self,
+        egl: &EglDevice,
+        surface_id: &ObjectId,
+        commit_serial: u64,
+        rgba: &[u8],
+        width: i32,
+        height: i32,
+        force_opaque: bool,
+    ) {
+        if let Ok(entry) = self.upload_rgba_texture(rgba, width, height, false, force_opaque) {
+            if let Some(old) = self.surface_cache.insert(
+                surface_id.clone(),
+                CachedSurfaceTex {
+                    commit_serial,
+                    entry,
+                },
+            ) {
+                self.delete_cached_texture(egl, old.entry);
+            }
+        }
+    }
+
+    /// Import `dmabuf` on the currently current EGL context, render it into a temporary FBO
+    /// upright for `glReadPixels`, and return `(rgba, width, height, force_opaque)`.
+    pub fn read_dmabuf_rgba(
+        &self,
+        egl: &EglDevice,
+        dmabuf: &DmabufData,
+    ) -> Option<(Vec<u8>, i32, i32, bool)> {
+        let w = dmabuf.width;
+        let h = dmabuf.height;
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        let src = self.import_dmabuf_texture(egl, dmabuf)?;
+        let force_opaque = src.force_opaque;
+
+        let dst_tex = match unsafe { self.gl.create_texture() } {
+            Ok(t) => t,
+            Err(_) => {
+                self.delete_cached_texture(egl, src);
+                return None;
+            }
+        };
+        unsafe {
+            self.gl.bind_texture(glow::TEXTURE_2D, Some(dst_tex));
+            self.gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MIN_FILTER,
+                glow::LINEAR as i32,
+            );
+            self.gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MAG_FILTER,
+                glow::LINEAR as i32,
+            );
+            self.gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_WRAP_S,
+                glow::CLAMP_TO_EDGE as i32,
+            );
+            self.gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_WRAP_T,
+                glow::CLAMP_TO_EDGE as i32,
+            );
+            self.gl.tex_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                glow::RGBA as i32,
+                w,
+                h,
+                0,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelUnpackData::Slice(None),
+            );
+        }
+
+        let fbo = match unsafe { self.gl.create_framebuffer() } {
+            Ok(f) => f,
+            Err(_) => {
+                unsafe {
+                    self.gl.delete_texture(dst_tex);
+                }
+                self.delete_cached_texture(egl, src);
+                return None;
+            }
+        };
+
+        let result = unsafe {
+            self.gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+            self.gl.framebuffer_texture_2d(
+                glow::FRAMEBUFFER,
+                glow::COLOR_ATTACHMENT0,
+                glow::TEXTURE_2D,
+                Some(dst_tex),
+                0,
+            );
+            if self.gl.check_framebuffer_status(glow::FRAMEBUFFER) != glow::FRAMEBUFFER_COMPLETE {
+                None
+            } else {
+                self.gl.viewport(0, 0, w, h);
+                self.gl.disable(glow::DEPTH_TEST);
+                self.gl.disable(glow::CULL_FACE);
+                self.gl.disable(glow::BLEND);
+                // Map (0, 0) UV (0, 0) -> NDC (-1, -1) (row 0 in glReadPixels) and (w, h) -> (+1, +1)
+                // so read_pixels yields top-to-bottom RGBA with no CPU flip.
+                let fbo_proj =
+                    [2.0 / w as f32, 0.0, 0.0, 0.0, 2.0 / h as f32, 0.0, -1.0, -1.0, 1.0];
+                let opaque = if force_opaque {
+                    1.0
+                } else {
+                    0.0
+                };
+                self.draw_texture(
+                    &fbo_proj, src.tex, 0.0, 0.0, w as f32, h as f32, 0.0, opaque, 1.0,
+                );
+                let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+                self.gl.read_pixels(
+                    0,
+                    0,
+                    w,
+                    h,
+                    glow::RGBA,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelPackData::Slice(Some(&mut rgba)),
+                );
+                Some((rgba, w, h, force_opaque))
+            }
+        };
+
+        unsafe {
+            self.gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+            self.gl.delete_framebuffer(fbo);
+            self.gl.delete_texture(dst_tex);
+        }
+        self.delete_cached_texture(egl, src);
+        result
+    }
+
+    fn import_dmabuf_texture(&self, egl: &EglDevice, dmabuf: &DmabufData) -> Option<CachedTexture> {
+        let tex = unsafe { self.gl.create_texture().ok() }?;
+        unsafe {
+            self.gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+            self.gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MIN_FILTER,
+                glow::LINEAR as i32,
+            );
+            self.gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MAG_FILTER,
+                glow::LINEAR as i32,
+            );
+            self.gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_WRAP_S,
+                glow::CLAMP_TO_EDGE as i32,
+            );
+            self.gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_WRAP_T,
+                glow::CLAMP_TO_EDGE as i32,
+            );
+            if let Some(egl_img) = egl.bind_dmabuf_to_current_texture(dmabuf) {
+                let force_opaque =
+                    dmabuf.format == Fourcc::XRGB8888.0 || dmabuf.format == Fourcc::XBGR8888.0;
+                Some(CachedTexture {
+                    tex,
+                    width: dmabuf.width,
+                    swizzle_rb: false,
+                    force_opaque,
+                    egl_image: Some(egl_img),
+                })
+            } else {
+                self.gl.delete_texture(tex);
+                None
+            }
+        }
+    }
+
     fn delete_cached_texture(&self, egl: &EglDevice, entry: CachedTexture) {
         if let Some(img) = entry.egl_image {
             egl.destroy_image(img);
@@ -419,47 +633,7 @@ impl GlesRenderer {
                     .ok()
                 })
                 .flatten(),
-                Some(BufferData::Dmabuf(dmabuf)) => {
-                    let tex = unsafe { self.gl.create_texture().ok() };
-                    tex.and_then(|t| unsafe {
-                        self.gl.bind_texture(glow::TEXTURE_2D, Some(t));
-                        self.gl.tex_parameter_i32(
-                            glow::TEXTURE_2D,
-                            glow::TEXTURE_MIN_FILTER,
-                            glow::LINEAR as i32,
-                        );
-                        self.gl.tex_parameter_i32(
-                            glow::TEXTURE_2D,
-                            glow::TEXTURE_MAG_FILTER,
-                            glow::LINEAR as i32,
-                        );
-                        self.gl.tex_parameter_i32(
-                            glow::TEXTURE_2D,
-                            glow::TEXTURE_WRAP_S,
-                            glow::CLAMP_TO_EDGE as i32,
-                        );
-                        self.gl.tex_parameter_i32(
-                            glow::TEXTURE_2D,
-                            glow::TEXTURE_WRAP_T,
-                            glow::CLAMP_TO_EDGE as i32,
-                        );
-                        let img = egl.bind_dmabuf_to_current_texture(&dmabuf);
-                        if let Some(egl_img) = img {
-                            let force_opaque = dmabuf.format == Fourcc::XRGB8888.0
-                                || dmabuf.format == Fourcc::XBGR8888.0;
-                            Some(CachedTexture {
-                                tex: t,
-                                width: dmabuf.width,
-                                swizzle_rb: false,
-                                force_opaque,
-                                egl_image: Some(egl_img),
-                            })
-                        } else {
-                            self.gl.delete_texture(t);
-                            None
-                        }
-                    })
-                }
+                Some(BufferData::Dmabuf(dmabuf)) => self.import_dmabuf_texture(egl, &dmabuf),
                 _ => None,
             };
 
