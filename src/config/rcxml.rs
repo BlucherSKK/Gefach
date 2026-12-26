@@ -17,8 +17,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::types::Transform;
 use roxmltree::{Document, Node};
-use smithay::utils::Transform;
 use tracing::{debug, warn};
 
 use crate::actions::Action;
@@ -173,7 +173,7 @@ impl OutputTransform {
         }
     }
 
-    pub fn to_smithay(self) -> Transform {
+    pub fn to_transform(self) -> Transform {
         match self {
             Self::Normal => Transform::Normal,
             Self::Rotate90 => Transform::_90,
@@ -186,7 +186,7 @@ impl OutputTransform {
         }
     }
 
-    pub fn from_smithay(t: Transform) -> Self {
+    pub fn from_transform(t: Transform) -> Self {
         match t {
             Transform::Normal => Self::Normal,
             Transform::_90 => Self::Rotate90,
@@ -292,6 +292,8 @@ impl KeyboardLayoutConfig {
             "fr" => ("French".to_string(), "FR".to_string()),
             "es" => ("Spanish".to_string(), "ES".to_string()),
             "pl" => ("Polish".to_string(), "PL".to_string()),
+            "gb" => ("English (UK)".to_string(), "GB".to_string()),
+            "by" | "be" => ("Belarusian".to_string(), "BY".to_string()),
             other => {
                 let up = other.to_ascii_uppercase();
                 (up.clone(), up)

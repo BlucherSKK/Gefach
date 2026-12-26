@@ -14,7 +14,7 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 //! Edge snapping, region snapping, and magnetic edge resistance calculations.
 
-use smithay::utils::{Logical, Point, Rectangle, Size};
+use crate::types::{Logical, Point, Rectangle, Size};
 
 use crate::config::rcxml::{RcXml, RegionConfig};
 use crate::view::ssd::SsdMetrics;

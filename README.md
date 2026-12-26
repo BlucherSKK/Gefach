@@ -8,7 +8,7 @@
 
 # Gefach
 
-Lightweight pure-Rust Wayland stacking compositor powered by **Smithay 0.7.1**, with **zero `libxkbcommon` / `xkb-data` dependency** in the compositor binary, inline `<environment>` and `<autostart>` blocks in `rc.xml`, declarative keyboard layout switching, and a Waybar-ready Unix domain socket.
+Lightweight pure-Rust Wayland stacking compositor built on a **custom Wayland + DRM/GBM/EGL/GLES2 stack** (zero `smithay`, zero `libxkbcommon` / `xkb-data`, zero `pixman`), with inline `<environment>` and `<autostart>` blocks in `rc.xml`, declarative keyboard layout switching, and a Waybar-ready Unix domain socket.
 
 ## Philosophy
 
@@ -16,7 +16,7 @@ Gefach is inspired by **Openbox** — lightweight, fast, and configured with cle
 
 ## Features
 
-- **Pure-Rust XKB engine (`crates/xkbcommon`)** — drop-in `[patch.crates-io]` replacement for `xkbcommon 0.8.0` with **zero C FFI**, zero `libxkbcommon.so.0` linkage, and zero dependency on `/usr/share/X11/xkb`. Generates standards-compliant `XKB_KEYMAP_FORMAT_TEXT_V1` keymaps directly in memory (with built-in `us` and `ru` layouts and no `grp:*` hacks inside XKB).
+- **Pure-Rust XKB engine (`crates/xkbcommon`)** — drop-in `[patch.crates-io]` replacement for `xkbcommon 0.8.0` with **zero C FFI**, zero `libxkbcommon.so.0` linkage, and zero dependency on `/usr/share/X11/xkb`. Generates standards-compliant `XKB_KEYMAP_FORMAT_TEXT_V1` keymaps directly in memory (built-in `us`, `ru`, `de`, `ua`, `fr`, `es`, `pl`, `gb`, `by` layouts with no `grp:*` hacks inside XKB).
 - **Single-file configuration in `~/.config/gefach/rc.xml`**:
   - No separate `environment` or `autostart` files — both live directly inside `rc.xml`:
     ```xml
@@ -70,7 +70,7 @@ Gefach is inspired by **Openbox** — lightweight, fast, and configured with cle
   export XDG_RUNTIME_DIR="/run/user/$(id -u)"
   gefach --backend drm
   ```
-- **From Display Manager** (`sddm`, `gdm`, `greetd`, `ly`): install `data/gefach.desktop` to `/usr/share/wayland-sessions/`.
+- **From Display Manager** (`sddm`, `gdm`, `greetd`, `ly`): AUR and `./install.sh` (system install) automatically install `data/gefach.desktop` into `/usr/share/wayland-sessions/gefach.desktop` — just select **Gefach** at login.
 - **Nested in a window (development):**
   ```bash
   gefach --backend winit
@@ -99,8 +99,11 @@ sudo ./install.sh          # or: ./install.sh --user-only
 
 The installer:
 - Installs `gefach`, `gefnag`, `gefach-sensible-terminal`, and `gefach-auto-outputs`, desktop/portal/systemd files, and icons.
-- Installs system defaults to `/etc/xdg/gefach/` and copies default `rc.xml`, `menu.xml`, and `themerc-override` into `~/.config/gefach/` without overwriting existing user configs (use `--force-config` to overwrite).
-- Runs `gefach-auto-outputs` (backed by `wlr-randr`), which selects each monitor's **preferred resolution**, prints a numbered list of detected monitors, asks you to choose the `primary` monitor by number, applies the layout, and saves `<outputs>` into `~/.config/gefach/rc.xml`.
+- Installs system defaults to `/etc/xdg/gefach/` and copies default `rc.xml`, `menu.xml`, and `themerc-override` into `~/.config/gefach/` on first install. On upgrades (if any user config file already exists), auto-generation and the setup wizard are skipped automatically so your settings are never overwritten (use `--force-config` to override).
+- On fresh installs, runs the interactive archinstall-style `gefach-auto-outputs` wizard:
+  1. Detects preferred monitor resolutions via `wlr-randr` (or DRM sysfs fallback) and asks you to pick the `primary` monitor by number.
+  2. Opens a keyboard layout menu (`+ Add layout`, `- Remove layout`, `Done`) with up to 4 built-in layouts (`us`, `ru`, `de`, `ua`, `fr`, `es`, `pl`, `gb`, `by`).
+  3. Lets you choose a layout switch shortcut from popular presets (or **Configure later**).
 - On first start, `gefach` also automatically seeds `~/.config/gefach/` if missing.
 
 Options: `--user-only`, `--force-config`, `--no-auto-outputs`.

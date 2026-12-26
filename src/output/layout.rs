@@ -14,7 +14,7 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 //! Multi-output logical layout, bounding boxes, and smooth cross-monitor pointer clamping.
 
-use smithay::utils::{Logical, Point, Rectangle, Size, Transform};
+use crate::types::{Logical, Point, Rectangle, Size, Transform};
 
 /// Compute the logical size of an output after applying transform (rotation/flip) and scale.
 pub fn logical_output_size(

@@ -8,7 +8,7 @@
 
 # Gefach
 
-Лёгкий стековый Wayland-композитор на чистом Rust (поверх **Smithay 0.7.1**) с **нулевой зависимостью от `libxkbcommon` / `xkb-data`** в бинарнике композитора, встроенными блоками `<environment>` и `<autostart>` прямо в `rc.xml`, декларативным переключением раскладок и Unix-сокетом для Waybar.
+Лёгкий стековый Wayland-композитор на чистом Rust с **собственным стеком Wayland + DRM/GBM/EGL/GLES2** (без `smithay`, без `libxkbcommon` / `xkb-data`, без `pixman`), встроенными блоками `<environment>` и `<autostart>` прямо в `rc.xml`, декларативным переключением раскладок и Unix-сокетом для Waybar.
 
 ## Философия
 
@@ -16,7 +16,7 @@ Gefach вдохновлялся **Openbox** — лёгкий, быстрый и 
 
 ## Возможности
 
-- **Pure-Rust движок XKB (`crates/xkbcommon`)** — замена `xkbcommon 0.8.0` через `[patch.crates-io]` без единой строки C FFI, без линковки `libxkbcommon.so.0` и без `/usr/share/X11/xkb`. Генерирует валидный `XKB_KEYMAP_FORMAT_TEXT_V1` прямо в памяти (встроены `us` и `ru`, никаких `grp:*` хаков внутри XKB).
+- **Pure-Rust движок XKB (`crates/xkbcommon`)** — замена `xkbcommon 0.8.0` через `[patch.crates-io]` без единой строки C FFI, без линковки `libxkbcommon.so.0` и без `/usr/share/X11/xkb`. Генерирует валидный `XKB_KEYMAP_FORMAT_TEXT_V1` прямо в памяти (встроены `us`, `ru`, `de`, `ua`, `fr`, `es`, `pl`, `gb`, `by`, никаких `grp:*` хаков внутри XKB).
 - **Единый конфиг `~/.config/gefach/rc.xml`**:
   - Отдельных файлов `environment` и `autostart` нет — оба блока живут прямо внутри `rc.xml`:
     ```xml
@@ -70,7 +70,7 @@ Gefach вдохновлялся **Openbox** — лёгкий, быстрый и 
   export XDG_RUNTIME_DIR="/run/user/$(id -u)"
   gefach --backend drm
   ```
-- **Через Display Manager** (`sddm`, `gdm`, `greetd`, `ly`): скопируйте `data/gefach.desktop` в `/usr/share/wayland-sessions/`.
+- **Через Display Manager** (`sddm`, `gdm`, `greetd`, `ly`): AUR и системный `./install.sh` автоматически ставят `data/gefach.desktop` в `/usr/share/wayland-sessions/gefach.desktop` — достаточно выбрать **Gefach** при входе.
 - **Вложенно в окне (для разработки):**
   ```bash
   gefach --backend winit
@@ -99,8 +99,11 @@ sudo ./install.sh          # или: ./install.sh --user-only
 
 Установщик:
 - Устанавливает `gefach`, `gefnag`, `gefach-sensible-terminal`, `gefach-auto-outputs`, файлы сессии/портала/systemd и иконки.
-- Кладёт системные дефолтные конфиги в `/etc/xdg/gefach/` и копирует `rc.xml`, `menu.xml`, `themerc-override` в `~/.config/gefach/` без перезаписи существующих настроек (для перезаписи используйте `--force-config`).
-- Запускает `gefach-auto-outputs` (через `wlr-randr`), который выбирает **приоритетное (preferred)** разрешение каждого монитора, выводит пронумерованный список мониторов, спрашивает у пользователя номер `primary`-монитора, применяет настройки и записывает `<outputs>` в `~/.config/gefach/rc.xml`.
+- Кладёт системные дефолтные конфиги в `/etc/xdg/gefach/` и копирует `rc.xml`, `menu.xml`, `themerc-override` в `~/.config/gefach/` при первой установке. При обновлении (если в `~/.config/gefach/` уже есть конфиги) автогенерация и опросник автоматически пропускаются, чтобы не затереть ваши настройки (для перезаписи используйте `--force-config`).
+- На чистой установке запускает интерактивный CLI-мастер в стиле `archinstall` (`gefach-auto-outputs`):
+  1. Определяет приоритетные разрешения мониторов через `wlr-randr` (или DRM sysfs fallback) и спрашивает номер `primary`-монитора.
+  2. Открывает меню выбора раскладок (`+ Add layout`, `- Remove layout`, `Done`) до 4 штук из встроенного списка (`us`, `ru`, `de`, `ua`, `fr`, `es`, `pl`, `gb`, `by`).
+  3. Предлагает выбрать кнопку переключения раскладки из популярных вариантов (или **Configure later**).
 - При первом запуске сам `gefach` также автоматически создаёт дефолтный `~/.config/gefach/`, если конфиг отсутствует.
 
 Флаги: `--user-only`, `--force-config`, `--no-auto-outputs`.

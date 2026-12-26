@@ -12,23 +12,24 @@
 //
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
-//! Headless backend for automated testing without DRM hardware or nested display.
+//! Headless backend powered by Gefach's pure-Rust `SoftwareRenderer` (zero Smithay, zero Pixman).
 
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use calloop::EventLoop;
 use calloop::timer::{TimeoutAction, Timer};
-use smithay::backend::renderer::pixman::PixmanRenderer;
-use smithay::output::Subpixel;
-use smithay::utils::{Point, Transform};
 use tracing::info;
 use wayland_server::Display;
 
 use crate::output::layout::select_best_mode_index;
 use crate::output::{OutputModeInfo, OutputState};
-use crate::render::{backdrop_color, collect_output_elements};
+use crate::protocols::screencopy::finish_screencopy;
+use crate::render::software::SoftwareRenderer;
+use crate::render::{backdrop_color, collect_output_render_items};
 use crate::state::GefachState;
+use crate::types::{Color32F, Point, Subpixel, Transform};
+use crate::wayland::compositor::send_surface_frame_callbacks;
 
 pub struct HeadlessData {
     pub state: GefachState,
@@ -41,7 +42,6 @@ pub fn run_headless(
     event_loop: &mut EventLoop<'static, HeadlessData>,
     on_ready: impl FnOnce(&mut GefachState),
 ) -> Result<()> {
-    // Populate outputs from rc.xml <outputs> or create a default 1280x720@60 virtual output.
     if state.rc.outputs.is_empty() {
         let mode = OutputModeInfo {
             width: 1280,
@@ -76,7 +76,7 @@ pub fn run_headless(
             };
             let modes = vec![mode];
             let modes_t = vec![(mode.width, mode.height, mode.refresh_mhz, true)];
-            let idx = select_best_mode_index(&modes_t, w, h, r).unwrap_or(0);
+            let _idx = select_best_mode_index(&modes_t, w, h, r).unwrap_or(0);
             let pos = cfg.pos.map(Point::from).unwrap_or_else(|| Point::from((next_x, 0)));
             let out = OutputState::new(
                 &state.display_handle,
@@ -87,21 +87,23 @@ pub fn run_headless(
                 modes,
                 mode,
                 pos,
-                cfg.transform.to_smithay(),
+                cfg.transform.to_transform(),
                 cfg.scale,
                 cfg.primary || i == 0,
             );
             next_x = next_x.max(pos.x + out.logical_geometry().size.w);
-            let _ = idx;
             state.outputs.push(out);
         }
     }
 
     state.refresh_outputs_and_notify();
     on_ready(&mut state);
-    info!("Headless backend initialized with {} output(s)", state.outputs.len());
+    info!(
+        "Headless backend initialized with {} output(s) (pure-Rust software renderer)",
+        state.outputs.len()
+    );
 
-    let mut renderer = PixmanRenderer::new()?;
+    let mut renderer = SoftwareRenderer::new();
     let mut data = HeadlessData {
         state,
         display,
@@ -122,19 +124,52 @@ pub fn run_headless(
 
     while data.state.running {
         event_loop.dispatch(Some(Duration::from_millis(16)), &mut data)?;
-        // Perform lightweight render pass for frame callbacks
-        for oi in 0..data.state.outputs.len() {
-            let output = data.state.outputs[oi].output.clone();
+
+        let out_count = data.state.outputs.len();
+        let now_msec = data.state.now_msec();
+        for oi in 0..out_count {
+            let name = data.state.outputs[oi].name.clone();
             let geo = data.state.outputs[oi].logical_geometry();
             let bg = backdrop_color(oi);
-            let elems = collect_output_elements(&mut data.state, &mut renderer, &output, true);
-            let _ = (geo, bg, elems);
-            let now = data.state.clock_start.elapsed();
-            for v in &data.state.views {
-                v.window.send_frame(&output, now, Some(Duration::from_millis(16)), |_, _| {
-                    Some(output.clone())
-                });
+            let clear = Color32F::new(bg[0], bg[1], bg[2], bg[3]);
+            let items = collect_output_render_items(&mut data.state, &name, true);
+            renderer.render_items(geo.size.w, geo.size.h, clear, &items);
+
+            // Serve pending screencopy requests for this output.
+            let mut keep = Vec::new();
+            let mut take = Vec::new();
+            for p in data.state.screencopy.pending.drain(..) {
+                if p.output_name == name {
+                    take.push(p);
+                } else {
+                    keep.push(p);
+                }
             }
+            data.state.screencopy.pending = keep;
+            if !take.is_empty() {
+                let dur = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+                for copy in take {
+                    finish_screencopy(
+                        copy,
+                        &renderer.pixels,
+                        renderer.width as u32,
+                        renderer.height as u32,
+                        dur.as_secs(),
+                        dur.subsec_nanos(),
+                    );
+                }
+            }
+
+            // Send frame callbacks to layer surfaces on this output.
+            let layers: Vec<_> = data.state.outputs[oi].layer_map.layers().cloned().collect();
+            for ls in layers {
+                ls.send_frame(now_msec);
+            }
+        }
+        // Send frame callbacks to mapped toplevels.
+        let surfaces: Vec<_> = data.state.views.iter().map(|v| v.toplevel.wl_surface()).collect();
+        for s in surfaces {
+            send_surface_frame_callbacks(&s, now_msec);
         }
         let _ = data.display.flush_clients();
     }

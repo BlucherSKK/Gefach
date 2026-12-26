@@ -19,18 +19,15 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 
-use smithay::backend::allocator::Fourcc;
-use smithay::backend::renderer::element::memory::MemoryRenderBuffer;
-use smithay::input::pointer::CursorIcon;
-use smithay::utils::{Logical, Point, Size, Transform};
 use tiny_skia::{FillRule, LineCap, Paint, PathBuilder, Pixmap, Stroke};
 
 use crate::theme::color::Rgba;
 use crate::theme::render::pixmap_to_argb8888;
+use crate::types::{CursorIcon, Fourcc, Logical, PixelBuffer, Point, Size, Transform};
 
 #[derive(Clone)]
 pub struct CursorImage {
-    pub buffer: MemoryRenderBuffer,
+    pub buffer: PixelBuffer,
     pub size: Size<i32, Logical>,
     pub hotspot: Point<i32, Logical>,
 }
@@ -124,7 +121,6 @@ fn xcursor_names(icon: CursorIcon) -> &'static [&'static str] {
         CursorIcon::NeResize | CursorIcon::SwResize | CursorIcon::NeswResize => {
             &["nesw-resize", "top_right_corner", "bottom_left_corner"]
         }
-        _ => &["left_ptr", "default"],
     }
 }
 
@@ -146,18 +142,17 @@ fn load_xcursor_icon(theme: &str, icon: CursorIcon, size: u32) -> Option<CursorI
                 continue;
             }
             // xcursor pixels are already ARGB8888 (B, G, R, A on little-endian)
-            let buf = MemoryRenderBuffer::from_slice(
+            let buf = PixelBuffer::from_slice(
                 &best.pixels_argb,
-                Fourcc::Argb8888,
+                Fourcc::ARGB8888,
                 (best.width as i32, best.height as i32),
                 1,
                 Transform::Normal,
-                None,
             );
             return Some(CursorImage {
                 buffer: buf,
-                size: Size::from((best.width as i32, best.height as i32)),
-                hotspot: Point::from((best.xhot as i32, best.yhot as i32)),
+                size: Size::new(best.width as i32, best.height as i32),
+                hotspot: Point::new(best.xhot as i32, best.yhot as i32),
             });
         }
     }
@@ -185,7 +180,7 @@ fn procedural_cursor(icon: CursorIcon, size: u32) -> CursorImage {
     };
 
     let hotspot = match icon {
-        CursorIcon::EwResize | CursorIcon::EResize | CursorIcon::WResize => {
+        CursorIcon::EResize | CursorIcon::WResize | CursorIcon::EwResize => {
             let cy = f * 0.5;
             let mut pb = PathBuilder::new();
             pb.move_to(f * 0.15, cy);
@@ -216,9 +211,9 @@ fn procedural_cursor(icon: CursorIcon, size: u32) -> CursorImage {
                     None,
                 );
             }
-            Point::from(((s / 2) as i32, (s / 2) as i32))
+            Point::new((s / 2) as i32, (s / 2) as i32)
         }
-        CursorIcon::NsResize | CursorIcon::NResize | CursorIcon::SResize => {
+        CursorIcon::NResize | CursorIcon::SResize | CursorIcon::NsResize => {
             let cx = f * 0.5;
             let mut pb = PathBuilder::new();
             pb.move_to(cx, f * 0.15);
@@ -249,7 +244,7 @@ fn procedural_cursor(icon: CursorIcon, size: u32) -> CursorImage {
                     None,
                 );
             }
-            Point::from(((s / 2) as i32, (s / 2) as i32))
+            Point::new((s / 2) as i32, (s / 2) as i32)
         }
         _ => {
             // Classic left-pointing arrow cursor
@@ -285,22 +280,21 @@ fn procedural_cursor(icon: CursorIcon, size: u32) -> CursorImage {
                     None,
                 );
             }
-            Point::from((2, 2))
+            Point::new(2, 2)
         }
     };
 
     let bytes = pixmap_to_argb8888(&pixmap);
-    let buffer = MemoryRenderBuffer::from_slice(
+    let buffer = PixelBuffer::from_slice(
         &bytes,
-        Fourcc::Argb8888,
+        Fourcc::ARGB8888,
         (s as i32, s as i32),
         1,
         Transform::Normal,
-        None,
     );
     CursorImage {
         buffer,
-        size: Size::from((s as i32, s as i32)),
+        size: Size::new(s as i32, s as i32),
         hotspot,
     }
 }

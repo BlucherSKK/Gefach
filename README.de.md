@@ -8,7 +8,7 @@
 
 # Gefach
 
-Leichtgewichtiger Wayland-Stacking-Kompositor in reinem Rust auf Basis von **Smithay 0.7.1** — **ohne Abhängigkeit von `libxkbcommon` / `xkb-data`** im Kompositor-Binary, mit integrierten `<environment>`- und `<autostart>`-Blöcken direkt in `rc.xml`, deklarativem Tastaturlayout-Wechsel und einem Waybar-tauglichen Unix-Domain-Socket.
+Leichtgewichtiger Wayland-Stacking-Kompositor in reinem Rust auf einem **eigenen Wayland- + DRM/GBM/EGL/GLES2-Stack** (ohne `smithay`, ohne `libxkbcommon` / `xkb-data`, ohne `pixman`), mit integrierten `<environment>`- und `<autostart>`-Blöcken direkt in `rc.xml`, deklarativem Tastaturlayout-Wechsel und einem Waybar-tauglichen Unix-Domain-Socket.
 
 ## Philosophie
 
@@ -16,7 +16,7 @@ Gefach ist inspiriert von **Openbox** — schlank, schnell und über klares XML 
 
 ## Funktionen
 
-- **Pure-Rust-XKB-Engine (`crates/xkbcommon`)** — Drop-in-Ersatz für `xkbcommon 0.8.0` via `[patch.crates-io]`, komplett ohne C-FFI, ohne `libxkbcommon.so.0`-Linkung und ohne `/usr/share/X11/xkb`. Erzeugt standardkonforme `XKB_KEYMAP_FORMAT_TEXT_V1`-Keymaps direkt im Speicher (mit integrierten Layouts `us` und `ru` und ohne `grp:*`-Hacks in XKB).
+- **Pure-Rust-XKB-Engine (`crates/xkbcommon`)** — Drop-in-Ersatz für `xkbcommon 0.8.0` via `[patch.crates-io]`, komplett ohne C-FFI, ohne `libxkbcommon.so.0`-Linkung und ohne `/usr/share/X11/xkb`. Erzeugt standardkonforme `XKB_KEYMAP_FORMAT_TEXT_V1`-Keymaps direkt im Speicher (integrierte Layouts `us`, `ru`, `de`, `ua`, `fr`, `es`, `pl`, `gb`, `by`, ohne `grp:*`-Hacks in XKB).
 - **Einheitliche Konfiguration in `~/.config/gefach/rc.xml`**:
   - Keine separaten `environment`- oder `autostart`-Dateien mehr — beide stehen direkt in `rc.xml`:
     ```xml
@@ -70,7 +70,7 @@ Gefach ist inspiriert von **Openbox** — schlank, schnell und über klares XML 
   export XDG_RUNTIME_DIR="/run/user/$(id -u)"
   gefach --backend drm
   ```
-- **Über einen Display-Manager** (`sddm`, `gdm`, `greetd`, `ly`): `data/gefach.desktop` nach `/usr/share/wayland-sessions/` installieren.
+- **Über einen Display-Manager** (`sddm`, `gdm`, `greetd`, `ly`): AUR und `./install.sh` (Systeminstallation) installieren `data/gefach.desktop` automatisch nach `/usr/share/wayland-sessions/gefach.desktop` — einfach beim Login **Gefach** wählen.
 - **Verschachtelt im Fenster (Entwicklung):**
   ```bash
   gefach --backend winit
@@ -99,8 +99,11 @@ sudo ./install.sh          # oder: ./install.sh --user-only
 
 Das Installationsskript:
 - Installiert `gefach`, `gefnag`, `gefach-sensible-terminal`, `gefach-auto-outputs`, Desktop-/Portal-/systemd-Dateien und Icons.
-- Installiert System-Standards nach `/etc/xdg/gefach/` und legt `rc.xml`, `menu.xml` und `themerc-override` in `~/.config/gefach/` an, ohne bestehende Benutzerkonfigurationen zu überschreiben (mit `--force-config` erzwingbar).
-- Startet `gefach-auto-outputs` (über `wlr-randr`), wählt die **bevorzugte (preferred)** Auflösung jedes Monitors, gibt eine nummerierte Liste der erkannten Monitore aus, fragt dich nach der Nummer des `primary`-Monitors, wendet das Layout an und speichert `<outputs>` in `~/.config/gefach/rc.xml`.
+- Installiert System-Standards nach `/etc/xdg/gefach/` und legt `rc.xml`, `menu.xml` und `themerc-override` bei der Erstinstallation in `~/.config/gefach/` an. Bei Updates (sobald bereits Benutzerkonfigurationen existieren) werden Auto-Generierung und Assistent automatisch übersprungen (mit `--force-config` erzwingbar).
+- Startet bei Neuinstallation den interaktiven Assistenten `gefach-auto-outputs` im `archinstall`-Stil:
+  1. Ermittelt bevorzugte Monitorauflösungen über `wlr-randr` (oder DRM-Sysfs-Fallback) und fragt nach der Nummer des `primary`-Monitors.
+  2. Öffnet ein Tastaturlayout-Menü (`+ Add layout`, `- Remove layout`, `Done`) für bis zu 4 Layouts (`us`, `ru`, `de`, `ua`, `fr`, `es`, `pl`, `gb`, `by`).
+  3. Lässt dich eine Umschaltkombination aus bekannten Presets wählen (oder **Configure later**).
 - Beim ersten Start legt `gefach` fehlende Benutzerkonfigurationen in `~/.config/gefach/` ebenfalls automatisch an.
 
 Optionen: `--user-only`, `--force-config`, `--no-auto-outputs`.

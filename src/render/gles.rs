@@ -1,0 +1,666 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 BlucherSKK <rus.bondarenko2007@gmail.com>
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, version 3 of the License.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+//! Custom GLES2 compositor renderer (`glow 0.16`) supporting `PixelBuffer`,
+//! `wl_shm`, `wp_single_pixel_buffer_v1`, and `zwp_linux_dmabuf_v1`.
+
+use std::collections::HashMap;
+
+use anyhow::{Result, anyhow};
+use glow::HasContext;
+use wayland_server::Resource;
+use wayland_server::backend::ObjectId;
+use wayland_server::protocol::wl_buffer::WlBuffer;
+use wayland_server::protocol::wl_shm::Format as ShmFormat;
+
+use crate::render::RenderItem;
+use crate::render::egl::{EGLImageKHR, EglDevice, create_glow_context};
+use crate::types::{Color32F, Fourcc, PixelBuffer, Transform};
+use crate::wayland::compositor::SurfaceData;
+use crate::wayland::shm::{BufferData, with_shm_buffer_contents};
+
+const QUAD_VERT_SRC: &str = r#"
+attribute vec2 a_pos;
+attribute vec2 a_uv;
+uniform mat3 u_proj;
+varying vec2 v_uv;
+void main() {
+    vec3 p = u_proj * vec3(a_pos, 1.0);
+    gl_Position = vec4(p.xy, 0.0, 1.0);
+    v_uv = a_uv;
+}
+"#;
+
+const TEX_FRAG_SRC: &str = r#"
+precision mediump float;
+uniform sampler2D u_tex;
+uniform float u_swizzle_rb;
+uniform float u_force_opaque;
+uniform float u_alpha;
+varying vec2 v_uv;
+void main() {
+    vec4 c = texture2D(u_tex, v_uv);
+    if (u_swizzle_rb > 0.5) {
+        c = c.bgra;
+    }
+    if (u_force_opaque > 0.5) {
+        c.a = 1.0;
+    }
+    gl_FragColor = c * u_alpha;
+}
+"#;
+
+const SOLID_FRAG_SRC: &str = r#"
+precision mediump float;
+uniform vec4 u_color;
+void main() {
+    gl_FragColor = u_color;
+}
+"#;
+
+struct CachedTexture {
+    tex: glow::Texture,
+    width: i32,
+    swizzle_rb: bool,
+    force_opaque: bool,
+    egl_image: Option<EGLImageKHR>,
+}
+
+struct CachedSurfaceTex {
+    commit_serial: u64,
+    entry: CachedTexture,
+}
+
+pub struct GlesRenderer {
+    gl: glow::Context,
+    tex_program: glow::Program,
+    solid_program: glow::Program,
+    vbo: glow::Buffer,
+    pixel_cache: HashMap<u64, CachedTexture>,
+    surface_cache: HashMap<ObjectId, CachedSurfaceTex>,
+    u_tex_proj: glow::UniformLocation,
+    u_tex_sampler: glow::UniformLocation,
+    u_tex_swizzle: glow::UniformLocation,
+    u_tex_opaque: glow::UniformLocation,
+    u_tex_alpha: glow::UniformLocation,
+    u_solid_proj: glow::UniformLocation,
+    u_solid_color: glow::UniformLocation,
+}
+
+impl GlesRenderer {
+    pub fn new() -> Result<Self> {
+        let gl = create_glow_context();
+        unsafe {
+            let tex_program = compile_program(&gl, QUAD_VERT_SRC, TEX_FRAG_SRC)?;
+            let solid_program = compile_program(&gl, QUAD_VERT_SRC, SOLID_FRAG_SRC)?;
+            let vbo = gl.create_buffer().map_err(|e| anyhow!("create_buffer: {e}"))?;
+            gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
+            gl.buffer_data_size(glow::ARRAY_BUFFER, 6 * 4 * 4, glow::DYNAMIC_DRAW);
+
+            let u_tex_proj = gl
+                .get_uniform_location(tex_program, "u_proj")
+                .ok_or_else(|| anyhow!("missing u_proj"))?;
+            let u_tex_sampler = gl
+                .get_uniform_location(tex_program, "u_tex")
+                .ok_or_else(|| anyhow!("missing u_tex"))?;
+            let u_tex_swizzle = gl
+                .get_uniform_location(tex_program, "u_swizzle_rb")
+                .ok_or_else(|| anyhow!("missing u_swizzle_rb"))?;
+            let u_tex_opaque = gl
+                .get_uniform_location(tex_program, "u_force_opaque")
+                .ok_or_else(|| anyhow!("missing u_force_opaque"))?;
+            let u_tex_alpha = gl
+                .get_uniform_location(tex_program, "u_alpha")
+                .ok_or_else(|| anyhow!("missing u_alpha"))?;
+
+            let u_solid_proj = gl
+                .get_uniform_location(solid_program, "u_proj")
+                .ok_or_else(|| anyhow!("missing solid u_proj"))?;
+            let u_solid_color = gl
+                .get_uniform_location(solid_program, "u_color")
+                .ok_or_else(|| anyhow!("missing solid u_color"))?;
+
+            Ok(Self {
+                gl,
+                tex_program,
+                solid_program,
+                vbo,
+                pixel_cache: HashMap::new(),
+                surface_cache: HashMap::new(),
+                u_tex_proj,
+                u_tex_sampler,
+                u_tex_swizzle,
+                u_tex_opaque,
+                u_tex_alpha,
+                u_solid_proj,
+                u_solid_color,
+            })
+        }
+    }
+
+    /// Render a back-to-front list of `RenderItem`s into the currently bound framebuffer.
+    pub fn render_items(
+        &mut self,
+        egl: &EglDevice,
+        fb_width: i32,
+        fb_height: i32,
+        transform: Transform,
+        clear: Color32F,
+        items: &[RenderItem],
+    ) {
+        let (lw, lh) = transform.transform_size(fb_width.max(1), fb_height.max(1));
+        let proj = build_output_projection(lw as f32, lh as f32, transform);
+
+        unsafe {
+            self.gl.viewport(0, 0, fb_width.max(1), fb_height.max(1));
+            self.gl.disable(glow::DEPTH_TEST);
+            self.gl.disable(glow::CULL_FACE);
+            self.gl.enable(glow::BLEND);
+            self.gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
+            self.gl.clear_color(clear.r, clear.g, clear.b, clear.a);
+            self.gl.clear(glow::COLOR_BUFFER_BIT);
+            self.gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
+        }
+
+        // Prune dead surfaces periodically when cache grows.
+        if self.surface_cache.len() > 256 {
+            let mut dead = Vec::new();
+            for (k, v) in self.surface_cache.drain() {
+                if v.entry.width > 0 {
+                    dead.push((k, v));
+                }
+            }
+            for (_, v) in dead {
+                self.delete_cached_texture(egl, v.entry);
+            }
+        }
+        if self.pixel_cache.len() > 256 {
+            let old = std::mem::take(&mut self.pixel_cache);
+            for (_, v) in old {
+                self.delete_cached_texture(egl, v);
+            }
+        }
+
+        for item in items {
+            match item {
+                RenderItem::Solid {
+                    rect,
+                    color,
+                } => {
+                    self.draw_solid(
+                        &proj,
+                        rect.loc.x as f32,
+                        rect.loc.y as f32,
+                        rect.size.w as f32,
+                        rect.size.h as f32,
+                        *color,
+                    );
+                }
+                RenderItem::Pixel {
+                    buffer,
+                    pos,
+                    size,
+                } => {
+                    self.draw_pixel_buffer(
+                        &proj,
+                        buffer,
+                        pos.x as f32,
+                        pos.y as f32,
+                        size.w as f32,
+                        size.h as f32,
+                    );
+                }
+                RenderItem::Surface {
+                    surface,
+                    pos,
+                    size,
+                } => {
+                    let Some(sd) = SurfaceData::of(surface) else {
+                        continue;
+                    };
+                    let (maybe_buf, serial) = {
+                        let st = sd.inner.lock().unwrap();
+                        (st.buffer.clone(), st.commit_serial)
+                    };
+                    let Some(buf) = maybe_buf else {
+                        continue;
+                    };
+                    self.draw_wl_buffer(
+                        egl,
+                        &surface.id(),
+                        serial,
+                        &buf,
+                        &proj,
+                        pos.x as f32,
+                        pos.y as f32,
+                        size.w as f32,
+                        size.h as f32,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Capture the current framebuffer into RGBA/BGRA bytes (top-to-bottom) for `zwlr_screencopy`.
+    pub fn read_pixels_xrgb(&self, width: i32, height: i32) -> Vec<u8> {
+        let w = width.max(1) as usize;
+        let h = height.max(1) as usize;
+        let mut rgba = vec![0u8; w * h * 4];
+        unsafe {
+            self.gl.read_pixels(
+                0,
+                0,
+                width.max(1),
+                height.max(1),
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelPackData::Slice(Some(&mut rgba)),
+            );
+        }
+        // Flip vertically (GL bottom-up -> Wayland top-down) and swizzle RGBA -> XRGB (BGRX LE).
+        let row_bytes = w * 4;
+        let mut out = vec![0u8; w * h * 4];
+        for y in 0..h {
+            let src_y = h - 1 - y;
+            let src_row = &rgba[src_y * row_bytes..(src_y + 1) * row_bytes];
+            let dst_row = &mut out[y * row_bytes..(y + 1) * row_bytes];
+            for x in 0..w {
+                let i = x * 4;
+                dst_row[i] = src_row[i + 2]; // B
+                dst_row[i + 1] = src_row[i + 1]; // G
+                dst_row[i + 2] = src_row[i]; // R
+                dst_row[i + 3] = 255; // X
+            }
+        }
+        out
+    }
+
+    fn delete_cached_texture(&self, egl: &EglDevice, entry: CachedTexture) {
+        if let Some(img) = entry.egl_image {
+            egl.destroy_image(img);
+        }
+        unsafe {
+            self.gl.delete_texture(entry.tex);
+        }
+    }
+
+    fn draw_solid(&self, proj: &[f32; 9], x: f32, y: f32, w: f32, h: f32, color: Color32F) {
+        let verts = quad_vertices(x, y, w, h);
+        unsafe {
+            self.gl.use_program(Some(self.solid_program));
+            self.gl.uniform_matrix_3_f32_slice(Some(&self.u_solid_proj), false, proj);
+            self.gl.uniform_4_f32(Some(&self.u_solid_color), color.r, color.g, color.b, color.a);
+            self.upload_and_draw_quad(&verts, self.solid_program);
+        }
+    }
+
+    fn draw_pixel_buffer(
+        &mut self,
+        proj: &[f32; 9],
+        buffer: &PixelBuffer,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+    ) {
+        if !self.pixel_cache.contains_key(&buffer.id) {
+            let swizzle_rb = matches!(buffer.format, Fourcc::ARGB8888 | Fourcc::XRGB8888);
+            let force_opaque = matches!(buffer.format, Fourcc::XRGB8888 | Fourcc::XBGR8888);
+            if let Ok(tex) = self.upload_rgba_texture(
+                &buffer.bytes,
+                buffer.width,
+                buffer.height,
+                swizzle_rb,
+                force_opaque,
+            ) {
+                self.pixel_cache.insert(buffer.id, tex);
+            }
+        }
+        if let Some(entry) = self.pixel_cache.get(&buffer.id) {
+            let tex = entry.tex;
+            let swizzle = if entry.swizzle_rb {
+                1.0
+            } else {
+                0.0
+            };
+            let opaque = if entry.force_opaque {
+                1.0
+            } else {
+                0.0
+            };
+            self.draw_texture(proj, tex, x, y, w, h, swizzle, opaque, 1.0);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_wl_buffer(
+        &mut self,
+        egl: &EglDevice,
+        surface_id: &ObjectId,
+        commit_serial: u64,
+        buf: &WlBuffer,
+        proj: &[f32; 9],
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+    ) {
+        if let Some(BufferData::SinglePixel {
+            r,
+            g,
+            b,
+            a,
+        }) = buf.data::<BufferData>()
+        {
+            let inv = 1.0 / (u32::MAX as f32);
+            let af = *a as f32 * inv;
+            self.draw_solid(
+                proj,
+                x,
+                y,
+                w,
+                h,
+                Color32F::new(*r as f32 * inv * af, *g as f32 * inv * af, *b as f32 * inv * af, af),
+            );
+            return;
+        }
+
+        let needs_upload = self
+            .surface_cache
+            .get(surface_id)
+            .map(|c| c.commit_serial != commit_serial)
+            .unwrap_or(true);
+
+        if needs_upload {
+            let uploaded = match buf.data::<BufferData>() {
+                Some(BufferData::Shm(_)) => with_shm_buffer_contents(buf, |bytes, spec| {
+                    let (swizzle_rb, force_opaque) = match spec.format {
+                        ShmFormat::Argb8888 => (true, false),
+                        ShmFormat::Xrgb8888 => (true, true),
+                        ShmFormat::Abgr8888 => (false, false),
+                        ShmFormat::Xbgr8888 => (false, true),
+                        _ => (true, false),
+                    };
+                    let packed = pack_rows(bytes, spec.width, spec.height, spec.stride);
+                    self.upload_rgba_texture(
+                        &packed,
+                        spec.width,
+                        spec.height,
+                        swizzle_rb,
+                        force_opaque,
+                    )
+                    .ok()
+                })
+                .flatten(),
+                Some(BufferData::Dmabuf(dmabuf)) => {
+                    let tex = unsafe { self.gl.create_texture().ok() };
+                    tex.and_then(|t| unsafe {
+                        self.gl.bind_texture(glow::TEXTURE_2D, Some(t));
+                        self.gl.tex_parameter_i32(
+                            glow::TEXTURE_2D,
+                            glow::TEXTURE_MIN_FILTER,
+                            glow::LINEAR as i32,
+                        );
+                        self.gl.tex_parameter_i32(
+                            glow::TEXTURE_2D,
+                            glow::TEXTURE_MAG_FILTER,
+                            glow::LINEAR as i32,
+                        );
+                        self.gl.tex_parameter_i32(
+                            glow::TEXTURE_2D,
+                            glow::TEXTURE_WRAP_S,
+                            glow::CLAMP_TO_EDGE as i32,
+                        );
+                        self.gl.tex_parameter_i32(
+                            glow::TEXTURE_2D,
+                            glow::TEXTURE_WRAP_T,
+                            glow::CLAMP_TO_EDGE as i32,
+                        );
+                        let img = egl.bind_dmabuf_to_current_texture(&dmabuf);
+                        if let Some(egl_img) = img {
+                            let force_opaque = dmabuf.format == Fourcc::XRGB8888.0
+                                || dmabuf.format == Fourcc::XBGR8888.0;
+                            Some(CachedTexture {
+                                tex: t,
+                                width: dmabuf.width,
+                                swizzle_rb: false,
+                                force_opaque,
+                                egl_image: Some(egl_img),
+                            })
+                        } else {
+                            self.gl.delete_texture(t);
+                            None
+                        }
+                    })
+                }
+                _ => None,
+            };
+
+            if let Some(entry) = uploaded {
+                if let Some(old) = self.surface_cache.insert(
+                    surface_id.clone(),
+                    CachedSurfaceTex {
+                        commit_serial,
+                        entry,
+                    },
+                ) {
+                    self.delete_cached_texture(egl, old.entry);
+                }
+            }
+        }
+
+        if let Some(cached) = self.surface_cache.get(surface_id) {
+            let e = &cached.entry;
+            let tex = e.tex;
+            let swizzle = if e.swizzle_rb {
+                1.0
+            } else {
+                0.0
+            };
+            let opaque = if e.force_opaque {
+                1.0
+            } else {
+                0.0
+            };
+            self.draw_texture(proj, tex, x, y, w, h, swizzle, opaque, 1.0);
+        }
+    }
+
+    fn upload_rgba_texture(
+        &self,
+        bytes: &[u8],
+        width: i32,
+        height: i32,
+        swizzle_rb: bool,
+        force_opaque: bool,
+    ) -> Result<CachedTexture> {
+        unsafe {
+            let tex = self.gl.create_texture().map_err(|e| anyhow!("create_texture: {e}"))?;
+            self.gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+            self.gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MIN_FILTER,
+                glow::LINEAR as i32,
+            );
+            self.gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MAG_FILTER,
+                glow::LINEAR as i32,
+            );
+            self.gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_WRAP_S,
+                glow::CLAMP_TO_EDGE as i32,
+            );
+            self.gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_WRAP_T,
+                glow::CLAMP_TO_EDGE as i32,
+            );
+            self.gl.tex_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                glow::RGBA as i32,
+                width.max(1),
+                height.max(1),
+                0,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelUnpackData::Slice(Some(bytes)),
+            );
+            Ok(CachedTexture {
+                tex,
+                width: width.max(1),
+                swizzle_rb,
+                force_opaque,
+                egl_image: None,
+            })
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_texture(
+        &self,
+        proj: &[f32; 9],
+        tex: glow::Texture,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        swizzle_rb: f32,
+        force_opaque: f32,
+        alpha: f32,
+    ) {
+        let verts = quad_vertices(x, y, w, h);
+        unsafe {
+            self.gl.use_program(Some(self.tex_program));
+            self.gl.active_texture(glow::TEXTURE0);
+            self.gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+            self.gl.uniform_1_i32(Some(&self.u_tex_sampler), 0);
+            self.gl.uniform_matrix_3_f32_slice(Some(&self.u_tex_proj), false, proj);
+            self.gl.uniform_1_f32(Some(&self.u_tex_swizzle), swizzle_rb);
+            self.gl.uniform_1_f32(Some(&self.u_tex_opaque), force_opaque);
+            self.gl.uniform_1_f32(Some(&self.u_tex_alpha), alpha);
+            self.upload_and_draw_quad(&verts, self.tex_program);
+        }
+    }
+
+    unsafe fn upload_and_draw_quad(&self, verts: &[f32; 24], program: glow::Program) {
+        unsafe {
+            self.gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
+            let bytes = std::slice::from_raw_parts(
+                verts.as_ptr().cast::<u8>(),
+                std::mem::size_of_val(verts),
+            );
+            self.gl.buffer_sub_data_u8_slice(glow::ARRAY_BUFFER, 0, bytes);
+
+            let a_pos = self.gl.get_attrib_location(program, "a_pos");
+            let a_uv = self.gl.get_attrib_location(program, "a_uv");
+            if let Some(loc) = a_pos {
+                self.gl.enable_vertex_attrib_array(loc);
+                self.gl.vertex_attrib_pointer_f32(loc, 2, glow::FLOAT, false, 16, 0);
+            }
+            if let Some(loc) = a_uv {
+                self.gl.enable_vertex_attrib_array(loc);
+                self.gl.vertex_attrib_pointer_f32(loc, 2, glow::FLOAT, false, 16, 8);
+            }
+            self.gl.draw_arrays(glow::TRIANGLES, 0, 6);
+        }
+    }
+}
+
+fn pack_rows(src: &[u8], width: i32, height: i32, stride: i32) -> Vec<u8> {
+    let row_bytes = (width.max(0) as usize) * 4;
+    let h = height.max(0) as usize;
+    let s = stride.max(0) as usize;
+    if s == row_bytes && src.len() >= row_bytes * h {
+        return src[..row_bytes * h].to_vec();
+    }
+    let mut out = vec![0u8; row_bytes * h];
+    for y in 0..h {
+        let src_start = y * s;
+        let dst_start = y * row_bytes;
+        let n = src.len().saturating_sub(src_start).min(row_bytes);
+        if n > 0 {
+            out[dst_start..dst_start + n].copy_from_slice(&src[src_start..src_start + n]);
+        }
+    }
+    out
+}
+
+fn quad_vertices(x: f32, y: f32, w: f32, h: f32) -> [f32; 24] {
+    let x2 = x + w;
+    let y2 = y + h;
+    [
+        x, y, 0.0, 0.0, x2, y, 1.0, 0.0, x2, y2, 1.0, 1.0, x, y, 0.0, 0.0, x2, y2, 1.0, 1.0, x, y2,
+        0.0, 1.0,
+    ]
+}
+
+fn build_output_projection(w: f32, h: f32, transform: Transform) -> [f32; 9] {
+    // Column-major ortho matrix mapping [0,w]x[0,h] (top-left origin) -> NDC [-1,1]x[1,-1].
+    let sx = 2.0 / w.max(1.0);
+    let sy = -2.0 / h.max(1.0);
+    let ortho = [sx, 0.0, 0.0, 0.0, sy, 0.0, -1.0, 1.0, 1.0];
+    let rot = transform.to_gl_matrix3();
+    mul_mat3(&rot, &ortho)
+}
+
+fn mul_mat3(a: &[f32; 9], b: &[f32; 9]) -> [f32; 9] {
+    let mut out = [0.0f32; 9];
+    for col in 0..3 {
+        for row in 0..3 {
+            out[col * 3 + row] =
+                a[row] * b[col * 3] + a[3 + row] * b[col * 3 + 1] + a[6 + row] * b[col * 3 + 2];
+        }
+    }
+    out
+}
+
+unsafe fn compile_program(
+    gl: &glow::Context,
+    vert_src: &str,
+    frag_src: &str,
+) -> Result<glow::Program> {
+    unsafe {
+        let program = gl.create_program().map_err(|e| anyhow!("create_program: {e}"))?;
+        let vs = compile_shader(gl, glow::VERTEX_SHADER, vert_src)?;
+        let fs = compile_shader(gl, glow::FRAGMENT_SHADER, frag_src)?;
+        gl.attach_shader(program, vs);
+        gl.attach_shader(program, fs);
+        gl.link_program(program);
+        gl.delete_shader(vs);
+        gl.delete_shader(fs);
+        if !gl.get_program_link_status(program) {
+            let log = gl.get_program_info_log(program);
+            gl.delete_program(program);
+            return Err(anyhow!("GLES2 program link failed: {log}"));
+        }
+        Ok(program)
+    }
+}
+
+unsafe fn compile_shader(gl: &glow::Context, kind: u32, src: &str) -> Result<glow::Shader> {
+    unsafe {
+        let shader = gl.create_shader(kind).map_err(|e| anyhow!("create_shader: {e}"))?;
+        gl.shader_source(shader, src);
+        gl.compile_shader(shader);
+        if !gl.get_shader_compile_status(shader) {
+            let log = gl.get_shader_info_log(shader);
+            gl.delete_shader(shader);
+            return Err(anyhow!("GLES2 shader compile failed: {log}"));
+        }
+        Ok(shader)
+    }
+}

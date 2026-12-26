@@ -14,8 +14,9 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 //! Minimal `zwlr_screencopy_manager_v1` implementation enabling `grim` output capture.
 
-use smithay::output::Output;
-use smithay::utils::{Logical, Rectangle, Size};
+use crate::types::{Logical, Rectangle, Size};
+use crate::wayland::output::OutputHandle;
+use crate::wayland::shm::with_shm_buffer_contents_mut;
 use wayland_protocols_wlr::screencopy::v1::server::{
     zwlr_screencopy_frame_v1::{self, Flags, ZwlrScreencopyFrameV1},
     zwlr_screencopy_manager_v1::{self, ZwlrScreencopyManagerV1},
@@ -111,7 +112,7 @@ impl Dispatch<ZwlrScreencopyManagerV1, ()> for GefachState {
             _ => return,
         };
 
-        let Some(out_obj) = Output::from_resource(&wl_output) else {
+        let Some(out_obj) = OutputHandle::from_resource(&wl_output) else {
             let frame = data_init.init(
                 frame_id,
                 ScreencopyFrameData {
@@ -226,35 +227,31 @@ pub fn finish_screencopy(
     tv_sec: u64,
     tv_nsec: u32,
 ) {
-    let copied =
-        smithay::wayland::shm::with_buffer_contents_mut(&copy.buffer, |ptr, len, buf_data| {
-            let dst_stride = buf_data.stride as usize;
-            let row_bytes = (copy.width as usize) * 4;
-            if buf_data.height <= 0
-                || buf_data.width <= 0
-                || len < dst_stride * copy.height as usize
-            {
-                return false;
+    let copied = with_shm_buffer_contents_mut(&copy.buffer, |dst, buf_data| {
+        let dst_stride = buf_data.stride as usize;
+        let row_bytes = (copy.width as usize) * 4;
+        if buf_data.height <= 0
+            || buf_data.width <= 0
+            || dst.len() < dst_stride * copy.height as usize
+        {
+            return false;
+        }
+        let ox = copy.region.loc.x.max(0) as u32;
+        let oy = copy.region.loc.y.max(0) as u32;
+        for y in 0..copy.height {
+            let sy = (oy + y).min(src_h.saturating_sub(1)) as usize;
+            let sx = ox.min(src_w.saturating_sub(1)) as usize;
+            let src_start = (sy * src_w as usize + sx) * 4;
+            let src_end = (src_start + row_bytes).min(pixels.len());
+            let dst_start = y as usize * dst_stride;
+            let n = src_end.saturating_sub(src_start).min(dst_stride);
+            if n > 0 {
+                dst[dst_start..dst_start + n].copy_from_slice(&pixels[src_start..src_start + n]);
             }
-            // SAFETY: ptr is valid for `len` bytes per Smithay SHM contract.
-            let dst = unsafe { std::slice::from_raw_parts_mut(ptr, len) };
-            let ox = copy.region.loc.x.max(0) as u32;
-            let oy = copy.region.loc.y.max(0) as u32;
-            for y in 0..copy.height {
-                let sy = (oy + y).min(src_h.saturating_sub(1)) as usize;
-                let sx = ox.min(src_w.saturating_sub(1)) as usize;
-                let src_start = (sy * src_w as usize + sx) * 4;
-                let src_end = (src_start + row_bytes).min(pixels.len());
-                let dst_start = y as usize * dst_stride;
-                let n = src_end.saturating_sub(src_start).min(dst_stride);
-                if n > 0 {
-                    dst[dst_start..dst_start + n]
-                        .copy_from_slice(&pixels[src_start..src_start + n]);
-                }
-            }
-            true
-        })
-        .unwrap_or(false);
+        }
+        true
+    })
+    .unwrap_or(false);
 
     if copied {
         if copy.with_damage {

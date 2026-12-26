@@ -12,17 +12,14 @@
 //
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
-//! Window (`View`) state wrapping Smithay's `desktop::Window` with gefach semantics.
+//! Window (`View`) state wrapping `ToplevelHandle` with gefach semantics.
 
 pub mod placement;
 pub mod snap;
 pub mod ssd;
 
-use smithay::desktop::Window;
-use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
-use smithay::utils::{Logical, Point, Rectangle, Size};
-use smithay::wayland::compositor::with_states;
-use smithay::wayland::shell::xdg::XdgToplevelSurfaceData;
+use crate::types::{Logical, Point, Rectangle, Size};
+use crate::wayland::xdg_shell::ToplevelHandle;
 
 use crate::config::rcxml::{RcXml, TitlebarButton};
 use crate::theme::Theme;
@@ -55,7 +52,7 @@ impl MaximizeState {
 
 pub struct View {
     pub id: u64,
-    pub window: Window,
+    pub toplevel: ToplevelHandle,
     pub location: Point<i32, Logical>,
     pub workspace: usize,
     pub omnipresent: bool,
@@ -80,10 +77,10 @@ pub struct View {
 }
 
 impl View {
-    pub fn new(id: u64, window: Window, workspace: usize, ssd_enabled: bool) -> Self {
+    pub fn new(id: u64, toplevel: ToplevelHandle, workspace: usize, ssd_enabled: bool) -> Self {
         Self {
             id,
-            window,
+            toplevel,
             location: Point::from((0, 0)),
             workspace,
             omnipresent: false,
@@ -106,31 +103,11 @@ impl View {
     }
 
     pub fn title(&self) -> String {
-        let Some(toplevel) = self.window.toplevel() else {
-            return String::new();
-        };
-        with_states(toplevel.wl_surface(), |states| {
-            states
-                .data_map
-                .get::<XdgToplevelSurfaceData>()
-                .and_then(|d| d.lock().ok())
-                .and_then(|g| g.title.clone())
-                .unwrap_or_default()
-        })
+        self.toplevel.title()
     }
 
     pub fn app_id(&self) -> String {
-        let Some(toplevel) = self.window.toplevel() else {
-            return String::new();
-        };
-        with_states(toplevel.wl_surface(), |states| {
-            states
-                .data_map
-                .get::<XdgToplevelSurfaceData>()
-                .and_then(|d| d.lock().ok())
-                .and_then(|g| g.app_id.clone())
-                .unwrap_or_default()
-        })
+        self.toplevel.app_id()
     }
 
     pub fn is_visible_on_workspace(&self, ws: usize, show_desktop: bool) -> bool {
@@ -142,7 +119,7 @@ impl View {
 
     /// Logical client geometry (content area matching xdg geometry).
     pub fn client_geometry(&self) -> Rectangle<i32, Logical> {
-        let geom = self.window.geometry();
+        let geom = self.toplevel.geometry();
         let size = if geom.size.w > 0 && geom.size.h > 0 {
             geom.size
         } else {
@@ -215,80 +192,15 @@ impl View {
         self.cached_ssd.as_ref()
     }
 
-    /// Push xdg_toplevel state flags (maximized, fullscreen, tiled, activated) and send configure.
+    /// Push xdg_toplevel state flags (maximized, fullscreen, activated) and send configure.
     pub fn send_configure(&self, activated: bool, size: Option<Size<i32, Logical>>) {
-        let Some(toplevel) = self.window.toplevel() else {
-            return;
-        };
-        toplevel.with_pending_state(|state| {
-            if let Some(sz) = size {
-                state.size = Some(Size::from((sz.w.max(1), sz.h.max(1))));
-            }
-            if activated {
-                state.states.set(xdg_toplevel::State::Activated);
-            } else {
-                state.states.unset(xdg_toplevel::State::Activated);
-            }
-            if self.maximized.is_both() {
-                state.states.set(xdg_toplevel::State::Maximized);
-            } else {
-                state.states.unset(xdg_toplevel::State::Maximized);
-            }
-            if self.fullscreen {
-                state.states.set(xdg_toplevel::State::Fullscreen);
-            } else {
-                state.states.unset(xdg_toplevel::State::Fullscreen);
-            }
-            // Tiled edges
-            state.states.unset(xdg_toplevel::State::TiledLeft);
-            state.states.unset(xdg_toplevel::State::TiledRight);
-            state.states.unset(xdg_toplevel::State::TiledTop);
-            state.states.unset(xdg_toplevel::State::TiledBottom);
-            if let Some(edge) = self.tiled {
-                match edge {
-                    SnapEdge::Left => {
-                        state.states.set(xdg_toplevel::State::TiledLeft);
-                        state.states.set(xdg_toplevel::State::TiledTop);
-                        state.states.set(xdg_toplevel::State::TiledBottom);
-                    }
-                    SnapEdge::Right => {
-                        state.states.set(xdg_toplevel::State::TiledRight);
-                        state.states.set(xdg_toplevel::State::TiledTop);
-                        state.states.set(xdg_toplevel::State::TiledBottom);
-                    }
-                    SnapEdge::Top => {
-                        state.states.set(xdg_toplevel::State::TiledTop);
-                        state.states.set(xdg_toplevel::State::TiledLeft);
-                        state.states.set(xdg_toplevel::State::TiledRight);
-                    }
-                    SnapEdge::Bottom => {
-                        state.states.set(xdg_toplevel::State::TiledBottom);
-                        state.states.set(xdg_toplevel::State::TiledLeft);
-                        state.states.set(xdg_toplevel::State::TiledRight);
-                    }
-                    SnapEdge::TopLeft => {
-                        state.states.set(xdg_toplevel::State::TiledLeft);
-                        state.states.set(xdg_toplevel::State::TiledTop);
-                    }
-                    SnapEdge::TopRight => {
-                        state.states.set(xdg_toplevel::State::TiledRight);
-                        state.states.set(xdg_toplevel::State::TiledTop);
-                    }
-                    SnapEdge::BottomLeft => {
-                        state.states.set(xdg_toplevel::State::TiledLeft);
-                        state.states.set(xdg_toplevel::State::TiledBottom);
-                    }
-                    SnapEdge::BottomRight => {
-                        state.states.set(xdg_toplevel::State::TiledRight);
-                        state.states.set(xdg_toplevel::State::TiledBottom);
-                    }
-                    SnapEdge::Maximize => {
-                        state.states.set(xdg_toplevel::State::Maximized);
-                    }
-                }
-            }
-        });
-        toplevel.send_configure();
+        if let Some(sz) = size {
+            self.toplevel.set_pending_size(Some((sz.w.max(1), sz.h.max(1))));
+        }
+        self.toplevel.set_activated(activated);
+        self.toplevel.set_maximized(self.maximized.is_both());
+        self.toplevel.set_fullscreen(self.fullscreen);
+        self.toplevel.send_configure();
     }
 
     pub fn save_natural_geometry(&mut self) {

@@ -6,7 +6,7 @@ rust-version = "1.95"
 authors = ["BlucherSKK <rus.bondarenko2007@gmail.com>"]
 license = "GPL-3.0-only"
 repository = "https://github.com/BlucherSKK/Gefach"
-description = "Gefach — lightweight pure-Rust Wayland stacking compositor powered by Smithay"
+description = "Gefach — lightweight pure-Rust Wayland stacking compositor (custom DRM/GBM/EGL/GLES2 stack, zero Smithay, zero libxkbcommon)"
 
 [lib]
 name = "gefach"
@@ -21,27 +21,22 @@ name = "gefnag"
 path = "src/bin/gefnag.rs"
 
 [dependencies]
-smithay = { version = "0.7.1", default-features = false, features = [
-    "backend_drm",
-    "backend_egl",
-    "backend_gbm",
-    "backend_libinput",
-    "backend_session_libseat",
-    "backend_udev",
-    "backend_winit",
-    "desktop",
-    "renderer_glow",
-    "renderer_pixman",
-    "renderer_multi",
-    "wayland_frontend",
-    "use_system_lib",
-] }
 calloop = { version = "0.14", features = ["signals"] }
 wayland-server = "0.31"
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["server", "client", "staging", "unstable"] }
 wayland-protocols-wlr = { version = "0.3", features = ["server", "client"] }
 wayland-protocols-misc = { version = "0.3", features = ["server"] }
+drm = "0.14"
+drm-fourcc = "2.2"
+gbm = { version = "0.18", default-features = false, features = ["drm-support"] }
+glow = "0.16"
+libseat = "0.2"
+udev = "0.9"
+input = "0.9"
+winit = { version = "0.30", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen", "wayland-csd-adwaita"] }
+raw-window-handle = "0.6"
+xkbcommon = "0.8"
 roxmltree = "0.21"
 tiny-skia = "0.11"
 ab_glyph = "0.2"
@@ -50,9 +45,6 @@ xcursor = "0.3"
 clap = { version = "4", features = ["derive"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-input = "0.9"
-drm = "0.14"
-gbm = "0.18"
 libc = "0.2"
 bitflags = "2"
 thiserror = "2"

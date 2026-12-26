@@ -14,7 +14,7 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 //! Color parsing for Openbox/gefach `themerc` files.
 
-use smithay::backend::renderer::Color32F;
+use crate::types::Color32F;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rgba {

@@ -13,13 +13,14 @@
 #
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
-"""Auto-configure Gefach monitor preferred resolutions and primary output via wlr-randr.
+"""Interactive archinstall-style setup wizard for Gefach.
 
-Picks each connected monitor's preferred resolution (falling back to the largest
-resolution / highest refresh rate if no preferred mode is marked), prints a
-numbered list of detected monitors so the user selects the primary monitor,
-applies the layout with wlr-randr, and persists the <outputs> section into
-~/.config/gefach/rc.xml.
+Configures:
+  1. Monitor preferred resolutions via wlr-randr (or DRM sysfs fallback) and
+     interactive primary monitor selection.
+  2. Keyboard layouts (up to 4, Wayland XKB v1 limit) with `+ Add layout` /
+     `- Remove layout` submenus matching Gefach's built-in pure-Rust XKB engine.
+  3. Layout switch shortcut from popular presets (or "Configure later").
 """
 
 from __future__ import annotations
@@ -36,6 +37,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 from xml.sax.saxutils import quoteattr
+
+try:
+    import termios
+    import tty
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    termios = None  # type: ignore[assignment]
+    tty = None  # type: ignore[assignment]
 
 
 @dataclass
@@ -55,6 +63,170 @@ class OutputInfo:
     transform: str = "normal"
     scale: float = 1.0
     primary: bool = False
+
+
+@dataclass(frozen=True)
+class LayoutChoice:
+    code: str
+    short: str
+    name: str
+
+
+MAX_LAYOUTS = 4
+
+LAYOUT_CATALOG: list[LayoutChoice] = [
+    LayoutChoice("us", "US", "English (US)"),
+    LayoutChoice("ru", "RU", "Russian"),
+    LayoutChoice("de", "DE", "German"),
+    LayoutChoice("ua", "UA", "Ukrainian"),
+    LayoutChoice("fr", "FR", "French"),
+    LayoutChoice("es", "ES", "Spanish"),
+    LayoutChoice("pl", "PL", "Polish"),
+    LayoutChoice("gb", "GB", "English (UK)"),
+    LayoutChoice("by", "BY", "Belarusian"),
+]
+
+SWITCH_PRESETS: list[tuple[str, Optional[str]]] = [
+    ("Alt + Shift (A-Shift)", "A-Shift"),
+    ("Ctrl + Shift (C-Shift)", "C-Shift"),
+    ("Super + Space (W-space)", "W-space"),
+    ("Ctrl + Space (C-space)", "C-space"),
+    ("Alt + Space (A-space)", "A-space"),
+    ("Ctrl + Alt (C-Alt)", "C-Alt"),
+    ("Configure later (no shortcut)", None),
+]
+
+
+def _can_use_tty_menu() -> bool:
+    return (
+        termios is not None
+        and tty is not None
+        and sys.stdin.isatty()
+        and sys.stdout.isatty()
+    )
+
+
+def _read_key(fd: int) -> str:
+    b = os.read(fd, 1)
+    if not b:
+        return "eof"
+    ch = b.decode("latin1")
+    if ch == "\x03":
+        raise KeyboardInterrupt
+    if ch == "\x04":
+        return "eof"
+    if ch in ("\r", "\n"):
+        return "enter"
+    if ch == "\x1b":
+        # Check for ANSI escape sequence (arrow keys).
+        import select
+
+        r, _, _ = select.select([fd], [], [], 0.05)
+        if not r:
+            return "esc"
+        seq1 = os.read(fd, 1)
+        if seq1 == b"[":
+            r, _, _ = select.select([fd], [], [], 0.05)
+            if r:
+                seq2 = os.read(fd, 1)
+                if seq2 == b"A":
+                    return "up"
+                if seq2 == b"B":
+                    return "down"
+        return "esc"
+    return ch
+
+
+def run_cli_menu(
+    title: str,
+    options: list[str],
+    subtitle: Optional[str] = None,
+    allow_back: bool = False,
+) -> int:
+    """Interactive archinstall-style menu with arrow keys in TTY or numbered input when piped."""
+    if not options:
+        raise RuntimeError("Menu has no options.")
+
+    count = len(options)
+
+    if _can_use_tty_menu():
+        fd = sys.stdin.fileno()
+        old_attrs = termios.tcgetattr(fd)
+        idx = 0
+
+        def render_lines() -> list[str]:
+            lines = [f"\x1b[1;36m=== {title} ===\x1b[0m"]
+            if subtitle:
+                lines.append(f"\x1b[2m{subtitle}\x1b[0m")
+            hint = "Use ↑/↓ or j/k, Enter to select"
+            if count <= 9:
+                hint += f", or 1-{count}"
+            if allow_back:
+                hint += ", Esc/q to go back"
+            lines.append(f"\x1b[2m{hint}\x1b[0m")
+            for i, opt in enumerate(options):
+                if i == idx:
+                    lines.append(f"  \x1b[1;32m❯ {i + 1}) {opt}\x1b[0m")
+                else:
+                    lines.append(f"    {i + 1}) {opt}")
+            return lines
+
+        first = True
+        rendered_count = 0
+        try:
+            tty.setraw(fd)
+            sys.stdout.write("\x1b[?25l")
+            while True:
+                lines = render_lines()
+                if not first:
+                    sys.stdout.write(f"\x1b[{rendered_count}A\x1b[J")
+                sys.stdout.write("\r\n".join(lines) + "\r\n")
+                sys.stdout.flush()
+                rendered_count = len(lines)
+                first = False
+
+                key = _read_key(fd)
+                if key in ("up", "k"):
+                    idx = (idx - 1) % count
+                elif key in ("down", "j"):
+                    idx = (idx + 1) % count
+                elif key == "enter":
+                    return idx
+                elif key == "eof":
+                    raise RuntimeError("Setup cancelled.")
+                elif key in ("esc", "q") and allow_back:
+                    return count - 1
+                elif count <= 9 and len(key) == 1 and "1" <= key <= str(count):
+                    return int(key) - 1
+        except KeyboardInterrupt as exc:
+            raise RuntimeError("Setup cancelled.") from exc
+        finally:
+            sys.stdout.write("\x1b[?25h")
+            sys.stdout.flush()
+            termios.tcsetattr(fd, termios.TCSADRAIN, old_attrs)
+
+    # Non-TTY / piped fallback: plain numbered menu.
+    print(f"=== {title} ===")
+    if subtitle:
+        print(subtitle)
+    for i, opt in enumerate(options, start=1):
+        print(f"  {i}) {opt}")
+
+    while True:
+        try:
+            raw = input(f"Select [1-{count}]: ").strip()
+        except (EOFError, KeyboardInterrupt) as exc:
+            raise RuntimeError("Setup cancelled.") from exc
+
+        try:
+            choice = int(raw)
+        except ValueError:
+            print(f"Invalid choice '{raw}'. Please enter a number between 1 and {count}.")
+            continue
+
+        if 1 <= choice <= count:
+            return choice - 1
+        print(f"Invalid choice '{raw}'. Please enter a number between 1 and {count}.")
 
 
 def pick_best_mode(modes: list[OutputMode]) -> Optional[OutputMode]:
@@ -175,7 +347,6 @@ def probe_drm_sysfs() -> list[OutputInfo]:
             continue
 
         conn_dir = Path(status_path).parent
-        # Strip leading "cardN-" prefix to match compositor connector names (e.g. DP-1, HDMI-A-1)
         raw_name = conn_dir.name
         parts = raw_name.split("-", 1)
         name = parts[1] if len(parts) == 2 else raw_name
@@ -194,7 +365,6 @@ def probe_drm_sysfs() -> list[OutputInfo]:
             if m:
                 w, h = int(m.group(1)), int(m.group(2))
                 if w > 0 and h > 0:
-                    # DRM sysfs lists the preferred mode first when available.
                     first_mode = OutputMode(width=w, height=h, refresh=60.0, preferred=True)
                     break
         if first_mode is not None:
@@ -204,29 +374,71 @@ def probe_drm_sysfs() -> list[OutputInfo]:
 
 
 def prompt_primary_index(outputs: list[OutputInfo]) -> int:
-    """Display a numbered list of detected monitors and prompt for the primary index."""
-    print("Detected monitors:")
-    for idx, o in enumerate(outputs, start=1):
+    """Display detected monitors and let the user choose the primary one."""
+    labels = []
+    for o in outputs:
         refresh = format_refresh_xml(o.mode.refresh)
         pref_tag = " (preferred)" if o.mode.preferred else ""
-        print(f"  {idx}) {o.name} — {o.mode.width}x{o.mode.height}@{refresh}Hz{pref_tag}")
+        labels.append(f"{o.name} — {o.mode.width}x{o.mode.height}@{refresh}Hz{pref_tag}")
+    return run_cli_menu("Primary Monitor", labels)
 
-    count = len(outputs)
+
+def prompt_keyboard_layouts() -> list[LayoutChoice]:
+    """Archinstall-style interactive keyboard layout selector (1..4 layouts)."""
+    selected: list[LayoutChoice] = [LAYOUT_CATALOG[0]]  # Start with English (US)
+
     while True:
-        try:
-            raw = input(f"Select primary monitor [1-{count}]: ").strip()
-        except (EOFError, KeyboardInterrupt) as exc:
-            raise RuntimeError("Primary monitor selection cancelled.") from exc
+        summary = ", ".join(
+            f"{i}. {lay.name} [{lay.code}]" for i, lay in enumerate(selected, start=1)
+        )
+        subtitle = f"Selected ({len(selected)}/{MAX_LAYOUTS}): {summary}"
+        action = run_cli_menu(
+            "Keyboard Layouts",
+            ["+ Add layout", "- Remove layout", "Done (continue)"],
+            subtitle=subtitle,
+        )
 
-        try:
-            choice = int(raw)
-        except ValueError:
-            print(f"Invalid choice '{raw}'. Please enter a number between 1 and {count}.")
-            continue
+        if action == 0:  # + Add layout
+            if len(selected) >= MAX_LAYOUTS:
+                print(f"Maximum of {MAX_LAYOUTS} layouts reached.")
+                continue
+            selected_codes = {lay.code for lay in selected}
+            available = [lay for lay in LAYOUT_CATALOG if lay.code not in selected_codes]
+            if not available:
+                print("All built-in layouts are already selected.")
+                continue
+            add_opts = [f"{lay.name} [{lay.code}]" for lay in available] + ["<- Back"]
+            picked = run_cli_menu(
+                "Add Keyboard Layout",
+                add_opts,
+                subtitle=f"Currently selected: {len(selected)}/{MAX_LAYOUTS}",
+                allow_back=True,
+            )
+            if picked < len(available):
+                selected.append(available[picked])
 
-        if 1 <= choice <= count:
-            return choice - 1
-        print(f"Invalid choice '{raw}'. Please enter a number between 1 and {count}.")
+        elif action == 1:  # - Remove layout
+            if len(selected) <= 1:
+                print("At least one layout is required.")
+                continue
+            rem_opts = [f"{lay.name} [{lay.code}]" for lay in selected] + ["<- Back"]
+            picked = run_cli_menu(
+                "Remove Keyboard Layout",
+                rem_opts,
+                allow_back=True,
+            )
+            if picked < len(selected):
+                selected.pop(picked)
+
+        else:  # Done
+            return selected
+
+
+def prompt_switch_shortcut() -> Optional[str]:
+    """Let the user pick a layout switch shortcut or defer configuration."""
+    labels = [label for label, _ in SWITCH_PRESETS]
+    picked = run_cli_menu("Layout Switch Shortcut", labels)
+    return SWITCH_PRESETS[picked][1]
 
 
 def apply_primary_and_layout(outputs: list[OutputInfo], primary_idx: int) -> list[OutputInfo]:
@@ -281,6 +493,41 @@ def render_outputs_xml(outputs: list[OutputInfo]) -> str:
     return "\n".join(lines)
 
 
+def render_layouts_xml(layouts: list[LayoutChoice]) -> str:
+    lines = ["    <layouts>"]
+    for lay in layouts:
+        lines.append(
+            f"      <layout code={quoteattr(lay.code)} short={quoteattr(lay.short)}"
+            f" name={quoteattr(lay.name)} />"
+        )
+    lines.append("    </layouts>")
+    return "\n".join(lines)
+
+
+def render_layout_switch_xml(switch_key: Optional[str]) -> str:
+    if switch_key == "A-Shift":
+        return (
+            '    <keybind key="A-Shift">\n'
+            '      <action name="NextLayout" />\n'
+            "    </keybind>"
+        )
+    if switch_key is not None:
+        return (
+            '    <keybind key="A-Shift">\n'
+            '      <action name="None" />\n'
+            "    </keybind>\n"
+            f"    <keybind key={quoteattr(switch_key)}>\n"
+            '      <action name="NextLayout" />\n'
+            "    </keybind>"
+        )
+    return (
+        '    <keybind key="A-Shift">\n'
+        '      <action name="None" />\n'
+        "    </keybind>\n"
+        '    <!-- Layout switch shortcut: configure later, e.g. <keybind key="A-Shift"><action name="NextLayout" /></keybind> -->'
+    )
+
+
 def has_configured_outputs(xml_text: str) -> bool:
     """Return True if xml_text has a non-commented <outputs> block containing <output ...>."""
     no_comments = re.sub(r"<!--.*?-->", "", xml_text, flags=re.DOTALL)
@@ -292,7 +539,6 @@ def has_configured_outputs(xml_text: str) -> bool:
 
 def replace_or_insert_outputs(xml_text: str, outputs_block: str) -> str:
     """Replace an active <outputs>...</outputs> block or insert one cleanly into rc.xml."""
-    # Split out XML comments so commented example blocks are left untouched.
     comment_pattern = re.compile(r"(<!--.*?-->)", flags=re.DOTALL)
     parts = comment_pattern.split(xml_text)
 
@@ -313,7 +559,6 @@ def replace_or_insert_outputs(xml_text: str, outputs_block: str) -> str:
     if replaced:
         return "".join(parts)
 
-    # Insert before <keyboard> if present outside comments.
     for idx in range(0, len(parts), 2):
         m = re.search(r"^([ \t]*)<keyboard\b", parts[idx], flags=re.MULTILINE)
         if m:
@@ -321,13 +566,120 @@ def replace_or_insert_outputs(xml_text: str, outputs_block: str) -> str:
             parts[idx] = parts[idx][:pos] + outputs_block + "\n\n" + parts[idx][pos:]
             return "".join(parts)
 
-    # Fallback: insert before closing </gefach_config>.
     for idx in range(len(parts) - 1 - (len(parts) % 2 == 0), -1, -2):
         m = re.search(r"</gefach_config>", parts[idx])
         if m:
             pos = m.start()
             prefix = "" if pos == 0 or parts[idx][pos - 1] == "\n" else "\n"
             parts[idx] = parts[idx][:pos] + prefix + outputs_block + "\n" + parts[idx][pos:]
+            return "".join(parts)
+
+    raise ValueError("Could not find <keyboard> or </gefach_config> in rc.xml")
+
+
+def _strip_existing_layout_switch_binds(keyboard_inner: str) -> str:
+    """Remove prior NextLayout keybinds, A-Shift None overrides, and configure-later comments."""
+    # Remove the wizard's configure-later comment if present.
+    cleaned = re.sub(
+        r"\n?[ \t]*<!-- Layout switch shortcut: configure later.*?-->",
+        "",
+        keyboard_inner,
+        flags=re.DOTALL,
+    )
+
+    comment_pattern = re.compile(r"(<!--.*?-->)", flags=re.DOTALL)
+    parts = comment_pattern.split(cleaned)
+
+    keybind_re = re.compile(
+        r"\n?[ \t]*<keybind\b([^>]*)>(.*?)</keybind>",
+        flags=re.DOTALL,
+    )
+
+    def maybe_drop(match: re.Match[str]) -> str:
+        attrs = match.group(1)
+        body = match.group(2)
+        if re.search(r'<action\b[^>]*\bname="NextLayout"', body):
+            return ""
+        if (
+            re.search(r'\bkey="A-Shift"', attrs)
+            and re.search(r'<action\b[^>]*\bname="None"', body)
+        ):
+            return ""
+        return match.group(0)
+
+    for idx in range(0, len(parts), 2):
+        parts[idx] = keybind_re.sub(maybe_drop, parts[idx])
+
+    return "".join(parts)
+
+
+def replace_or_insert_keyboard_layouts_and_switch(
+    xml_text: str,
+    layouts: list[LayoutChoice],
+    switch_key: Optional[str],
+) -> str:
+    """Update <layouts> and layout-switch <keybind> inside <keyboard>, preserving other binds."""
+    layouts_block = render_layouts_xml(layouts)
+    switch_block = render_layout_switch_xml(switch_key)
+
+    comment_pattern = re.compile(r"(<!--.*?-->)", flags=re.DOTALL)
+    parts = comment_pattern.split(xml_text)
+
+    kb_re = re.compile(r"(<keyboard\b[^>]*>)(.*?)(</keyboard>)", flags=re.DOTALL)
+    for idx in range(0, len(parts), 2):
+        m = kb_re.search(parts[idx])
+        if not m:
+            continue
+
+        open_tag, inner, close_tag = m.group(1), m.group(2), m.group(3)
+        inner = _strip_existing_layout_switch_binds(inner)
+
+        # Replace existing <layouts>...</layouts> or <layouts>...</layouts> shorthand outside comments.
+        inner_parts = comment_pattern.split(inner)
+        replaced_layouts = False
+        for j in range(0, len(inner_parts), 2):
+            new_sub, n = re.subn(
+                r"[ \t]*<layouts\b[^>]*>.*?</layouts>",
+                f"{layouts_block}\n{switch_block}",
+                inner_parts[j],
+                count=1,
+                flags=re.DOTALL,
+            )
+            if n:
+                inner_parts[j] = new_sub
+                replaced_layouts = True
+                break
+
+        inner = "".join(inner_parts)
+        if not replaced_layouts:
+            # Insert after <default /> if present, else right after <keyboard>.
+            dm = re.search(r"([ \t]*<default\s*/>[ \t]*\n?)", inner)
+            insert = f"{layouts_block}\n{switch_block}\n"
+            if dm:
+                inner = inner[: dm.end()] + insert + inner[dm.end() :]
+            else:
+                inner = "\n" + insert + inner.lstrip("\n")
+
+        # Collapse accidental triple blank lines inside <keyboard>.
+        inner = re.sub(r"\n{3,}", "\n\n", inner)
+        new_kb = f"{open_tag}{inner}{close_tag}"
+        parts[idx] = parts[idx][: m.start()] + new_kb + parts[idx][m.end() :]
+        return "".join(parts)
+
+    # No <keyboard> section yet — insert before </gefach_config>.
+    kb_block = (
+        "  <keyboard>\n"
+        "    <default />\n"
+        f"{layouts_block}\n"
+        f"{switch_block}\n"
+        "  </keyboard>\n"
+    )
+    for idx in range(len(parts) - 1 - (len(parts) % 2 == 0), -1, -2):
+        m = re.search(r"</gefach_config>", parts[idx])
+        if m:
+            pos = m.start()
+            prefix = "" if pos == 0 or parts[idx][pos - 1] == "\n" else "\n"
+            parts[idx] = parts[idx][:pos] + prefix + kb_block + parts[idx][pos:]
             return "".join(parts)
 
     raise ValueError("Could not find <keyboard> or </gefach_config> in rc.xml")
@@ -340,15 +692,15 @@ def default_rc_xml_path() -> Path:
     return Path.home() / ".config" / "gefach" / "rc.xml"
 
 
-def minimal_rc_xml(outputs_block: str) -> str:
-    return f"<gefach_config>\n{outputs_block}\n</gefach_config>\n"
+def minimal_rc_xml() -> str:
+    return "<gefach_config>\n</gefach_config>\n"
 
 
 def probe_outputs(
     wlr_randr_json_file: Optional[str],
     allow_drm_fallback: bool,
 ) -> tuple[list[OutputInfo], str]:
-    """Return (outputs, source_name) where source_name is 'wlr-randr-json', 'wlr-randr', 'file', 'drm', or 'none'."""
+    """Return (outputs, source_name)."""
     if wlr_randr_json_file:
         raw = Path(wlr_randr_json_file).read_text(encoding="utf-8")
         return parse_wlr_randr_json(raw), "file"
@@ -366,7 +718,10 @@ def probe_outputs(
                 if parsed:
                     return parsed, "wlr-randr-json"
             except (ValueError, json.JSONDecodeError) as exc:
-                print(f"gefach-auto-outputs: failed to parse wlr-randr --json: {exc}", file=sys.stderr)
+                print(
+                    f"gefach-auto-outputs: failed to parse wlr-randr --json: {exc}",
+                    file=sys.stderr,
+                )
 
         res = subprocess.run(
             ["wlr-randr"],
@@ -411,7 +766,7 @@ def build_wlr_randr_command(outputs: list[OutputInfo]) -> list[str]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Auto-detect preferred monitor resolutions via wlr-randr and interactively select the primary output."
+        description="Interactive Gefach setup wizard: monitors (wlr-randr), keyboard layouts, and switch shortcut."
     )
     apply_group = parser.add_mutually_exclusive_group()
     apply_group.add_argument(
@@ -433,7 +788,7 @@ def main() -> int:
         dest="write_config",
         default=None,
         metavar="PATH",
-        help="Write <outputs> block to the specified rc.xml (default: ~/.config/gefach/rc.xml).",
+        help="Write configuration to the specified rc.xml (default: ~/.config/gefach/rc.xml).",
     )
     cfg_group.add_argument(
         "--no-write-config",
@@ -441,10 +796,26 @@ def main() -> int:
         action="store_true",
         help="Do not modify rc.xml.",
     )
+    mode_group = parser.add_mutually_exclusive_group()
+    mode_group.add_argument(
+        "--outputs-only",
+        action="store_true",
+        help="Configure only monitors (skip keyboard layout and shortcut menus).",
+    )
+    mode_group.add_argument(
+        "--keyboard-only",
+        action="store_true",
+        help="Configure only keyboard layouts and switch shortcut (skip monitor probing).",
+    )
     parser.add_argument(
         "--if-unconfigured",
         action="store_true",
-        help="Exit without changes if rc.xml already contains an active <outputs>/<output> entry.",
+        help="Skip monitor setup if rc.xml already has an active <outputs>/<output> entry.",
+    )
+    parser.add_argument(
+        "--skip-if-exists",
+        action="store_true",
+        help="Exit without changes if rc.xml already exists.",
     )
     parser.add_argument(
         "--allow-drm-fallback",
@@ -454,7 +825,7 @@ def main() -> int:
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="Print detected XML and wlr-randr command without applying or writing files.",
+        help="Print generated XML and wlr-randr command without applying or writing files.",
     )
     parser.add_argument(
         "--wlr-randr-json-file",
@@ -468,41 +839,72 @@ def main() -> int:
     if not args.no_write_config:
         rc_path = Path(args.write_config) if args.write_config else default_rc_xml_path()
 
-    if args.if_unconfigured and rc_path is not None and rc_path.is_file():
+    if args.skip_if_exists and rc_path is not None and rc_path.is_file():
+        return 0
+
+    existing_xml = ""
+    if rc_path is not None and rc_path.is_file():
         try:
             existing_xml = rc_path.read_text(encoding="utf-8")
         except OSError:
             existing_xml = ""
-        if has_configured_outputs(existing_xml):
-            return 0
 
-    outputs, source = probe_outputs(args.wlr_randr_json_file, args.allow_drm_fallback)
-    if not outputs:
-        print(
-            "gefach-auto-outputs: no active monitors detected (is a Wayland session or DRM connector available?).",
-            file=sys.stderr,
-        )
+    do_outputs = not args.keyboard_only
+    do_keyboard = not args.outputs_only
+
+    if do_outputs and args.if_unconfigured and has_configured_outputs(existing_xml):
+        do_outputs = False
+
+    if not do_outputs and not do_keyboard:
         return 0
 
+    outputs_xml: Optional[str] = None
+    apply_cmd: Optional[list[str]] = None
+    should_apply = False
+    source = "none"
+
     try:
-        primary_idx = prompt_primary_index(outputs)
+        # Step 1: Monitors
+        if do_outputs:
+            outputs, source = probe_outputs(args.wlr_randr_json_file, args.allow_drm_fallback)
+            if outputs:
+                primary_idx = prompt_primary_index(outputs)
+                apply_primary_and_layout(outputs, primary_idx)
+                outputs_xml = render_outputs_xml(outputs)
+                apply_cmd = build_wlr_randr_command(outputs)
+                should_apply = (
+                    args.apply if args.apply is not None else source in ("wlr-randr-json", "wlr-randr")
+                )
+            else:
+                print(
+                    "gefach-auto-outputs: no active monitors detected (skipping monitor setup).",
+                    file=sys.stderr,
+                )
+
+        # Step 2 & 3: Keyboard layouts + switch shortcut
+        selected_layouts: Optional[list[LayoutChoice]] = None
+        switch_key: Optional[str] = None
+        if do_keyboard:
+            selected_layouts = prompt_keyboard_layouts()
+            switch_key = prompt_switch_shortcut()
     except RuntimeError as exc:
         print(f"gefach-auto-outputs: {exc}", file=sys.stderr)
         return 1
 
-    apply_primary_and_layout(outputs, primary_idx)
-    outputs_xml = render_outputs_xml(outputs)
-    apply_cmd = build_wlr_randr_command(outputs)
-
-    should_apply = args.apply if args.apply is not None else source in ("wlr-randr-json", "wlr-randr")
-
-    if args.dry_run:
-        print(outputs_xml)
-        if should_apply:
-            print("Command:", " ".join(apply_cmd))
+    if outputs_xml is None and selected_layouts is None:
         return 0
 
-    if should_apply and shutil.which("wlr-randr"):
+    if args.dry_run:
+        if outputs_xml is not None:
+            print(outputs_xml)
+            if should_apply and apply_cmd is not None:
+                print("Command:", " ".join(apply_cmd))
+        if selected_layouts is not None:
+            print(render_layouts_xml(selected_layouts))
+            print(render_layout_switch_xml(switch_key))
+        return 0
+
+    if should_apply and apply_cmd is not None and shutil.which("wlr-randr"):
         res = subprocess.run(apply_cmd, capture_output=True, text=True, check=False)
         if res.returncode != 0:
             print(
@@ -512,13 +914,22 @@ def main() -> int:
 
     if rc_path is not None:
         rc_path.parent.mkdir(parents=True, exist_ok=True)
-        if rc_path.is_file():
-            original = rc_path.read_text(encoding="utf-8")
-            updated = replace_or_insert_outputs(original, outputs_xml)
-        else:
-            updated = minimal_rc_xml(outputs_xml)
+        updated = existing_xml if existing_xml else minimal_rc_xml()
+        if outputs_xml is not None:
+            updated = replace_or_insert_outputs(updated, outputs_xml)
+        if selected_layouts is not None:
+            updated = replace_or_insert_keyboard_layouts_and_switch(
+                updated, selected_layouts, switch_key
+            )
         rc_path.write_text(updated, encoding="utf-8")
-        print(f"gefach-auto-outputs: wrote {len(outputs)} output(s) (source={source}) to {rc_path}")
+        parts_msg = []
+        if outputs_xml is not None:
+            parts_msg.append(f"outputs(source={source})")
+        if selected_layouts is not None:
+            codes = ",".join(l.code for l in selected_layouts)
+            sw = switch_key if switch_key is not None else "later"
+            parts_msg.append(f"layouts=[{codes}] switch={sw}")
+        print(f"gefach-auto-outputs: saved {', '.join(parts_msg)} to {rc_path}")
 
     return 0
 

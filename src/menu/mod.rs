@@ -18,10 +18,8 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
+use crate::types::{Fourcc, Logical, PixelBuffer, Point, Rectangle, Size, Transform};
 use roxmltree::{Document, Node};
-use smithay::backend::allocator::Fourcc;
-use smithay::backend::renderer::element::memory::MemoryRenderBuffer;
-use smithay::utils::{Logical, Point, Rectangle, Size};
 use tiny_skia::Pixmap;
 use tracing::{debug, warn};
 
@@ -220,7 +218,7 @@ pub struct OpenMenu {
     pub selected: Option<usize>,
     pub target_view_id: Option<u64>,
     rows: Vec<LayoutRow>,
-    pub buffer: MemoryRenderBuffer,
+    pub buffer: PixelBuffer,
     pub dirty: bool,
 }
 
@@ -404,7 +402,7 @@ fn render_menu_buffer(
     theme: &Theme,
     font: &FontRenderer,
     font_size: f32,
-) -> MemoryRenderBuffer {
+) -> PixelBuffer {
     let w = size.w.max(1) as u32;
     let h = size.h.max(1) as u32;
     let mut pixmap = Pixmap::new(w, h).expect("menu pixmap allocation");
@@ -515,12 +513,5 @@ fn render_menu_buffer(
     }
 
     let bytes = pixmap_to_argb8888(&pixmap);
-    MemoryRenderBuffer::from_slice(
-        &bytes,
-        Fourcc::Argb8888,
-        (w as i32, h as i32),
-        1,
-        smithay::utils::Transform::Normal,
-        None,
-    )
+    PixelBuffer::from_slice(&bytes, Fourcc::ARGB8888, (w as i32, h as i32), 1, Transform::Normal)
 }

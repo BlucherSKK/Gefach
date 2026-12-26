@@ -34,8 +34,9 @@ Usage: ./install.sh [OPTIONS]
 
 Options:
   --user-only        Install into ~/.local (unless PREFIX is set) and skip /etc/xdg/gefach
-  --force-config     Overwrite existing ~/.config/gefach/{rc.xml,menu.xml,themerc-override}
-  --no-auto-outputs  Skip running gefach-auto-outputs after installation
+  --force-config     Overwrite existing ~/.config/gefach/{rc.xml,menu.xml,themerc-override} and re-run setup wizard
+  --no-auto-outputs  Skip running interactive gefach-auto-outputs setup wizard
+  --no-setup         Alias for --no-auto-outputs
   -h, --help         Show this help message
 
 Environment variables:
@@ -54,7 +55,7 @@ while [[ $# -gt 0 ]]; do
       FORCE_CONFIG=1
       shift
       ;;
-    --no-auto-outputs)
+    --no-auto-outputs|--no-setup)
       NO_AUTO_OUTPUTS=1
       shift
       ;;
@@ -174,6 +175,14 @@ install -Dm644 "${CFG_RC}" "${PREFIX}/share/doc/gefach/examples/rc.xml"
 install -Dm644 "${CFG_MENU}" "${PREFIX}/share/doc/gefach/examples/menu.xml"
 install -Dm644 "${CFG_THEME}" "${PREFIX}/share/doc/gefach/examples/themerc"
 
+# Ensure Display Managers (sddm, gdm, greetd, ly) discover Gefach automatically on system installs.
+if [[ "${USER_ONLY}" -eq 0 && -z "${EXPLICIT_PREFIX}" && "${EUID}" -eq 0 ]]; then
+  if [[ "${PREFIX}/share/wayland-sessions/gefach.desktop" != "/usr/share/wayland-sessions/gefach.desktop" ]]; then
+    install -Dm644 "${DATA_DESKTOP}" "/usr/share/wayland-sessions/gefach.desktop"
+    echo "  Registered Wayland session: /usr/share/wayland-sessions/gefach.desktop"
+  fi
+fi
+
 # Install system-wide fallback defaults unless --user-only is specified.
 if [[ "${USER_ONLY}" -eq 0 ]]; then
   SYS_CFG_DIR="${SYSCONFDIR}/xdg/gefach"
@@ -188,43 +197,52 @@ if [[ "${USER_ONLY}" -eq 0 ]]; then
   done
 fi
 
-# Seed invoking user's ~/.config/gefach out of the box without overwriting existing edits.
+# Resolve invoking user's config directory.
 if [[ -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]]; then
   USER_CFG_DIR="${TARGET_HOME}/.config/gefach"
 else
   USER_CFG_DIR="${XDG_CONFIG_HOME:-${TARGET_HOME}/.config}/gefach"
 fi
-install -d -m755 "${USER_CFG_DIR}"
-for pair in "rc.xml:${CFG_RC}" "menu.xml:${CFG_MENU}" "themerc-override:${CFG_THEME}"; do
-  name="${pair%%:*}"
-  src="${pair#*:}"
-  dest="${USER_CFG_DIR}/${name}"
-  if [[ ! -f "${dest}" || "${FORCE_CONFIG}" -eq 1 ]]; then
-    install -Dm644 "${src}" "${dest}"
-    echo "  Installed user default: ${dest}"
-  else
-    echo "  Keeping existing user config: ${dest}"
-  fi
-done
 
-if [[ "${EUID}" -eq 0 && -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]]; then
-  chown -R "${TARGET_USER}:${TARGET_GROUP}" "${USER_CFG_DIR}"
+# Check BEFORE copying defaults whether user already has any Gefach config (upgrade detection).
+HAD_EXISTING_CONFIG=0
+if [[ -f "${USER_CFG_DIR}/rc.xml" || -f "${USER_CFG_DIR}/menu.xml" || -f "${USER_CFG_DIR}/themerc-override" ]]; then
+  HAD_EXISTING_CONFIG=1
 fi
 
-# Auto-detect monitor preferred modes via wlr-randr (or DRM sysfs fallback) and
-# interactively prompt the user to pick the primary monitor by number.
-if [[ "${NO_AUTO_OUTPUTS}" -eq 0 ]]; then
-  AUTO_ARGS=(--if-unconfigured --allow-drm-fallback --write-config "${USER_CFG_DIR}/rc.xml")
+if [[ "${HAD_EXISTING_CONFIG}" -eq 1 && "${FORCE_CONFIG}" -eq 0 ]]; then
+  echo "Existing user config detected in ${USER_CFG_DIR} — skipping config auto-generation (upgrade mode)."
+  echo "Use --force-config if you want to overwrite defaults and re-run the setup wizard."
+else
+  install -d -m755 "${USER_CFG_DIR}"
+  for pair in "rc.xml:${CFG_RC}" "menu.xml:${CFG_MENU}" "themerc-override:${CFG_THEME}"; do
+    name="${pair%%:*}"
+    src="${pair#*:}"
+    dest="${USER_CFG_DIR}/${name}"
+    if [[ ! -f "${dest}" || "${FORCE_CONFIG}" -eq 1 ]]; then
+      install -Dm644 "${src}" "${dest}"
+      echo "  Installed user default: ${dest}"
+    fi
+  done
+
   if [[ "${EUID}" -eq 0 && -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]]; then
-    if command -v sudo >/dev/null 2>&1; then
-      sudo -u "${TARGET_USER}" --preserve-env=WAYLAND_DISPLAY,XDG_RUNTIME_DIR \
+    chown -R "${TARGET_USER}:${TARGET_GROUP}" "${USER_CFG_DIR}"
+  fi
+
+  # Interactive first-time setup wizard: primary monitor + keyboard layouts + switch shortcut.
+  if [[ "${NO_AUTO_OUTPUTS}" -eq 0 ]]; then
+    AUTO_ARGS=(--allow-drm-fallback --write-config "${USER_CFG_DIR}/rc.xml")
+    if [[ "${EUID}" -eq 0 && -n "${SUDO_USER:-}" && "${SUDO_USER}" != "root" ]]; then
+      if command -v sudo >/dev/null 2>&1; then
+        sudo -u "${TARGET_USER}" --preserve-env=WAYLAND_DISPLAY,XDG_RUNTIME_DIR \
+          "${PREFIX}/bin/gefach-auto-outputs" "${AUTO_ARGS[@]}" || true
+      else
         "${PREFIX}/bin/gefach-auto-outputs" "${AUTO_ARGS[@]}" || true
+        chown "${TARGET_USER}:${TARGET_GROUP}" "${USER_CFG_DIR}/rc.xml"
+      fi
     else
       "${PREFIX}/bin/gefach-auto-outputs" "${AUTO_ARGS[@]}" || true
-      chown "${TARGET_USER}:${TARGET_GROUP}" "${USER_CFG_DIR}/rc.xml"
     fi
-  else
-    "${PREFIX}/bin/gefach-auto-outputs" "${AUTO_ARGS[@]}" || true
   fi
 fi
 

@@ -12,7 +12,9 @@
 //
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
-//! Pure-Rust Wayland stacking compositor `Gefach` powered by Smithay 0.7.1.
+//! Pure-Rust Wayland stacking compositor `Gefach`.
+
+extern crate xkbcommon;
 
 pub mod actions;
 pub mod backend;
@@ -26,5 +28,7 @@ pub mod protocols;
 pub mod render;
 pub mod state;
 pub mod theme;
+pub mod types;
 pub mod view;
+pub mod wayland;
 pub mod workspace;

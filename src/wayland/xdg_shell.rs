@@ -1,0 +1,869 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 BlucherSKK <rus.bondarenko2007@gmail.com>
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, version 3 of the License.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+//! Direct `xdg_shell`, `xdg_decoration`, `org_kde_kwin_server_decoration`,
+//! `xdg_activation_v1`, and `ext_foreign_toplevel_list_v1` implementation.
+
+use std::sync::{Arc, Mutex};
+
+use wayland_protocols::ext::foreign_toplevel_list::v1::server::{
+    ext_foreign_toplevel_handle_v1::{self, ExtForeignToplevelHandleV1},
+    ext_foreign_toplevel_list_v1::{self, ExtForeignToplevelListV1},
+};
+use wayland_protocols::xdg::activation::v1::server::{
+    xdg_activation_token_v1::{self, XdgActivationTokenV1},
+    xdg_activation_v1::{self, XdgActivationV1},
+};
+use wayland_protocols::xdg::decoration::zv1::server::{
+    zxdg_decoration_manager_v1::{self, ZxdgDecorationManagerV1},
+    zxdg_toplevel_decoration_v1::{self, Mode as XdgDecoMode, ZxdgToplevelDecorationV1},
+};
+use wayland_protocols::xdg::shell::server::{
+    xdg_popup::{self, XdgPopup},
+    xdg_positioner::{self, XdgPositioner},
+    xdg_surface::{self, XdgSurface},
+    xdg_toplevel::{self, State as XdgState, XdgToplevel},
+    xdg_wm_base::{self, XdgWmBase},
+};
+use wayland_protocols_misc::server_decoration::server::{
+    org_kde_kwin_server_decoration::{self, Mode as KdeMode, OrgKdeKwinServerDecoration},
+    org_kde_kwin_server_decoration_manager::{self, OrgKdeKwinServerDecorationManager},
+};
+use wayland_server::backend::GlobalId;
+use wayland_server::protocol::wl_surface::WlSurface;
+use wayland_server::{
+    Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource, WEnum,
+};
+
+use crate::state::GefachState;
+use crate::types::{Logical, Point, Rectangle, Size, next_serial};
+use crate::wayland::compositor::{
+    SurfaceData, SurfaceRole, send_surface_frame_callbacks, surface_hit_test,
+};
+use crate::wayland::output::OutputHandle;
+
+#[derive(Debug, Clone, Default)]
+pub struct PositionerState {
+    pub size: (i32, i32),
+    pub anchor_rect: (i32, i32, i32, i32),
+    pub offset: (i32, i32),
+}
+
+impl PositionerState {
+    pub fn get_geometry(&self) -> Rectangle<i32, Logical> {
+        let x = self.anchor_rect.0 + self.offset.0;
+        let y = self.anchor_rect.1 + self.anchor_rect.3 + self.offset.1;
+        Rectangle::new(Point::new(x, y), Size::new(self.size.0.max(1), self.size.1.max(1)))
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct XdgSurfaceData {
+    pub wl_surface: Option<WlSurface>,
+    pub geometry: Option<Rectangle<i32, Logical>>,
+    pub xdg_surface: Option<XdgSurface>,
+}
+
+#[derive(Debug, Default)]
+pub struct ToplevelInner {
+    pub wl_surface: Option<WlSurface>,
+    pub xdg_surface: Option<XdgSurface>,
+    pub xdg_toplevel: Option<XdgToplevel>,
+    pub decoration: Option<ZxdgToplevelDecorationV1>,
+    pub title: String,
+    pub app_id: String,
+    pub pending_size: Option<(i32, i32)>,
+    pub maximized: bool,
+    pub fullscreen: bool,
+    pub activated: bool,
+    pub resizing: bool,
+    pub decoration_mode: Option<XdgDecoMode>,
+    pub geometry: Option<Rectangle<i32, Logical>>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ToplevelHandle {
+    pub inner: Arc<Mutex<ToplevelInner>>,
+}
+
+impl ToplevelHandle {
+    pub fn wl_surface(&self) -> WlSurface {
+        self.inner.lock().unwrap().wl_surface.clone().expect("toplevel wl_surface")
+    }
+
+    pub fn title(&self) -> String {
+        self.inner.lock().unwrap().title.clone()
+    }
+
+    pub fn app_id(&self) -> String {
+        self.inner.lock().unwrap().app_id.clone()
+    }
+
+    pub fn geometry(&self) -> Rectangle<i32, Logical> {
+        let st = self.inner.lock().unwrap();
+        if let Some(g) = st.geometry {
+            if g.size.w > 0 && g.size.h > 0 {
+                return g;
+            }
+        }
+        let sz = st.wl_surface.as_ref().map(SurfaceData::logical_size).unwrap_or_default();
+        Rectangle::from_size(sz)
+    }
+
+    pub fn set_pending_size(&self, size: Option<(i32, i32)>) {
+        self.inner.lock().unwrap().pending_size = size;
+    }
+
+    pub fn set_activated(&self, activated: bool) {
+        self.inner.lock().unwrap().activated = activated;
+    }
+
+    pub fn set_maximized(&self, maximized: bool) {
+        self.inner.lock().unwrap().maximized = maximized;
+    }
+
+    pub fn set_fullscreen(&self, fullscreen: bool) {
+        self.inner.lock().unwrap().fullscreen = fullscreen;
+    }
+
+    pub fn set_resizing(&self, resizing: bool) {
+        self.inner.lock().unwrap().resizing = resizing;
+    }
+
+    pub fn send_configure(&self) {
+        let st = self.inner.lock().unwrap();
+        let (w, h) = st.pending_size.unwrap_or((0, 0));
+        let mut states: Vec<u8> = Vec::new();
+        let mut push_state = |s: XdgState| {
+            states.extend_from_slice(&(s as u32).to_ne_bytes());
+        };
+        if st.maximized {
+            push_state(XdgState::Maximized);
+        }
+        if st.fullscreen {
+            push_state(XdgState::Fullscreen);
+        }
+        if st.resizing {
+            push_state(XdgState::Resizing);
+        }
+        if st.activated {
+            push_state(XdgState::Activated);
+        }
+        if let Some(ref deco) = st.decoration {
+            if deco.is_alive() {
+                if let Some(mode) = st.decoration_mode {
+                    deco.configure(mode);
+                }
+            }
+        }
+        if let Some(ref tl) = st.xdg_toplevel {
+            if tl.is_alive() {
+                tl.configure(w, h, states);
+            }
+        }
+        if let Some(ref xs) = st.xdg_surface {
+            if xs.is_alive() {
+                xs.configure(next_serial());
+            }
+        }
+    }
+
+    pub fn send_close(&self) {
+        if let Some(ref tl) = self.inner.lock().unwrap().xdg_toplevel {
+            if tl.is_alive() {
+                tl.close();
+            }
+        }
+    }
+
+    pub fn send_frame(&self, time_msec: u32) {
+        let wl = self.wl_surface();
+        send_surface_frame_callbacks(&wl, time_msec);
+    }
+
+    pub fn surface_under(
+        &self,
+        pt: Point<f64, Logical>,
+    ) -> Option<(WlSurface, Point<f64, Logical>)> {
+        let wl = self.wl_surface();
+        surface_hit_test(&wl, pt)
+    }
+
+    pub fn same_surface(&self, wl: &WlSurface) -> bool {
+        self.inner.lock().unwrap().wl_surface.as_ref() == Some(wl)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PopupHandle {
+    pub wl_surface: WlSurface,
+    pub parent: Option<WlSurface>,
+    pub xdg_surface: XdgSurface,
+    pub xdg_popup: XdgPopup,
+    pub geometry: Rectangle<i32, Logical>,
+}
+
+impl PopupHandle {
+    pub fn send_configure(&self) {
+        if self.xdg_popup.is_alive() {
+            self.xdg_popup.configure(
+                self.geometry.loc.x,
+                self.geometry.loc.y,
+                self.geometry.size.w.max(1),
+                self.geometry.size.h.max(1),
+            );
+        }
+        if self.xdg_surface.is_alive() {
+            self.xdg_surface.configure(next_serial());
+        }
+    }
+}
+
+pub struct XdgShellState {
+    _wm_base_global: GlobalId,
+    _xdg_deco_global: GlobalId,
+    _kde_deco_global: GlobalId,
+    _activation_global: GlobalId,
+    _foreign_toplevel_global: GlobalId,
+    pub popups: Vec<PopupHandle>,
+    pub foreign_lists: Vec<ExtForeignToplevelListV1>,
+}
+
+impl XdgShellState {
+    pub fn new(display: &DisplayHandle, server_side_deco: bool) -> Self {
+        let _ = server_side_deco;
+        Self {
+            _wm_base_global: display.create_global::<GefachState, XdgWmBase, ()>(5, ()),
+            _xdg_deco_global: display
+                .create_global::<GefachState, ZxdgDecorationManagerV1, ()>(1, ()),
+            _kde_deco_global: display
+                .create_global::<GefachState, OrgKdeKwinServerDecorationManager, ()>(1, ()),
+            _activation_global: display.create_global::<GefachState, XdgActivationV1, ()>(1, ()),
+            _foreign_toplevel_global: display
+                .create_global::<GefachState, ExtForeignToplevelListV1, ()>(1, ()),
+            popups: Vec::new(),
+            foreign_lists: Vec::new(),
+        }
+    }
+
+    pub fn popups_for_parent(&self, parent: &WlSurface) -> Vec<PopupHandle> {
+        self.popups
+            .iter()
+            .filter(|p| p.parent.as_ref() == Some(parent) && p.wl_surface.is_alive())
+            .cloned()
+            .collect()
+    }
+}
+
+impl GlobalDispatch<XdgWmBase, ()> for GefachState {
+    fn bind(
+        _state: &mut Self,
+        _handle: &DisplayHandle,
+        _client: &Client,
+        resource: New<XdgWmBase>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        data_init.init(resource, ());
+    }
+}
+
+impl Dispatch<XdgWmBase, ()> for GefachState {
+    fn request(
+        _state: &mut Self,
+        _client: &Client,
+        _resource: &XdgWmBase,
+        request: xdg_wm_base::Request,
+        _data: &(),
+        _dhandle: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            xdg_wm_base::Request::CreatePositioner {
+                id,
+            } => {
+                data_init.init(id, Arc::new(Mutex::new(PositionerState::default())));
+            }
+            xdg_wm_base::Request::GetXdgSurface {
+                id,
+                surface,
+            } => {
+                let sd = Arc::new(Mutex::new(XdgSurfaceData {
+                    wl_surface: Some(surface),
+                    geometry: None,
+                    xdg_surface: None,
+                }));
+                let xs = data_init.init(id, sd.clone());
+                sd.lock().unwrap().xdg_surface = Some(xs);
+            }
+            xdg_wm_base::Request::Pong {
+                ..
+            }
+            | xdg_wm_base::Request::Destroy => {}
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<XdgPositioner, Arc<Mutex<PositionerState>>> for GefachState {
+    fn request(
+        _state: &mut Self,
+        _client: &Client,
+        _resource: &XdgPositioner,
+        request: xdg_positioner::Request,
+        data: &Arc<Mutex<PositionerState>>,
+        _dhandle: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        let mut p = data.lock().unwrap();
+        match request {
+            xdg_positioner::Request::SetSize {
+                width,
+                height,
+            } => p.size = (width, height),
+            xdg_positioner::Request::SetAnchorRect {
+                x,
+                y,
+                width,
+                height,
+            } => p.anchor_rect = (x, y, width, height),
+            xdg_positioner::Request::SetOffset {
+                x,
+                y,
+            } => p.offset = (x, y),
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<XdgSurface, Arc<Mutex<XdgSurfaceData>>> for GefachState {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        resource: &XdgSurface,
+        request: xdg_surface::Request,
+        data: &Arc<Mutex<XdgSurfaceData>>,
+        _dhandle: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            xdg_surface::Request::GetToplevel {
+                id,
+            } => {
+                let wl = data.lock().unwrap().wl_surface.clone();
+                if let Some(ref s) = wl {
+                    if let Some(sd) = SurfaceData::of(s) {
+                        sd.inner.lock().unwrap().role = SurfaceRole::XdgToplevel;
+                    }
+                }
+                let ssd_enabled = state.rc.server_side_deco;
+                let handle = ToplevelHandle {
+                    inner: Arc::new(Mutex::new(ToplevelInner {
+                        wl_surface: wl,
+                        xdg_surface: Some(resource.clone()),
+                        xdg_toplevel: None,
+                        decoration: None,
+                        title: String::new(),
+                        app_id: String::new(),
+                        pending_size: None,
+                        maximized: false,
+                        fullscreen: false,
+                        activated: false,
+                        resizing: false,
+                        decoration_mode: Some(if ssd_enabled {
+                            XdgDecoMode::ServerSide
+                        } else {
+                            XdgDecoMode::ClientSide
+                        }),
+                        geometry: data.lock().unwrap().geometry,
+                    })),
+                };
+                let tl = data_init.init(id, handle.clone());
+                handle.inner.lock().unwrap().xdg_toplevel = Some(tl);
+                handle.send_configure();
+                state.register_new_view(handle, ssd_enabled);
+            }
+            xdg_surface::Request::GetPopup {
+                id,
+                parent,
+                positioner,
+            } => {
+                let wl = data.lock().unwrap().wl_surface.clone().expect("popup surface");
+                if let Some(sd) = SurfaceData::of(&wl) {
+                    sd.inner.lock().unwrap().role = SurfaceRole::XdgPopup;
+                }
+                let parent_wl = parent
+                    .and_then(|ps| ps.data::<Arc<Mutex<XdgSurfaceData>>>().cloned())
+                    .and_then(|pd| pd.lock().unwrap().wl_surface.clone());
+                let geo = positioner
+                    .data::<Arc<Mutex<PositionerState>>>()
+                    .map(|p| p.lock().unwrap().get_geometry())
+                    .unwrap_or_else(|| Rectangle::new(Point::new(0, 0), Size::new(100, 100)));
+                let xp = data_init.init(id, wl.clone());
+                let ph = PopupHandle {
+                    wl_surface: wl,
+                    parent: parent_wl,
+                    xdg_surface: resource.clone(),
+                    xdg_popup: xp,
+                    geometry: geo,
+                };
+                ph.send_configure();
+                state.xdg_shell_state.popups.push(ph);
+            }
+            xdg_surface::Request::SetWindowGeometry {
+                x,
+                y,
+                width,
+                height,
+            } => {
+                let rect = Rectangle::new(Point::new(x, y), Size::new(width.max(0), height.max(0)));
+                data.lock().unwrap().geometry = Some(rect);
+                if let Some(ref wl) = data.lock().unwrap().wl_surface {
+                    if let Some(idx) = state.view_index_by_surface(wl) {
+                        state.views[idx].toplevel.inner.lock().unwrap().geometry = Some(rect);
+                    }
+                }
+            }
+            xdg_surface::Request::AckConfigure {
+                ..
+            }
+            | xdg_surface::Request::Destroy => {}
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<XdgToplevel, ToplevelHandle> for GefachState {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        _resource: &XdgToplevel,
+        request: xdg_toplevel::Request,
+        data: &ToplevelHandle,
+        _dhandle: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        let wl = data.wl_surface();
+        match request {
+            xdg_toplevel::Request::SetTitle {
+                title,
+            } => {
+                data.inner.lock().unwrap().title = title;
+                if let Some(idx) = state.view_index_by_surface(&wl) {
+                    state.views[idx].mark_ssd_dirty();
+                }
+            }
+            xdg_toplevel::Request::SetAppId {
+                app_id,
+            } => {
+                data.inner.lock().unwrap().app_id = app_id;
+            }
+            xdg_toplevel::Request::Move {
+                ..
+            } => {
+                if let Some(idx) = state.view_index_by_surface(&wl) {
+                    let id = state.views[idx].id;
+                    state.start_move(id);
+                }
+            }
+            xdg_toplevel::Request::Resize {
+                edges,
+                ..
+            } => {
+                if let Some(idx) = state.view_index_by_surface(&wl) {
+                    let id = state.views[idx].id;
+                    if let WEnum::Value(e) = edges {
+                        state.start_resize(id, GefachState::resize_edge_from_xdg(e));
+                    }
+                }
+            }
+            xdg_toplevel::Request::SetMaximized => {
+                if let Some(idx) = state.view_index_by_surface(&wl) {
+                    let id = state.views[idx].id;
+                    state.set_view_maximized(id, true, true);
+                }
+            }
+            xdg_toplevel::Request::UnsetMaximized => {
+                if let Some(idx) = state.view_index_by_surface(&wl) {
+                    let id = state.views[idx].id;
+                    state.set_view_maximized(id, false, false);
+                }
+            }
+            xdg_toplevel::Request::SetFullscreen {
+                ..
+            } => {
+                if let Some(idx) = state.view_index_by_surface(&wl) {
+                    let id = state.views[idx].id;
+                    state.set_view_fullscreen(id, true);
+                }
+            }
+            xdg_toplevel::Request::UnsetFullscreen => {
+                if let Some(idx) = state.view_index_by_surface(&wl) {
+                    let id = state.views[idx].id;
+                    state.set_view_fullscreen(id, false);
+                }
+            }
+            xdg_toplevel::Request::SetMinimized => {
+                if let Some(idx) = state.view_index_by_surface(&wl) {
+                    let id = state.views[idx].id;
+                    state.execute_action(&crate::actions::Action::Iconify, Some(id));
+                }
+            }
+            xdg_toplevel::Request::ShowWindowMenu {
+                ..
+            } => {
+                if let Some(idx) = state.view_index_by_surface(&wl) {
+                    let id = state.views[idx].id;
+                    state.open_menu_by_id("client-menu", true, Some(id));
+                }
+            }
+            xdg_toplevel::Request::Destroy => {
+                if let Some(idx) = state.view_index_by_surface(&wl) {
+                    let id = state.views[idx].id;
+                    state.views.remove(idx);
+                    if state.active_view_id == Some(id) {
+                        let ws = state.workspaces.current;
+                        let next = state
+                            .views
+                            .iter()
+                            .rev()
+                            .find(|v| v.is_visible_on_workspace(ws, false))
+                            .map(|v| v.id);
+                        state.active_view_id = None;
+                        state.focus_view(next);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<XdgPopup, WlSurface> for GefachState {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        _resource: &XdgPopup,
+        request: xdg_popup::Request,
+        wl: &WlSurface,
+        _dhandle: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            xdg_popup::Request::Reposition {
+                positioner,
+                token,
+            } => {
+                if let Some(p) =
+                    state.xdg_shell_state.popups.iter_mut().find(|p| p.wl_surface == *wl)
+                {
+                    if let Some(pd) = positioner.data::<Arc<Mutex<PositionerState>>>() {
+                        p.geometry = pd.lock().unwrap().get_geometry();
+                    }
+                    p.xdg_popup.repositioned(token);
+                    p.send_configure();
+                }
+            }
+            xdg_popup::Request::Destroy => {
+                state.xdg_shell_state.popups.retain(|p| p.wl_surface != *wl);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl GlobalDispatch<ZxdgDecorationManagerV1, ()> for GefachState {
+    fn bind(
+        _state: &mut Self,
+        _handle: &DisplayHandle,
+        _client: &Client,
+        resource: New<ZxdgDecorationManagerV1>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        data_init.init(resource, ());
+    }
+}
+
+impl Dispatch<ZxdgDecorationManagerV1, ()> for GefachState {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        _resource: &ZxdgDecorationManagerV1,
+        request: zxdg_decoration_manager_v1::Request,
+        _data: &(),
+        _dhandle: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        if let zxdg_decoration_manager_v1::Request::GetToplevelDecoration {
+            id,
+            toplevel,
+        } = request
+        {
+            let Some(handle) = toplevel.data::<ToplevelHandle>().cloned() else {
+                let _ = data_init.init(id, ToplevelHandle::default());
+                return;
+            };
+            let mode = if state.rc.server_side_deco {
+                XdgDecoMode::ServerSide
+            } else {
+                XdgDecoMode::ClientSide
+            };
+            let deco = data_init.init(id, handle.clone());
+            deco.configure(mode);
+            {
+                let mut inner = handle.inner.lock().unwrap();
+                inner.decoration = Some(deco);
+                inner.decoration_mode = Some(mode);
+            }
+            handle.send_configure();
+        }
+    }
+}
+
+impl Dispatch<ZxdgToplevelDecorationV1, ToplevelHandle> for GefachState {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        resource: &ZxdgToplevelDecorationV1,
+        request: zxdg_toplevel_decoration_v1::Request,
+        data: &ToplevelHandle,
+        _dhandle: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            zxdg_toplevel_decoration_v1::Request::SetMode {
+                mode,
+            } => {
+                if let WEnum::Value(m) = mode {
+                    let use_ssd =
+                        !matches!(m, XdgDecoMode::ClientSide) && state.rc.server_side_deco;
+                    let resolved = if use_ssd {
+                        XdgDecoMode::ServerSide
+                    } else {
+                        XdgDecoMode::ClientSide
+                    };
+                    data.inner.lock().unwrap().decoration_mode = Some(resolved);
+                    resource.configure(resolved);
+                    let wl = data.wl_surface();
+                    if let Some(idx) = state.view_index_by_surface(&wl) {
+                        state.views[idx].ssd_enabled = use_ssd;
+                        state.views[idx].mark_ssd_dirty();
+                    }
+                }
+            }
+            zxdg_toplevel_decoration_v1::Request::UnsetMode => {
+                let use_ssd = state.rc.server_side_deco;
+                let resolved = if use_ssd {
+                    XdgDecoMode::ServerSide
+                } else {
+                    XdgDecoMode::ClientSide
+                };
+                data.inner.lock().unwrap().decoration_mode = Some(resolved);
+                resource.configure(resolved);
+                let wl = data.wl_surface();
+                if let Some(idx) = state.view_index_by_surface(&wl) {
+                    state.views[idx].ssd_enabled = use_ssd;
+                    state.views[idx].mark_ssd_dirty();
+                }
+            }
+            zxdg_toplevel_decoration_v1::Request::Destroy => {
+                data.inner.lock().unwrap().decoration = None;
+            }
+            _ => {}
+        }
+    }
+}
+
+impl GlobalDispatch<OrgKdeKwinServerDecorationManager, ()> for GefachState {
+    fn bind(
+        state: &mut Self,
+        _handle: &DisplayHandle,
+        _client: &Client,
+        resource: New<OrgKdeKwinServerDecorationManager>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        let mgr = data_init.init(resource, ());
+        mgr.default_mode(if state.rc.server_side_deco {
+            org_kde_kwin_server_decoration_manager::Mode::Server
+        } else {
+            org_kde_kwin_server_decoration_manager::Mode::Client
+        });
+    }
+}
+
+impl Dispatch<OrgKdeKwinServerDecorationManager, ()> for GefachState {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        _resource: &OrgKdeKwinServerDecorationManager,
+        request: org_kde_kwin_server_decoration_manager::Request,
+        _data: &(),
+        _dhandle: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        if let org_kde_kwin_server_decoration_manager::Request::Create {
+            id,
+            surface,
+        } = request
+        {
+            let deco = data_init.init(id, surface.clone());
+            deco.mode(if state.rc.server_side_deco {
+                KdeMode::Server
+            } else {
+                KdeMode::Client
+            });
+            if let Some(idx) = state.view_index_by_surface(&surface) {
+                state.views[idx].ssd_enabled = state.rc.server_side_deco;
+                state.views[idx].mark_ssd_dirty();
+            }
+        }
+    }
+}
+
+impl Dispatch<OrgKdeKwinServerDecoration, WlSurface> for GefachState {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        resource: &OrgKdeKwinServerDecoration,
+        request: org_kde_kwin_server_decoration::Request,
+        surface: &WlSurface,
+        _dhandle: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        if let org_kde_kwin_server_decoration::Request::RequestMode {
+            mode,
+        } = request
+        {
+            let use_ssd = matches!(mode, WEnum::Value(KdeMode::Server));
+            resource.mode(if use_ssd {
+                KdeMode::Server
+            } else {
+                KdeMode::Client
+            });
+            if let Some(idx) = state.view_index_by_surface(surface) {
+                state.views[idx].ssd_enabled = use_ssd;
+                state.views[idx].mark_ssd_dirty();
+            }
+        }
+    }
+}
+
+impl GlobalDispatch<XdgActivationV1, ()> for GefachState {
+    fn bind(
+        _state: &mut Self,
+        _handle: &DisplayHandle,
+        _client: &Client,
+        resource: New<XdgActivationV1>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        data_init.init(resource, ());
+    }
+}
+
+impl Dispatch<XdgActivationV1, ()> for GefachState {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        _resource: &XdgActivationV1,
+        request: xdg_activation_v1::Request,
+        _data: &(),
+        _dhandle: &DisplayHandle,
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        match request {
+            xdg_activation_v1::Request::GetActivationToken {
+                id,
+            } => {
+                data_init.init(id, ());
+            }
+            xdg_activation_v1::Request::Activate {
+                surface,
+                ..
+            } => {
+                if let Some(idx) = state.view_index_by_surface(&surface) {
+                    let id = state.views[idx].id;
+                    state.raise_view(id);
+                    state.focus_view(Some(id));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<XdgActivationTokenV1, ()> for GefachState {
+    fn request(
+        _state: &mut Self,
+        _client: &Client,
+        resource: &XdgActivationTokenV1,
+        request: xdg_activation_token_v1::Request,
+        _data: &(),
+        _dhandle: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        if let xdg_activation_token_v1::Request::Commit = request {
+            resource.done(format!("gefach-tok-{}", next_serial()));
+        }
+    }
+}
+
+impl GlobalDispatch<ExtForeignToplevelListV1, ()> for GefachState {
+    fn bind(
+        state: &mut Self,
+        _handle: &DisplayHandle,
+        _client: &Client,
+        resource: New<ExtForeignToplevelListV1>,
+        _global_data: &(),
+        data_init: &mut DataInit<'_, Self>,
+    ) {
+        let list = data_init.init(resource, ());
+        state.xdg_shell_state.foreign_lists.retain(Resource::is_alive);
+        state.xdg_shell_state.foreign_lists.push(list);
+    }
+}
+
+impl Dispatch<ExtForeignToplevelListV1, ()> for GefachState {
+    fn request(
+        state: &mut Self,
+        _client: &Client,
+        resource: &ExtForeignToplevelListV1,
+        request: ext_foreign_toplevel_list_v1::Request,
+        _data: &(),
+        _dhandle: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+        if let ext_foreign_toplevel_list_v1::Request::Stop = request {
+            resource.finished();
+            state.xdg_shell_state.foreign_lists.retain(|r| r != resource && r.is_alive());
+        }
+    }
+}
+
+impl Dispatch<ExtForeignToplevelHandleV1, ()> for GefachState {
+    fn request(
+        _state: &mut Self,
+        _client: &Client,
+        _resource: &ExtForeignToplevelHandleV1,
+        _request: ext_foreign_toplevel_handle_v1::Request,
+        _data: &(),
+        _dhandle: &DisplayHandle,
+        _data_init: &mut DataInit<'_, Self>,
+    ) {
+    }
+}
+
+pub fn _keep_output_import(_: &OutputHandle) {}

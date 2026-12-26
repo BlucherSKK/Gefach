@@ -19,8 +19,9 @@ pub mod wlr_output_mgmt;
 
 use std::time::{Duration, Instant};
 
-use smithay::output::{Mode, Output, PhysicalProperties, Subpixel};
-use smithay::utils::{Logical, Point, Rectangle, Size, Transform};
+use crate::types::{Logical, Point, Rectangle, Size, Subpixel, Transform};
+use crate::wayland::layer_shell::LayerMap;
+use crate::wayland::output::{OutputHandle, OutputMode};
 use wayland_server::DisplayHandle;
 
 use crate::config::RcXml;
@@ -35,9 +36,9 @@ pub struct OutputModeInfo {
 }
 
 impl OutputModeInfo {
-    pub fn to_smithay_mode(self) -> Mode {
-        Mode {
-            size: (self.width, self.height).into(),
+    pub fn to_wl_mode(self) -> OutputMode {
+        OutputMode {
+            size: Size::new(self.width, self.height),
             refresh: self.refresh_mhz,
         }
     }
@@ -52,7 +53,8 @@ pub struct OutputState {
     pub name: String,
     pub description: String,
     pub physical_size: (i32, i32),
-    pub output: Output,
+    pub output: OutputHandle,
+    pub layer_map: LayerMap,
     pub available_modes: Vec<OutputModeInfo>,
     pub current_mode: Option<OutputModeInfo>,
     pub position: Point<i32, Logical>,
@@ -81,31 +83,24 @@ impl OutputState {
         scale: f64,
         primary: bool,
     ) -> Self {
-        let output = Output::new(
+        let output = OutputHandle::new(
             name.clone(),
-            PhysicalProperties {
-                size: physical_size.into(),
-                subpixel,
-                make: "gefach".to_string(),
-                model: description.clone(),
-            },
+            "gefach".to_string(),
+            description.clone(),
+            physical_size,
+            subpixel,
         );
-        output.create_global::<crate::state::GefachState>(display);
+        output.create_global(display);
 
         for mode in &available_modes {
-            output.add_mode(mode.to_smithay_mode());
+            output.add_mode(mode.to_wl_mode());
         }
-        let smithay_mode = initial_mode.to_smithay_mode();
-        output.change_current_state(
-            Some(smithay_mode),
-            Some(transform),
-            Some(smithay::output::Scale::Fractional(scale)),
-            Some(position),
-        );
+        let wl_mode = initial_mode.to_wl_mode();
+        output.change_current_state(Some(wl_mode), Some(transform), Some(scale), Some(position));
         if let Some(pref) = available_modes.iter().find(|m| m.preferred) {
-            output.set_preferred(pref.to_smithay_mode());
+            output.set_preferred(pref.to_wl_mode());
         } else {
-            output.set_preferred(smithay_mode);
+            output.set_preferred(wl_mode);
         }
 
         let logical_size =
@@ -117,6 +112,7 @@ impl OutputState {
             description,
             physical_size,
             output,
+            layer_map: LayerMap::new(),
             available_modes,
             current_mode: Some(initial_mode),
             position,
@@ -139,12 +135,12 @@ impl OutputState {
         Rectangle::new(self.position, sz)
     }
 
-    pub fn apply_state_to_smithay(&mut self) {
+    pub fn apply_state_to_wayland(&mut self) {
         if let Some(mode) = self.current_mode {
             self.output.change_current_state(
-                Some(mode.to_smithay_mode()),
+                Some(mode.to_wl_mode()),
                 Some(self.transform),
-                Some(smithay::output::Scale::Fractional(self.scale)),
+                Some(self.scale),
                 Some(self.position),
             );
         }

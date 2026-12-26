@@ -25,7 +25,9 @@ use std::path::{Path, PathBuf};
 
 use tracing::{info, warn};
 
-pub use keybind::{Keybind, KeybindTrigger, KeysymSpec, Modifiers, modifier_bit_for_keysym};
+pub use keybind::{
+    Keybind, KeybindTrigger, KeysymSpec, Modifiers, ModifiersState, modifier_bit_for_keysym,
+};
 pub use mousebind::{MouseAction, MouseBind, MouseButton, MouseContext};
 pub use rcxml::{
     AdaptiveSyncMode, AutostartEntry, EnvVarConfig, KeyboardLayoutConfig, MarginOverride,
@@ -95,10 +97,13 @@ fn load_default_asset(target_name: &str, example_name: &str, embedded: &str) -> 
     embedded.to_string()
 }
 
-/// Initialize default config files in `dir` when `rc.xml` does not yet exist.
+/// Initialize default config files in `dir` when no user config exists yet.
 /// Never overwrites existing user files. Returns `Ok(true)` if any file was created.
 pub fn seed_default_config_dir(dir: &Path) -> std::io::Result<bool> {
-    if dir.join("rc.xml").exists() {
+    if dir.join("rc.xml").exists()
+        || dir.join("menu.xml").exists()
+        || dir.join("themerc-override").exists()
+    {
         return Ok(false);
     }
     fs::create_dir_all(dir)?;

@@ -1,0 +1,232 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 BlucherSKK <rus.bondarenko2007@gmail.com>
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, version 3 of the License.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+//! Pure-Rust CPU software compositor renderer (zero Pixman) for headless mode & tests.
+
+use wayland_server::Resource;
+use wayland_server::protocol::wl_shm::Format as ShmFormat;
+
+use crate::render::RenderItem;
+use crate::types::Color32F;
+use crate::wayland::compositor::SurfaceData;
+use crate::wayland::shm::{BufferData, with_shm_buffer_contents};
+
+/// Renders `RenderItem` lists into a BGRX/ARGB8888 software framebuffer.
+#[derive(Debug, Default)]
+pub struct SoftwareRenderer {
+    pub width: i32,
+    pub height: i32,
+    pub pixels: Vec<u8>, // little-endian BGRA (B, G, R, A)
+}
+
+impl SoftwareRenderer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn render_items(&mut self, width: i32, height: i32, clear: Color32F, items: &[RenderItem]) {
+        let w = width.max(1);
+        let h = height.max(1);
+        let needed = (w as usize) * (h as usize) * 4;
+        if self.width != w || self.height != h || self.pixels.len() != needed {
+            self.width = w;
+            self.height = h;
+            self.pixels.resize(needed, 0);
+        }
+
+        let cb = (clear.b.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let cg = (clear.g.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let cr = (clear.r.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let ca = (clear.a.clamp(0.0, 1.0) * 255.0).round() as u8;
+        for px in self.pixels.chunks_exact_mut(4) {
+            px[0] = cb;
+            px[1] = cg;
+            px[2] = cr;
+            px[3] = ca;
+        }
+
+        for item in items {
+            match item {
+                RenderItem::Solid {
+                    rect,
+                    color,
+                } => {
+                    self.blend_solid(rect.loc.x, rect.loc.y, rect.size.w, rect.size.h, *color);
+                }
+                RenderItem::Pixel {
+                    buffer,
+                    pos,
+                    ..
+                } => {
+                    self.blit_bgra(
+                        &buffer.bytes,
+                        buffer.width,
+                        buffer.height,
+                        buffer.width * 4,
+                        pos.x,
+                        pos.y,
+                        false,
+                    );
+                }
+                RenderItem::Surface {
+                    surface,
+                    pos,
+                    size,
+                } => {
+                    let Some(sd) = SurfaceData::of(surface) else {
+                        continue;
+                    };
+                    let maybe_buf = sd.inner.lock().unwrap().buffer.clone();
+                    let Some(buf) = maybe_buf else {
+                        continue;
+                    };
+                    match buf.data::<BufferData>() {
+                        Some(BufferData::Shm(_)) => {
+                            let _ = with_shm_buffer_contents(&buf, |bytes, spec| {
+                                let opaque = matches!(
+                                    spec.format,
+                                    ShmFormat::Xrgb8888 | ShmFormat::Xbgr8888
+                                );
+                                self.blit_bgra(
+                                    bytes,
+                                    spec.width,
+                                    spec.height,
+                                    spec.stride,
+                                    pos.x,
+                                    pos.y,
+                                    opaque,
+                                );
+                            });
+                        }
+                        Some(BufferData::SinglePixel {
+                            r,
+                            g,
+                            b,
+                            a,
+                        }) => {
+                            let inv = 1.0 / (u32::MAX as f32);
+                            let af = *a as f32 * inv;
+                            self.blend_solid(
+                                pos.x,
+                                pos.y,
+                                size.w,
+                                size.h,
+                                Color32F::new(
+                                    *r as f32 * inv * af,
+                                    *g as f32 * inv * af,
+                                    *b as f32 * inv * af,
+                                    af,
+                                ),
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    fn blend_solid(&mut self, x: i32, y: i32, w: i32, h: i32, color: Color32F) {
+        let x0 = x.max(0);
+        let y0 = y.max(0);
+        let x1 = (x + w).min(self.width);
+        let y1 = (y + h).min(self.height);
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let sr = (color.r.clamp(0.0, 1.0) * 255.0).round() as u32;
+        let sg = (color.g.clamp(0.0, 1.0) * 255.0).round() as u32;
+        let sb = (color.b.clamp(0.0, 1.0) * 255.0).round() as u32;
+        let sa = (color.a.clamp(0.0, 1.0) * 255.0).round() as u32;
+        let inv_a = 255 - sa;
+        let stride = self.width as usize * 4;
+        for py in y0..y1 {
+            let row = py as usize * stride;
+            for px in x0..x1 {
+                let i = row + px as usize * 4;
+                if sa == 255 {
+                    self.pixels[i] = sb as u8;
+                    self.pixels[i + 1] = sg as u8;
+                    self.pixels[i + 2] = sr as u8;
+                    self.pixels[i + 3] = 255;
+                } else {
+                    self.pixels[i] = (sb + (self.pixels[i] as u32 * inv_a) / 255).min(255) as u8;
+                    self.pixels[i + 1] =
+                        (sg + (self.pixels[i + 1] as u32 * inv_a) / 255).min(255) as u8;
+                    self.pixels[i + 2] =
+                        (sr + (self.pixels[i + 2] as u32 * inv_a) / 255).min(255) as u8;
+                    self.pixels[i + 3] =
+                        (sa + (self.pixels[i + 3] as u32 * inv_a) / 255).min(255) as u8;
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn blit_bgra(
+        &mut self,
+        src: &[u8],
+        sw: i32,
+        sh: i32,
+        src_stride: i32,
+        dx: i32,
+        dy: i32,
+        force_opaque: bool,
+    ) {
+        let x0 = dx.max(0);
+        let y0 = dy.max(0);
+        let x1 = (dx + sw).min(self.width);
+        let y1 = (dy + sh).min(self.height);
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let dst_stride = self.width as usize * 4;
+        for py in y0..y1 {
+            let sy = (py - dy) as usize;
+            let s_row = sy * src_stride as usize;
+            let d_row = py as usize * dst_stride;
+            for px in x0..x1 {
+                let sx = (px - dx) as usize;
+                let si = s_row + sx * 4;
+                if si + 3 >= src.len() {
+                    continue;
+                }
+                let di = d_row + px as usize * 4;
+                let sb = src[si] as u32;
+                let sg = src[si + 1] as u32;
+                let sr = src[si + 2] as u32;
+                let sa = if force_opaque {
+                    255
+                } else {
+                    src[si + 3] as u32
+                };
+                if sa == 255 {
+                    self.pixels[di] = sb as u8;
+                    self.pixels[di + 1] = sg as u8;
+                    self.pixels[di + 2] = sr as u8;
+                    self.pixels[di + 3] = 255;
+                } else if sa > 0 {
+                    let inv_a = 255 - sa;
+                    self.pixels[di] = (sb + (self.pixels[di] as u32 * inv_a) / 255).min(255) as u8;
+                    self.pixels[di + 1] =
+                        (sg + (self.pixels[di + 1] as u32 * inv_a) / 255).min(255) as u8;
+                    self.pixels[di + 2] =
+                        (sr + (self.pixels[di + 2] as u32 * inv_a) / 255).min(255) as u8;
+                    self.pixels[di + 3] =
+                        (sa + (self.pixels[di + 3] as u32 * inv_a) / 255).min(255) as u8;
+                }
+            }
+        }
+    }
+}

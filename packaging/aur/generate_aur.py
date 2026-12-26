@@ -18,7 +18,7 @@
 import argparse
 import os
 
-PKGDESC = "Lightweight pure-Rust Wayland stacking compositor powered by Smithay (zero libxkbcommon)"
+PKGDESC = "Lightweight pure-Rust Wayland stacking compositor (custom DRM/GBM/EGL/GLES2 stack, zero Smithay/libxkbcommon)"
 URL = "https://github.com/BlucherSKK/Gefach"
 LICENSE = "GPL-3.0-only"
 ARCH = ["x86_64"]
@@ -28,7 +28,6 @@ DEPENDS = [
     "libdrm",
     "libinput",
     "mesa",
-    "pixman",
     "python",
     "seatd",
     "systemd-libs",

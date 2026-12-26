@@ -14,9 +14,7 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 //! Server-side window decorations (SSD): geometry, hit-testing, and `tiny-skia` rendering.
 
-use smithay::backend::allocator::Fourcc;
-use smithay::backend::renderer::element::memory::MemoryRenderBuffer;
-use smithay::utils::{Logical, Point, Rectangle, Size, Transform};
+use crate::types::{Fourcc, Logical, PixelBuffer, Point, Rectangle, Size, Transform};
 use tiny_skia::Pixmap;
 
 use crate::config::mousebind::MouseContext;
@@ -302,10 +300,10 @@ pub fn hit_test_ssd(
 
 #[derive(Clone)]
 pub struct CachedSsd {
-    pub titlebar: Option<(MemoryRenderBuffer, Point<i32, Logical>, Size<i32, Logical>)>,
-    pub left_border: Option<(MemoryRenderBuffer, Point<i32, Logical>, Size<i32, Logical>)>,
-    pub right_border: Option<(MemoryRenderBuffer, Point<i32, Logical>, Size<i32, Logical>)>,
-    pub bottom_border: Option<(MemoryRenderBuffer, Point<i32, Logical>, Size<i32, Logical>)>,
+    pub titlebar: Option<(PixelBuffer, Point<i32, Logical>, Size<i32, Logical>)>,
+    pub left_border: Option<(PixelBuffer, Point<i32, Logical>, Size<i32, Logical>)>,
+    pub right_border: Option<(PixelBuffer, Point<i32, Logical>, Size<i32, Logical>)>,
+    pub bottom_border: Option<(PixelBuffer, Point<i32, Logical>, Size<i32, Logical>)>,
 }
 
 /// Render all SSD parts (titlebar + left/right/bottom borders) into cached `MemoryRenderBuffer`s.
@@ -441,13 +439,12 @@ pub fn render_ssd(
         }
 
         let bytes = pixmap_to_argb8888(&pixmap);
-        let buf = MemoryRenderBuffer::from_slice(
+        let buf = PixelBuffer::from_slice(
             &bytes,
-            Fourcc::Argb8888,
+            Fourcc::ARGB8888,
             (outer_w, tb_h),
             1,
             Transform::Normal,
-            None,
         );
         Some((buf, Point::from((-bw, -(bw + th))), Size::from((outer_w, tb_h))))
     } else {
@@ -460,21 +457,19 @@ pub fn render_ssd(
         let mut side_pm = Pixmap::new(bw as u32, side_h as u32).expect("side border pixmap");
         fill_rect(&mut side_pm, 0.0, 0.0, bw as f32, side_h as f32, wt.border_color);
         let side_bytes = pixmap_to_argb8888(&side_pm);
-        let left_buf = MemoryRenderBuffer::from_slice(
+        let left_buf = PixelBuffer::from_slice(
             &side_bytes,
-            Fourcc::Argb8888,
+            Fourcc::ARGB8888,
             (bw, side_h),
             1,
             Transform::Normal,
-            None,
         );
-        let right_buf = MemoryRenderBuffer::from_slice(
+        let right_buf = PixelBuffer::from_slice(
             &side_bytes,
-            Fourcc::Argb8888,
+            Fourcc::ARGB8888,
             (bw, side_h),
             1,
             Transform::Normal,
-            None,
         );
 
         let mut bot_pm = Pixmap::new(outer_w as u32, bw as u32).expect("bottom border pixmap");
@@ -483,13 +478,12 @@ pub fn render_ssd(
             stroke_rect(&mut bot_pm, 0.0, 0.0, outer_w as f32, bw as f32, 1.0, wt.border_color);
         }
         let bot_bytes = pixmap_to_argb8888(&bot_pm);
-        let bot_buf = MemoryRenderBuffer::from_slice(
+        let bot_buf = PixelBuffer::from_slice(
             &bot_bytes,
-            Fourcc::Argb8888,
+            Fourcc::ARGB8888,
             (outer_w, bw),
             1,
             Transform::Normal,
-            None,
         );
 
         (

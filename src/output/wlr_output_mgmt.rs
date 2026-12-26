@@ -18,7 +18,8 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use smithay::utils::Transform;
+use crate::types::Transform;
+use crate::wayland::output::OutputHandle;
 use wayland_protocols_wlr::output_management::v1::server::{
     zwlr_output_configuration_head_v1::{self, ZwlrOutputConfigurationHeadV1},
     zwlr_output_configuration_v1::{self, ZwlrOutputConfigurationV1},
@@ -580,9 +581,8 @@ impl Dispatch<ZwlrOutputPowerManagerV1, ()> for GefachState {
                 id,
                 output,
             } => {
-                let name = smithay::output::Output::from_resource(&output)
-                    .map(|o| o.name())
-                    .unwrap_or_default();
+                let name =
+                    OutputHandle::from_resource(&output).map(|o| o.name()).unwrap_or_default();
                 let power_on = state
                     .outputs
                     .iter()

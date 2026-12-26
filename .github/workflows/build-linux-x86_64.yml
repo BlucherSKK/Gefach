@@ -87,7 +87,7 @@ jobs:
             echo "NOTE: '${VERSION}' is not strict SemVer; keeping Cargo.toml version and overriding binary version via GEFACH_VERSION=${VERSION}."
           fi
 
-      - name: Install Linux build dependencies (no libxkbcommon-dev)
+      - name: Install Linux build dependencies (no libxkbcommon-dev, no libpixman-1-dev)
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
@@ -98,7 +98,6 @@ jobs:
             libgbm-dev \
             libdrm-dev \
             libwayland-dev \
-            libpixman-1-dev \
             libegl-dev \
             libgles-dev \
             libclang-dev
@@ -123,9 +122,10 @@ jobs:
       - name: Build release binaries
         run: cargo build --release --locked --target x86_64-unknown-linux-gnu --bins
 
-      - name: Verify version and zero libxkbcommon linkage
+      - name: Verify version and zero smithay / libxkbcommon / pixman linkage
         run: |
           set -euo pipefail
+          ! grep -qi 'smithay' Cargo.toml
           BIN="target/x86_64-unknown-linux-gnu/release/gefach"
           OUT_VER="$("${BIN}" --version)"
           echo "Binary version: ${OUT_VER}"
@@ -134,8 +134,8 @@ jobs:
           ldd "${BIN}"
           echo "=== ldd gefnag ==="
           ldd target/x86_64-unknown-linux-gnu/release/gefnag
-          ! ldd "${BIN}" | grep -i xkb
-          ! ldd target/x86_64-unknown-linux-gnu/release/gefnag | grep -i xkb
+          ! ldd "${BIN}" | grep -iE 'xkb|pixman'
+          ! ldd target/x86_64-unknown-linux-gnu/release/gefnag | grep -iE 'xkb|pixman'
 
       - name: Package release archive
         run: |

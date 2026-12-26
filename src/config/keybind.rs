@@ -15,10 +15,18 @@
 //! Openbox-compatible keybinding parsing and matching for Gefach.
 
 use bitflags::bitflags;
-use smithay::input::keyboard::xkb::{KEYSYM_CASE_INSENSITIVE, KEYSYM_NO_FLAGS, keysym_from_name};
-use smithay::input::keyboard::{Keysym, ModifiersState, keysyms};
+use xkbcommon::xkb::{KEYSYM_CASE_INSENSITIVE, KEYSYM_NO_FLAGS, Keysym, keysym_from_name, keysyms};
 
 use crate::actions::Action;
+
+/// Lightweight modifier state (replaces `smithay::input::keyboard::ModifiersState`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ModifiersState {
+    pub shift: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub logo: bool,
+}
 
 bitflags! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -33,7 +41,7 @@ bitflags! {
 }
 
 impl Modifiers {
-    pub fn from_smithay(m: ModifiersState) -> Self {
+    pub fn from_state(m: &ModifiersState) -> Self {
         let mut out = Self::empty();
         if m.shift {
             out |= Self::SHIFT;

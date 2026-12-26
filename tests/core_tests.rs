@@ -29,11 +29,11 @@ use gefach::output::layout::{
 };
 use gefach::theme::Theme;
 use gefach::theme::color::Rgba;
+use gefach::types::{Point, Rectangle, Size, Transform};
 use gefach::view::placement::place_window;
 use gefach::view::snap::{SnapEdge, detect_snap_edge, snap_outer_geometry};
 use gefach::view::ssd::SsdMetrics;
-use smithay::input::keyboard::{Keysym, keysyms};
-use smithay::utils::{Point, Rectangle, Size, Transform};
+use xkbcommon::xkb::{self, Keysym, keysyms};
 
 #[test]
 fn parse_rcxml_outputs_three_monitor_setup() {
@@ -258,7 +258,6 @@ fn glob_match_window_rules() {
 
 #[test]
 fn pure_rust_xkb_us_ru_and_xkbcli_validation() {
-    use smithay::input::keyboard::xkb;
     use std::io::Write;
     use std::process::{Command, Stdio};
 
@@ -570,4 +569,144 @@ fn ensure_user_config_creates_defaults_without_overwriting() {
     assert!(!seed_default_config_dir(&cfg_dir).unwrap());
     assert_eq!(std::fs::read_to_string(&rc_path).unwrap(), custom_rc);
     assert_eq!(std::fs::read_to_string(&menu_path).unwrap(), custom_menu);
+
+    // Upgrade protection: even if only menu.xml exists (no rc.xml), do not auto-generate defaults.
+    let upgrade_dir = tmp.path().join("upgrade");
+    std::fs::create_dir_all(&upgrade_dir).unwrap();
+    std::fs::write(upgrade_dir.join("menu.xml"), custom_menu).unwrap();
+    assert!(!seed_default_config_dir(&upgrade_dir).unwrap());
+    assert!(!upgrade_dir.join("rc.xml").exists());
+}
+
+#[test]
+fn pure_rust_xkb_extended_layouts_and_xkbcli() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+    for combo in ["us,ru,de,ua", "fr,es,gb,by", "pl,us"] {
+        let km = xkb::Keymap::new_from_names(
+            &ctx,
+            "",
+            "",
+            combo,
+            "",
+            None,
+            xkb::KEYMAP_COMPILE_NO_FLAGS,
+        )
+        .expect("keymap builds");
+        let text = km.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1);
+        assert!(!text.contains("LockGroup"));
+        if let Ok(status) = Command::new("which").arg("xkbcli").stdout(Stdio::null()).status() {
+            if status.success() {
+                let mut child = Command::new("xkbcli")
+                    .args(["compile-keymap", "--test"])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::piped())
+                    .spawn()
+                    .expect("spawn xkbcli");
+                child.stdin.as_mut().unwrap().write_all(text.as_bytes()).unwrap();
+                let output = child.wait_with_output().unwrap();
+                assert!(
+                    output.status.success(),
+                    "xkbcli rejected {combo}:\n{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+        }
+    }
+
+    // Spot-check German QWERTZ (Y/Z swap + ö) and French AZERTY (A/Q swap)
+    let de_km =
+        xkb::Keymap::new_from_names(&ctx, "", "", "de", "", None, xkb::KEYMAP_COMPILE_NO_FLAGS)
+            .unwrap();
+    let de_st = xkb::State::new(&de_km);
+    assert_eq!(de_st.key_get_one_sym(xkb::Keycode::new(29)).raw(), keysyms::KEY_z);
+    assert_eq!(de_st.key_get_one_sym(xkb::Keycode::new(52)).raw(), keysyms::KEY_y);
+    assert_eq!(de_st.key_get_one_sym(xkb::Keycode::new(47)).raw(), keysyms::KEY_odiaeresis);
+
+    let fr_km =
+        xkb::Keymap::new_from_names(&ctx, "", "", "fr", "", None, xkb::KEYMAP_COMPILE_NO_FLAGS)
+            .unwrap();
+    let fr_st = xkb::State::new(&fr_km);
+    assert_eq!(fr_st.key_get_one_sym(xkb::Keycode::new(24)).raw(), keysyms::KEY_a);
+    assert_eq!(fr_st.key_get_one_sym(xkb::Keycode::new(38)).raw(), keysyms::KEY_q);
+
+    // Spot-check Ukrainian (і on AC02, ї on AD12)
+    let ua_km =
+        xkb::Keymap::new_from_names(&ctx, "", "", "ua", "", None, xkb::KEYMAP_COMPILE_NO_FLAGS)
+            .unwrap();
+    let ua_st = xkb::State::new(&ua_km);
+    assert_eq!(ua_st.key_get_one_sym(xkb::Keycode::new(39)).raw(), keysyms::KEY_Ukrainian_i);
+    assert_eq!(ua_st.key_get_one_sym(xkb::Keycode::new(35)).raw(), keysyms::KEY_Ukrainian_yi);
+}
+
+#[test]
+fn rcxml_custom_switch_and_configure_later() {
+    let custom_xml = r#"
+    <gefach_config>
+      <keyboard>
+        <default />
+        <layouts>
+          <layout code="us" short="US" name="English (US)" />
+          <layout code="de" short="DE" name="German" />
+        </layouts>
+        <keybind key="A-Shift">
+          <action name="None" />
+        </keybind>
+        <keybind key="W-space">
+          <action name="NextLayout" />
+        </keybind>
+      </keyboard>
+    </gefach_config>
+    "#;
+    let mut rc = RcXml::default();
+    rc.merge_xml(custom_xml).unwrap();
+    assert!(!rc.keybinds.iter().any(|k| k.raw_spec == "A-Shift"));
+    assert!(
+        rc.keybinds
+            .iter()
+            .any(|k| k.raw_spec == "W-space" && k.actions == vec![Action::NextLayout])
+    );
+
+    let later_xml = r#"
+    <gefach_config>
+      <keyboard>
+        <default />
+        <keybind key="A-Shift">
+          <action name="None" />
+        </keybind>
+      </keyboard>
+    </gefach_config>
+    "#;
+    let mut rc2 = RcXml::default();
+    rc2.merge_xml(later_xml).unwrap();
+    assert!(!rc2.keybinds.iter().any(|k| k.actions.contains(&Action::NextLayout)));
+}
+
+#[test]
+fn software_renderer_draws_solid_and_pixel_buffer() {
+    use gefach::render::RenderItem;
+    use gefach::render::software::SoftwareRenderer;
+    use gefach::types::{Color32F, Fourcc, PixelBuffer};
+
+    let mut renderer = SoftwareRenderer::new();
+    let px =
+        PixelBuffer::from_slice(&[10, 20, 30, 255], Fourcc::ARGB8888, (1, 1), 1, Transform::Normal);
+    let items = vec![
+        RenderItem::Solid {
+            rect: Rectangle::new(Point::new(2, 2), Size::new(4, 4)),
+            color: Color32F::new(1.0, 0.0, 0.0, 1.0),
+        },
+        RenderItem::Pixel {
+            buffer: px,
+            pos: Point::new(0, 0),
+            size: Size::new(1, 1),
+        },
+    ];
+    renderer.render_items(8, 8, Color32F::new(0.0, 0.0, 0.0, 1.0), &items);
+    assert_eq!(&renderer.pixels[0..4], &[10, 20, 30, 255]);
+    let red_off = (2 * 8 + 2) * 4;
+    assert_eq!(&renderer.pixels[red_off..red_off + 4], &[0, 0, 255, 255]);
 }

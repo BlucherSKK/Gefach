@@ -16,9 +16,7 @@
 
 use std::time::{Duration, Instant};
 
-use smithay::backend::allocator::Fourcc;
-use smithay::backend::renderer::element::memory::MemoryRenderBuffer;
-use smithay::utils::{Size, Transform};
+use crate::types::{Fourcc, Logical, PixelBuffer, Size, Transform};
 use tiny_skia::Pixmap;
 
 use crate::config::RcXml;
@@ -33,7 +31,7 @@ pub struct WorkspaceManager {
     pub last: usize,
     pub show_desktop: bool,
     pub osd_visible_until: Option<Instant>,
-    pub osd_buffer: Option<(MemoryRenderBuffer, Size<i32, smithay::utils::Logical>)>,
+    pub osd_buffer: Option<(PixelBuffer, Size<i32, Logical>)>,
 }
 
 impl WorkspaceManager {
@@ -156,7 +154,7 @@ fn render_workspace_osd(
     theme: &Theme,
     font: &FontRenderer,
     font_size: f32,
-) -> (MemoryRenderBuffer, Size<i32, smithay::utils::Logical>) {
+) -> (PixelBuffer, Size<i32, Logical>) {
     let n = ws.count() as i32;
     let box_w = theme.osd_workspace_box_width;
     let box_h = theme.osd_workspace_box_height;
@@ -214,13 +212,12 @@ fn render_workspace_osd(
     }
 
     let bytes = pixmap_to_argb8888(&pixmap);
-    let buf = MemoryRenderBuffer::from_slice(
+    let buf = PixelBuffer::from_slice(
         &bytes,
-        Fourcc::Argb8888,
+        Fourcc::ARGB8888,
         (w as i32, h as i32),
         1,
         Transform::Normal,
-        None,
     );
     (buf, Size::from((w as i32, h as i32)))
 }

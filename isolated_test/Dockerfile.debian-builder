@@ -15,7 +15,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libgbm-dev \
     libdrm-dev \
     libwayland-dev \
-    libpixman-1-dev \
     libegl-dev \
     libgles-dev \
     libclang-dev \

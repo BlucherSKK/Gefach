@@ -23,7 +23,7 @@ use calloop::generic::Generic;
 use calloop::signals::{Signal, Signals};
 use calloop::{EventLoop, Interest, LoopHandle, Mode, PostAction};
 use clap::Parser;
-use smithay::wayland::socket::ListeningSocketSource;
+use gefach::wayland::socket::ListeningSocketSource;
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 use wayland_server::Display;
@@ -46,7 +46,7 @@ const GEFACH_VERSION: &str = match option_env!("GEFACH_VERSION") {
 #[derive(Parser, Debug)]
 #[command(
     name = "gefach",
-    about = "Gefach — lightweight pure-Rust Wayland stacking compositor (Smithay)",
+    about = "Gefach — lightweight pure-Rust Wayland stacking compositor",
     disable_version_flag = true
 )]
 struct Args {
@@ -241,7 +241,7 @@ fn main() -> Result<()> {
     let args = Args::parse();
 
     if args.version {
-        println!("gefach {GEFACH_VERSION} (rust/smithay-0.7.1, pure-rust-xkb)");
+        println!("gefach {GEFACH_VERSION} (pure-rust-stack, pure-rust-xkb)");
         return Ok(());
     }
     if args.exit {
@@ -270,7 +270,7 @@ fn main() -> Result<()> {
 
     let backend_kind = BackendKind::parse(&args.backend).unwrap_or(BackendKind::Auto).resolve();
     info!(
-        "Starting gefach {GEFACH_VERSION} (rust/smithay, pure-rust-xkb) backend={backend_kind:?}"
+        "Starting gefach {GEFACH_VERSION} (pure-rust-stack, pure-rust-xkb) backend={backend_kind:?}"
     );
 
     let mut display: Display<GefachState> =

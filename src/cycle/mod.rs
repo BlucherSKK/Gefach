@@ -14,9 +14,7 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 //! Alt-Tab window cycling state and classic OSD renderer.
 
-use smithay::backend::allocator::Fourcc;
-use smithay::backend::renderer::element::memory::MemoryRenderBuffer;
-use smithay::utils::{Logical, Size, Transform};
+use crate::types::{Fourcc, Logical, PixelBuffer, Size, Transform};
 use tiny_skia::Pixmap;
 
 use crate::theme::Theme;
@@ -33,7 +31,7 @@ pub struct CycleEntry {
 pub struct CycleState {
     pub entries: Vec<CycleEntry>,
     pub selected: usize,
-    pub osd_buffer: Option<(MemoryRenderBuffer, Size<i32, Logical>)>,
+    pub osd_buffer: Option<(PixelBuffer, Size<i32, Logical>)>,
 }
 
 impl CycleState {
@@ -142,13 +140,12 @@ impl CycleState {
         }
 
         let bytes = pixmap_to_argb8888(&pixmap);
-        let buf = MemoryRenderBuffer::from_slice(
+        let buf = PixelBuffer::from_slice(
             &bytes,
-            Fourcc::Argb8888,
+            Fourcc::ARGB8888,
             (w as i32, h as i32),
             1,
             Transform::Normal,
-            None,
         );
         self.osd_buffer = Some((buf, Size::from((w as i32, h as i32))));
     }

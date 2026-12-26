@@ -18,39 +18,23 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use smithay::desktop::{LayerSurface, PopupManager, Window, layer_map_for_output};
-use smithay::input::keyboard::{KeyboardHandle, Layout, XkbConfig};
-use smithay::input::pointer::{CursorIcon, PointerHandle};
-use smithay::input::{Seat, SeatState};
-use smithay::output::Output;
-use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel::ResizeEdge as XdgResizeEdge;
-use smithay::reexports::wayland_server::DisplayHandle;
-use smithay::reexports::wayland_server::backend::ClientData;
-use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
-use smithay::utils::{Logical, Point, Rectangle, Size};
-use smithay::wayland::compositor::{CompositorClientState, CompositorState};
-use smithay::wayland::cursor_shape::CursorShapeManagerState;
-use smithay::wayland::dmabuf::DmabufState;
-use smithay::wayland::foreign_toplevel_list::ForeignToplevelListState;
-use smithay::wayland::fractional_scale::FractionalScaleManagerState;
-use smithay::wayland::output::OutputManagerState;
-use smithay::wayland::pointer_constraints::PointerConstraintsState;
-use smithay::wayland::relative_pointer::RelativePointerManagerState;
-use smithay::wayland::selection::data_device::DataDeviceState;
-use smithay::wayland::selection::ext_data_control::DataControlState as ExtDataControlState;
-use smithay::wayland::selection::primary_selection::PrimarySelectionState;
-use smithay::wayland::selection::wlr_data_control::DataControlState as WlrDataControlState;
-use smithay::wayland::session_lock::{LockSurface, SessionLockManagerState};
-use smithay::wayland::shell::kde::decoration::KdeDecorationState;
-use smithay::wayland::shell::wlr_layer::{Layer, WlrLayerShellState};
-use smithay::wayland::shell::xdg::XdgShellState;
-use smithay::wayland::shell::xdg::decoration::XdgDecorationState;
-use smithay::wayland::shm::ShmState;
-use smithay::wayland::single_pixel_buffer::SinglePixelBufferState;
-use smithay::wayland::viewporter::ViewporterState;
-use smithay::wayland::xdg_activation::XdgActivationState;
 use tracing::{debug, info};
-use wayland_protocols_misc::server_decoration::server::org_kde_kwin_server_decoration_manager::Mode as KdeDecoMode;
+use wayland_protocols::xdg::shell::server::xdg_toplevel::ResizeEdge as XdgResizeEdge;
+use wayland_protocols_wlr::layer_shell::v1::server::zwlr_layer_shell_v1::Layer;
+use wayland_server::DisplayHandle;
+use wayland_server::backend::ClientData;
+use wayland_server::protocol::wl_surface::WlSurface;
+
+use crate::types::{CursorIcon, Logical, Point, Rectangle, Size, next_serial};
+use crate::wayland::compositor::{CompositorState, SurfaceData};
+use crate::wayland::data_device::DataDeviceState;
+use crate::wayland::dmabuf::DmabufState;
+use crate::wayland::layer_shell::{LayerShellState, LayerSurfaceHandle};
+use crate::wayland::output::{OutputHandle, OutputManagerState};
+use crate::wayland::seat::SeatState;
+use crate::wayland::session_lock::{LockSurfaceHandle, SessionLockState};
+use crate::wayland::shm::ShmState;
+use crate::wayland::xdg_shell::{ToplevelHandle, XdgShellState};
 
 use crate::actions::Action;
 use crate::config::keybind::Modifiers;
@@ -79,16 +63,14 @@ use crate::view::{MaximizeState, StackingLayer, View};
 use crate::workspace::WorkspaceManager;
 
 #[derive(Default)]
-pub struct GefachClientState {
-    pub compositor_state: CompositorClientState,
-}
+pub struct GefachClientState;
 
 impl ClientData for GefachClientState {
-    fn initialized(&self, _client_id: smithay::reexports::wayland_server::backend::ClientId) {}
+    fn initialized(&self, _client_id: wayland_server::backend::ClientId) {}
     fn disconnected(
         &self,
-        _client_id: smithay::reexports::wayland_server::backend::ClientId,
-        _reason: smithay::reexports::wayland_server::backend::DisconnectReason,
+        _client_id: wayland_server::backend::ClientId,
+        _reason: wayland_server::backend::DisconnectReason,
     ) {
     }
 }
@@ -174,45 +156,26 @@ pub struct GefachState {
 
     // Session lock
     pub session_locked: bool,
-    pub lock_surfaces: HashMap<String, LockSurface>,
+    pub lock_surfaces: HashMap<String, LockSurfaceHandle>,
 
     // Backend callbacks (set by DRM backend to trigger VT switch or mode change)
     pub pending_vt_switch: Option<i32>,
     pub pending_reconfigure: bool,
     pub pending_output_reconfig: bool,
 
-    // Pending initial configures / popups
-    pub popups: PopupManager,
-
-    // Wayland protocol states
+    // Wayland protocol states (custom pure-Rust stack)
     pub compositor_state: CompositorState,
     pub xdg_shell_state: XdgShellState,
-    pub layer_shell_state: WlrLayerShellState,
-    pub xdg_decoration_state: XdgDecorationState,
-    pub kde_decoration_state: KdeDecorationState,
+    pub layer_shell_state: LayerShellState,
     pub shm_state: ShmState,
     pub output_manager_state: OutputManagerState,
-    pub seat_state: SeatState<GefachState>,
-    pub seat: Seat<GefachState>,
+    pub seat: SeatState,
     pub data_device_state: DataDeviceState,
-    pub primary_selection_state: PrimarySelectionState,
-    pub wlr_data_control_state: WlrDataControlState,
-    pub ext_data_control_state: ExtDataControlState,
-    pub viewporter_state: ViewporterState,
-    pub fractional_scale_state: FractionalScaleManagerState,
-    pub single_pixel_buffer_state: SinglePixelBufferState,
-    pub xdg_activation_state: XdgActivationState,
-    pub foreign_toplevel_list_state: ForeignToplevelListState,
-    pub session_lock_state: SessionLockManagerState,
-    pub relative_pointer_state: RelativePointerManagerState,
-    pub pointer_constraints_state: PointerConstraintsState,
-    pub cursor_shape_state: CursorShapeManagerState,
+    pub session_lock_state: SessionLockState,
     pub dmabuf_state: Option<DmabufState>,
     pub output_mgmt: OutputManagementState,
     pub screencopy: ScreencopyState,
 
-    // Pending decorations mode requests before view registration
-    pub pending_kde_deco_modes: HashMap<String, KdeDecoMode>,
     pub clock_start: Instant,
 }
 
@@ -239,50 +202,21 @@ impl GefachState {
         let font = FontRenderer::load(Some(&rc.font_active_window.family));
         let workspaces = WorkspaceManager::new(&rc);
 
-        let compositor_state = CompositorState::new::<Self>(&display_handle);
-        let xdg_shell_state = XdgShellState::new::<Self>(&display_handle);
-        let layer_shell_state = WlrLayerShellState::new::<Self>(&display_handle);
-        let xdg_decoration_state = XdgDecorationState::new::<Self>(&display_handle);
-        let kde_default = if rc.server_side_deco {
-            KdeDecoMode::Server
-        } else {
-            KdeDecoMode::Client
-        };
-        let kde_decoration_state = KdeDecorationState::new::<Self>(&display_handle, kde_default);
-        let shm_state = ShmState::new::<Self>(&display_handle, vec![]);
-        let output_manager_state = OutputManagerState::new_with_xdg_output::<Self>(&display_handle);
-        let mut seat_state = SeatState::new();
-        let mut seat = seat_state.new_wl_seat(&display_handle, "seat0");
-
+        let compositor_state = CompositorState::new(&display_handle);
+        let xdg_shell_state = XdgShellState::new(&display_handle, rc.server_side_deco);
+        let layer_shell_state = LayerShellState::new(&display_handle);
+        let shm_state = ShmState::new(&display_handle);
+        let output_manager_state = OutputManagerState::new_with_xdg_output(&display_handle);
         let layout_str = build_xkb_layout_string(&rc.keyboard_layouts);
-        let xkb = XkbConfig {
-            layout: &layout_str,
-            ..Default::default()
-        };
-        let _ = seat.add_keyboard(xkb, rc.repeat_delay.max(50), rc.repeat_rate.max(1));
-        seat.add_pointer();
-
-        let data_device_state = DataDeviceState::new::<Self>(&display_handle);
-        let primary_selection_state = PrimarySelectionState::new::<Self>(&display_handle);
-        let wlr_data_control_state = WlrDataControlState::new::<Self, _>(
+        let seat = SeatState::new(
             &display_handle,
-            Some(&primary_selection_state),
-            |_| true,
+            "seat0",
+            &layout_str,
+            rc.repeat_delay.max(50),
+            rc.repeat_rate.max(1),
         );
-        let ext_data_control_state = ExtDataControlState::new::<Self, _>(
-            &display_handle,
-            Some(&primary_selection_state),
-            |_| true,
-        );
-        let viewporter_state = ViewporterState::new::<Self>(&display_handle);
-        let fractional_scale_state = FractionalScaleManagerState::new::<Self>(&display_handle);
-        let single_pixel_buffer_state = SinglePixelBufferState::new::<Self>(&display_handle);
-        let xdg_activation_state = XdgActivationState::new::<Self>(&display_handle);
-        let foreign_toplevel_list_state = ForeignToplevelListState::new::<Self>(&display_handle);
-        let session_lock_state = SessionLockManagerState::new::<Self, _>(&display_handle, |_| true);
-        let relative_pointer_state = RelativePointerManagerState::new::<Self>(&display_handle);
-        let pointer_constraints_state = PointerConstraintsState::new::<Self>(&display_handle);
-        let cursor_shape_state = CursorShapeManagerState::new::<Self>(&display_handle);
+        let data_device_state = DataDeviceState::new(&display_handle);
+        let session_lock_state = SessionLockState::new(&display_handle);
         let output_mgmt = OutputManagementState::new(&display_handle);
         let screencopy = ScreencopyState::new(&display_handle);
 
@@ -327,43 +261,49 @@ impl GefachState {
             pending_vt_switch: None,
             pending_reconfigure: false,
             pending_output_reconfig: false,
-            popups: PopupManager::default(),
             compositor_state,
             xdg_shell_state,
             layer_shell_state,
-            xdg_decoration_state,
-            kde_decoration_state,
             shm_state,
             output_manager_state,
-            seat_state,
             seat,
             data_device_state,
-            primary_selection_state,
-            wlr_data_control_state,
-            ext_data_control_state,
-            viewporter_state,
-            fractional_scale_state,
-            single_pixel_buffer_state,
-            xdg_activation_state,
-            foreign_toplevel_list_state,
             session_lock_state,
-            relative_pointer_state,
-            pointer_constraints_state,
-            cursor_shape_state,
             dmabuf_state: None,
             output_mgmt,
             screencopy,
-            pending_kde_deco_modes: HashMap::new(),
             clock_start: Instant::now(),
         }
     }
 
-    pub fn keyboard(&self) -> Option<KeyboardHandle<Self>> {
-        self.seat.get_keyboard()
-    }
+    pub fn on_surface_commit(&mut self, surface: &WlSurface) {
+        let scale = self.primary_output_index().map(|i| self.outputs[i].scale).unwrap_or(1.0);
+        SurfaceData::set_preferred_scale(surface, scale);
 
-    pub fn pointer(&self) -> Option<PointerHandle<Self>> {
-        self.seat.get_pointer()
+        if let Some(idx) = self.view_index_by_surface(surface) {
+            let vid = self.views[idx].id;
+            self.place_view_if_needed(vid);
+            self.views[idx].mark_ssd_dirty();
+            return;
+        }
+
+        let mut matched_layer: Option<(LayerSurfaceHandle, Size<i32, Logical>)> = None;
+        for out in &mut self.outputs {
+            let out_sz = out.logical_geometry().size;
+            if let Some((ls, geo)) = out.layer_map.find_by_surface(surface) {
+                out.layer_map.arrange(out_sz);
+                let sz =
+                    out.layer_map.find_by_surface(surface).map(|(_, g)| g.size).unwrap_or(geo.size);
+                matched_layer = Some((ls, sz));
+                break;
+            }
+        }
+        if let Some((ls, sz)) = matched_layer {
+            if !ls.initial_configure_sent() {
+                ls.send_configure(sz.w.max(0) as u32, sz.h.max(0) as u32);
+            }
+            self.refresh_outputs_and_notify();
+        }
     }
 
     pub fn now_msec(&self) -> u32 {
@@ -431,11 +371,10 @@ impl GefachState {
     pub fn refresh_outputs_and_notify(&mut self) {
         let rc = self.rc.clone();
         for out in &mut self.outputs {
-            out.apply_state_to_smithay();
-            let mut layer_map = layer_map_for_output(&out.output);
-            layer_map.arrange();
-            let non_excl = layer_map.non_exclusive_zone();
-            drop(layer_map);
+            out.apply_state_to_wayland();
+            let out_sz = out.logical_geometry().size;
+            out.layer_map.arrange(out_sz);
+            let non_excl = out.layer_map.non_exclusive_zone();
 
             let mut usable = if non_excl.size.w > 0 && non_excl.size.h > 0 {
                 Rectangle::new(
@@ -521,14 +460,8 @@ impl GefachState {
         let layout_str = build_xkb_layout_string(&self.rc.keyboard_layouts);
         let repeat_rate = self.rc.repeat_rate.max(1);
         let repeat_delay = self.rc.repeat_delay.max(50);
-        if let Some(kb) = self.keyboard() {
-            let xkb = XkbConfig {
-                layout: &layout_str,
-                ..Default::default()
-            };
-            let _ = kb.set_xkb_config(self, xkb);
-            kb.change_repeat_info(repeat_rate, repeat_delay);
-        }
+        self.seat.keyboard.reload_keymap(&layout_str);
+        self.seat.keyboard.set_repeat_info(repeat_rate, repeat_delay);
         let max_idx = self.rc.keyboard_layouts.len().max(1);
         let clamped_idx = self.active_layout_index % max_idx;
         self.set_layout_index(clamped_idx);
@@ -545,7 +478,7 @@ impl GefachState {
                 if let Some((x, y)) = ocfg.pos {
                     out.position = Point::from((x, y));
                 }
-                out.transform = ocfg.transform.to_smithay();
+                out.transform = ocfg.transform.to_transform();
                 out.scale = ocfg.scale;
                 out.primary = ocfg.primary;
                 if let Some((w, h, r)) = ocfg.mode {
@@ -573,16 +506,14 @@ impl GefachState {
     }
 
     pub fn view_index_by_surface(&self, surface: &WlSurface) -> Option<usize> {
-        self.views
-            .iter()
-            .position(|v| v.window.toplevel().map(|t| t.wl_surface() == surface).unwrap_or(false))
+        self.views.iter().position(|v| v.toplevel.same_surface(surface))
     }
 
-    pub fn register_new_view(&mut self, window: Window, ssd_enabled: bool) -> u64 {
+    pub fn register_new_view(&mut self, toplevel: ToplevelHandle, ssd_enabled: bool) -> u64 {
         let id = self.next_view_id;
         self.next_view_id += 1;
         let ws = self.workspaces.current;
-        let mut view = View::new(id, window, ws, ssd_enabled);
+        let mut view = View::new(id, toplevel, ws, ssd_enabled);
         let app_id = view.app_id();
         let title = view.title();
         let mut matched_actions = Vec::new();
@@ -617,7 +548,7 @@ impl GefachState {
         if self.views[idx].placed {
             return;
         }
-        let geom = self.views[idx].window.geometry();
+        let geom = self.views[idx].toplevel.geometry();
         if geom.size.w <= 0 || geom.size.h <= 0 {
             return;
         }
@@ -669,13 +600,10 @@ impl GefachState {
             self.views[idx].minimized = false;
             self.views[idx].mark_ssd_dirty();
             self.views[idx].send_configure(true, None);
-            self.views[idx].window.toplevel().map(|t| t.wl_surface().clone())
+            Some(self.views[idx].toplevel.wl_surface())
         });
 
-        if let Some(kb) = self.keyboard() {
-            let serial = smithay::utils::SERIAL_COUNTER.next_serial();
-            kb.set_focus(self, focus_surface, serial);
-        }
+        self.seat.keyboard.set_focus(focus_surface, next_serial());
     }
 
     pub fn raise_view(&mut self, id: u64) {
@@ -721,16 +649,12 @@ impl GefachState {
         let out_state = &self.outputs[oi];
         let out_loc = out_state.position;
         let local_pt = Point::from((pt.x - out_loc.x as f64, pt.y - out_loc.y as f64));
-        let layer_map = layer_map_for_output(&out_state.output);
         for layer in [Layer::Overlay, Layer::Top] {
-            if let Some(ls) = layer_map.layer_under(layer, local_pt) {
-                if let Some(geo) = layer_map.layer_geometry(ls) {
-                    let surf_pt =
-                        Point::from((local_pt.x - geo.loc.x as f64, local_pt.y - geo.loc.y as f64));
-                    if ls.surface_under(surf_pt, smithay::desktop::WindowSurfaceType::ALL).is_some()
-                    {
-                        return true;
-                    }
+            if let Some((ls, geo)) = out_state.layer_map.layer_under(layer, local_pt) {
+                let surf_pt =
+                    Point::from((local_pt.x - geo.loc.x as f64, local_pt.y - geo.loc.y as f64));
+                if ls.surface_under(surf_pt).is_some() {
+                    return true;
                 }
             }
         }
@@ -747,25 +671,12 @@ impl GefachState {
             let out_state = &self.outputs[oi];
             let out_loc = out_state.position;
             let local_pt = Point::from((pt.x - out_loc.x as f64, pt.y - out_loc.y as f64));
-            let layer_map = layer_map_for_output(&out_state.output);
             for layer in [Layer::Overlay, Layer::Top] {
-                if let Some(ls) = layer_map.layer_under(layer, local_pt) {
-                    if let Some(geo) = layer_map.layer_geometry(ls) {
-                        let surf_pt = Point::from((
-                            local_pt.x - geo.loc.x as f64,
-                            local_pt.y - geo.loc.y as f64,
-                        ));
-                        if let Some((surf, offset)) =
-                            ls.surface_under(surf_pt, smithay::desktop::WindowSurfaceType::ALL)
-                        {
-                            return Some((
-                                surf,
-                                Point::from((
-                                    out_loc.x as f64 + geo.loc.x as f64 + offset.x as f64,
-                                    out_loc.y as f64 + geo.loc.y as f64 + offset.y as f64,
-                                )),
-                            ));
-                        }
+                if let Some((ls, geo)) = out_state.layer_map.layer_under(layer, local_pt) {
+                    let surf_pt =
+                        Point::from((local_pt.x - geo.loc.x as f64, local_pt.y - geo.loc.y as f64));
+                    if let Some((surf, offset)) = ls.surface_under(surf_pt) {
+                        return Some((surf, offset));
                     }
                 }
             }
@@ -773,22 +684,14 @@ impl GefachState {
 
         if let Some((vid, SsdPart::Client)) = self.view_under(pt) {
             if let Some(v) = self.views.iter().find(|v| v.id == vid) {
-                let win_geo = v.window.geometry();
+                let win_geo = v.toplevel.geometry();
                 let surf_origin = Point::<f64, Logical>::from((
                     (v.location.x - win_geo.loc.x) as f64,
                     (v.location.y - win_geo.loc.y) as f64,
                 ));
                 let rel = Point::from((pt.x - surf_origin.x, pt.y - surf_origin.y));
-                if let Some((surf, offset)) =
-                    v.window.surface_under(rel, smithay::desktop::WindowSurfaceType::ALL)
-                {
-                    return Some((
-                        surf,
-                        Point::from((
-                            surf_origin.x + offset.x as f64,
-                            surf_origin.y + offset.y as f64,
-                        )),
-                    ));
+                if let Some((surf, offset)) = v.toplevel.surface_under(rel) {
+                    return Some((surf, offset));
                 }
             }
         }
@@ -797,25 +700,12 @@ impl GefachState {
             let out_state = &self.outputs[oi];
             let out_loc = out_state.position;
             let local_pt = Point::from((pt.x - out_loc.x as f64, pt.y - out_loc.y as f64));
-            let layer_map = layer_map_for_output(&out_state.output);
             for layer in [Layer::Bottom, Layer::Background] {
-                if let Some(ls) = layer_map.layer_under(layer, local_pt) {
-                    if let Some(geo) = layer_map.layer_geometry(ls) {
-                        let surf_pt = Point::from((
-                            local_pt.x - geo.loc.x as f64,
-                            local_pt.y - geo.loc.y as f64,
-                        ));
-                        if let Some((surf, offset)) =
-                            ls.surface_under(surf_pt, smithay::desktop::WindowSurfaceType::ALL)
-                        {
-                            return Some((
-                                surf,
-                                Point::from((
-                                    out_loc.x as f64 + geo.loc.x as f64 + offset.x as f64,
-                                    out_loc.y as f64 + geo.loc.y as f64 + offset.y as f64,
-                                )),
-                            ));
-                        }
+                if let Some((ls, geo)) = out_state.layer_map.layer_under(layer, local_pt) {
+                    let surf_pt =
+                        Point::from((local_pt.x - geo.loc.x as f64, local_pt.y - geo.loc.y as f64));
+                    if let Some((surf, offset)) = ls.surface_under(surf_pt) {
+                        return Some((surf, offset));
                     }
                 }
             }
@@ -1238,18 +1128,14 @@ impl GefachState {
             Action::Close => {
                 if let Some(id) = vid {
                     if let Some(v) = self.views.iter().find(|v| v.id == id) {
-                        if let Some(t) = v.window.toplevel() {
-                            t.send_close();
-                        }
+                        v.toplevel.send_close();
                     }
                 }
             }
             Action::Kill => {
                 if let Some(id) = vid {
                     if let Some(v) = self.views.iter().find(|v| v.id == id) {
-                        if let Some(t) = v.window.toplevel() {
-                            t.send_close();
-                        }
+                        v.toplevel.send_close();
                     }
                 }
             }
@@ -1897,26 +1783,30 @@ impl GefachState {
     pub fn find_output_by_wl(
         &self,
         wl_output: &wayland_server::protocol::wl_output::WlOutput,
-    ) -> Option<&Output> {
-        let name = Output::from_resource(wl_output)?.name();
+    ) -> Option<&OutputHandle> {
+        let name = OutputHandle::from_resource(wl_output)?.name();
         self.outputs.iter().find(|o| o.name == name).map(|o| &o.output)
     }
 
     pub fn add_layer_surface(
         &mut self,
-        surface: LayerSurface,
+        surface: LayerSurfaceHandle,
         wl_output: Option<wayland_server::protocol::wl_output::WlOutput>,
     ) {
-        let target = wl_output
+        let target_idx = wl_output
             .as_ref()
-            .and_then(|wo| Output::from_resource(wo))
-            .or_else(|| self.primary_output_index().map(|i| self.outputs[i].output.clone()));
-        let Some(output) = target else {
+            .and_then(OutputHandle::from_resource)
+            .and_then(|oh| {
+                let name = oh.name();
+                self.outputs.iter().position(|o| o.name == name)
+            })
+            .or_else(|| self.primary_output_index());
+        let Some(idx) = target_idx else {
             return;
         };
-        let mut map = layer_map_for_output(&output);
-        let _ = map.map_layer(&surface);
-        drop(map);
+        let sz = self.outputs[idx].logical_geometry().size;
+        self.outputs[idx].layer_map.map_layer(surface);
+        self.outputs[idx].layer_map.arrange(sz);
         self.refresh_outputs_and_notify();
     }
 
@@ -1951,11 +1841,7 @@ impl GefachState {
         let count = self.rc.keyboard_layouts.len().max(1);
         let idx = index % count;
         self.active_layout_index = idx;
-        if let Some(kb) = self.keyboard() {
-            kb.with_xkb_state(self, |mut ctx| {
-                ctx.set_layout(Layout(idx as u32));
-            });
-        }
+        self.seat.keyboard.set_layout(idx, next_serial());
         let snap = self.layout_snapshot();
         info!("Keyboard layout switched to [{}] {} ({})", snap.index, snap.code, snap.name);
         if let Some(ref mut ipc) = self.layout_ipc {

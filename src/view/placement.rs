@@ -14,7 +14,7 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 //! Window placement policies (`cascade`, `automatic`, `center`, `cursor`).
 
-use smithay::utils::{Logical, Point, Rectangle, Size};
+use crate::types::{Logical, Point, Rectangle, Size};
 
 use crate::config::rcxml::{PlacementPolicy, RcXml};
 use crate::view::ssd::SsdMetrics;
