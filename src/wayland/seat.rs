@@ -258,7 +258,7 @@ impl KeyboardState {
         serial: u32,
         time: u32,
         filter: impl FnOnce(ModifiersState, KeyHandleInfo) -> KeyFilterResult,
-    ) {
+    ) -> KeyFilterResult {
         let xkb_code = xkb::Keycode::new(evdev_keycode.saturating_add(8));
         let prev_dep = self.xkb_state.serialize_mods(xkb::STATE_MODS_DEPRESSED);
         let prev_lat = self.xkb_state.serialize_mods(xkb::STATE_MODS_LATCHED);
@@ -324,6 +324,7 @@ impl KeyboardState {
         if mods_changed {
             self.send_modifiers_all(serial);
         }
+        res
     }
 
     fn send_keymap_to(keymap_fd: Option<&(OwnedFd, u32)>, kb: &WlKeyboard) {

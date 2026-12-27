@@ -197,6 +197,9 @@ pub struct GefachState {
     /// Evdev keycodes currently held. Repeats are ignored so XKB modifier
     /// refcounts cannot stick after a single physical release.
     pub keys_down: HashSet<u32>,
+    /// Presses swallowed by a keybind. The matching release is swallowed too,
+    /// otherwise the focused client sees a key-up for a shortcut it never got.
+    pub consumed_keys: HashSet<u32>,
     pub layout_ipc: Option<LayoutIpcServer>,
 
     // Interactive grabs & pointer state
@@ -334,6 +337,7 @@ impl GefachState {
             mod_chord_peak: Modifiers::empty(),
             mod_chord_dirty: false,
             keys_down: HashSet::new(),
+            consumed_keys: HashSet::new(),
             layout_ipc: None,
             cursor_pos: Point::from((640.0, 360.0)),
             cursor_icon: CursorIcon::Default,

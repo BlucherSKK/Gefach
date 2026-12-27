@@ -243,10 +243,14 @@ fn handle_keyboard(state: &mut GefachState, keycode: u32, key_state: KeyState, t
         peak: state.mod_chord_peak,
         dirty: state.mod_chord_dirty,
     };
+    let swallow_release = is_release && state.consumed_keys.remove(&keycode);
 
-    {
+    let key_result = {
         let keybinds = &state.rc.keybinds;
         state.seat.keyboard.process_key(keycode, !is_release, serial, time, |mods, info| {
+            if swallow_release {
+                return KeyFilterResult::Intercept;
+            }
             let raw_sym = info.modified_sym;
             let base_sym = info.base_sym;
             let latin_sym = info.latin_sym;
@@ -387,7 +391,10 @@ fn handle_keyboard(state: &mut GefachState, keycode: u32, key_state: KeyState, t
             }
 
             KeyFilterResult::Forward
-        });
+        })
+    };
+    if !is_release && matches!(key_result, KeyFilterResult::Intercept) {
+        state.consumed_keys.insert(keycode);
     }
 
     let pending_actions = matched_bind_idx
