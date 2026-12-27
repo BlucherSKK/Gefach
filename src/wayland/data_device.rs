@@ -200,6 +200,10 @@ impl ActiveSelection {
         }
     }
 
+    fn is_wl_source(&self, source: &WlDataSource) -> bool {
+        matches!(self, Self::DataSource(current, _) if current == source)
+    }
+
     fn same_source(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::DataSource(a, _), Self::DataSource(b, _)) => a == b,
@@ -285,6 +289,18 @@ impl DataDeviceState {
 
     pub fn drag_grabbing(&self) -> bool {
         self.drag.as_ref().is_some_and(|drag| drag.grabbing)
+    }
+
+    pub(crate) fn is_clipboard_source(&self, source: &WlDataSource) -> bool {
+        self.clipboard.as_ref().is_some_and(|sel| sel.is_wl_source(source))
+    }
+
+    pub(crate) fn drag_uses(&self, source: &WlDataSource) -> bool {
+        self.drag.as_ref().is_some_and(|drag| drag.source.as_ref() == Some(source))
+    }
+
+    pub(crate) fn reannounce_clipboard(&mut self, dh: &DisplayHandle, focus: Option<&Client>) {
+        self.announce_clipboard(dh, focus);
     }
 
     /// Icon surface following the pointer, while the button grab is active.
@@ -1106,11 +1122,22 @@ impl Dispatch<WlDataDevice, ()> for GefachState {
                         return;
                     }
                     if source_already_used(source) {
-                        resource.post_error(
-                            wl_data_device::Error::UsedSource,
-                            "data source already used",
-                        );
-                        return;
+                        // A drag source must not also become the clipboard.
+                        if state.data_device_state.drag_uses(source) {
+                            resource.post_error(
+                                wl_data_device::Error::UsedSource,
+                                "data source already used",
+                            );
+                            return;
+                        }
+                        // Firefox claims one clipboard source on every wl_data_device
+                        // it created. A protocol error here disconnects the browser.
+                        if state.data_device_state.is_clipboard_source(source) {
+                            let focus = keyboard_focus_client(state);
+                            let dh = state.display_handle.clone();
+                            state.data_device_state.reannounce_clipboard(&dh, focus.as_ref());
+                            return;
+                        }
                     }
                 }
                 let next = source.map(|s| {

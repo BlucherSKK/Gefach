@@ -5448,3 +5448,159 @@ fn keybind_hides_press_and_release_from_the_client() {
         vec![(20, true), (20, false)]
     );
 }
+
+/// Firefox sets one clipboard source on every `wl_data_device` it owns.
+/// The second `set_selection` must not be a fatal "data source already used".
+#[test]
+fn firefox_copy_reuses_one_data_source_on_two_devices() {
+    use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
+
+    use gefach::state::{GefachClientState, GefachState};
+    use wayland_client::protocol::{
+        wl_data_device, wl_data_device_manager, wl_data_offer, wl_data_source, wl_registry, wl_seat,
+    };
+    use wayland_client::{Connection, Dispatch, QueueHandle};
+    use wayland_server::Display;
+
+    #[derive(Default)]
+    struct Clip {
+        seat: Option<wl_seat::WlSeat>,
+        manager: Option<wl_data_device_manager::WlDataDeviceManager>,
+        cancelled: u32,
+    }
+
+    impl Dispatch<wl_registry::WlRegistry, ()> for Clip {
+        fn event(
+            state: &mut Self,
+            reg: &wl_registry::WlRegistry,
+            ev: wl_registry::Event,
+            _: &(),
+            _: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            if let wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } = ev
+            {
+                match interface.as_str() {
+                    "wl_seat" => state.seat = Some(reg.bind(name, version.min(5), qh, ())),
+                    "wl_data_device_manager" => {
+                        state.manager = Some(reg.bind(name, version.min(3), qh, ()))
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    impl Dispatch<wl_seat::WlSeat, ()> for Clip {
+        fn event(
+            _: &mut Self,
+            _: &wl_seat::WlSeat,
+            _: wl_seat::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<wl_data_device_manager::WlDataDeviceManager, ()> for Clip {
+        fn event(
+            _: &mut Self,
+            _: &wl_data_device_manager::WlDataDeviceManager,
+            _: wl_data_device_manager::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<wl_data_device::WlDataDevice, ()> for Clip {
+        fn event(
+            _: &mut Self,
+            _: &wl_data_device::WlDataDevice,
+            _: wl_data_device::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<wl_data_offer::WlDataOffer, ()> for Clip {
+        fn event(
+            _: &mut Self,
+            _: &wl_data_offer::WlDataOffer,
+            _: wl_data_offer::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<wl_data_source::WlDataSource, ()> for Clip {
+        fn event(
+            state: &mut Self,
+            _: &wl_data_source::WlDataSource,
+            ev: wl_data_source::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if matches!(ev, wl_data_source::Event::Cancelled) {
+                state.cancelled += 1;
+            }
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut display: Display<GefachState> = Display::new().unwrap();
+    let dh = display.handle();
+    let mut state =
+        GefachState::new(dh, "firefox-copy".into(), None, Some(tmp.path().to_path_buf()), false);
+    let (srv, cli) = UnixStream::pair().unwrap();
+    display.handle().insert_client(srv, Arc::new(GefachClientState::default())).unwrap();
+    let conn = Connection::from_socket(cli).unwrap();
+    let mut eq = conn.new_event_queue::<Clip>();
+    let qh = eq.handle();
+    let _reg = conn.display().get_registry(&qh, ());
+    let mut clip = Clip::default();
+
+    let pump = |display: &mut Display<GefachState>,
+                state: &mut GefachState,
+                conn: &Connection,
+                eq: &mut wayland_client::EventQueue<Clip>,
+                clip: &mut Clip| {
+        for _ in 0..4 {
+            conn.flush().unwrap();
+            display.dispatch_clients(state).unwrap();
+            display.flush_clients().unwrap();
+            eq.dispatch_pending(clip).unwrap();
+            if let Some(guard) = eq.prepare_read() {
+                let _ = guard.read();
+            }
+            eq.dispatch_pending(clip).unwrap();
+        }
+    };
+    pump(&mut display, &mut state, &conn, &mut eq, &mut clip);
+
+    let seat = clip.seat.as_ref().unwrap();
+    let manager = clip.manager.as_ref().unwrap();
+    let first = manager.get_data_device(seat, &qh, ());
+    let second = manager.get_data_device(seat, &qh, ());
+    let source = manager.create_data_source(&qh, ());
+    source.offer("text/plain".to_string());
+    source.offer("text/plain;charset=utf-8".to_string());
+    first.set_selection(Some(&source), 1);
+    pump(&mut display, &mut state, &conn, &mut eq, &mut clip);
+    assert!(state.data_device_state.clipboard.is_some(), "first set_selection owns the clipboard");
+
+    second.set_selection(Some(&source), 2);
+    pump(&mut display, &mut state, &conn, &mut eq, &mut clip);
+    assert!(
+        state.data_device_state.clipboard.is_some(),
+        "second set_selection keeps the clipboard"
+    );
+    assert_eq!(clip.cancelled, 0, "reusing the source must not cancel it");
+}
