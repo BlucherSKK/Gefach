@@ -21,11 +21,7 @@ The release build does not link winit. `cargo build --release --bins` is the DRM
 Download one of these archives from the release and run `./install.sh`:
 
 - `gefach-<tag>-linux-x86_64.tar.gz` — glibc, x86_64. This is the archive `gefach-bin` on the AUR installs.
-- `gefach-<tag>-linux-x86_64-musl.tar.gz` — musl, x86_64.
 - `gefach-<tag>-linux-aarch64.tar.gz` — glibc, aarch64. This is the architecture of an IdeaPad Slim 5 on Snapdragon X1.
-- `gefach-<tag>-linux-aarch64-musl.tar.gz` — musl, the same aarch64 machine.
-
-The musl binaries are dynamically linked against musl and the usual seat, input, and EGL libraries. They are not a static executable.
 
 ## Not in this release
 
