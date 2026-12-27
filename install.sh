@@ -129,6 +129,13 @@ BIN_AUTO_OUT="$(pick_first \
   exit 1
 }
 
+BIN_UPDATE="$(pick_first \
+  "${SCRIPT_DIR}/bin/gefach-update-wizard" \
+  "${SCRIPT_DIR}/clients/gefach-update-wizard")" || {
+  echo "ERROR: gefach-update-wizard script not found." >&2
+  exit 1
+}
+
 DATA_DESKTOP="$(pick_first \
   "${SCRIPT_DIR}/share/wayland-sessions/gefach.desktop" \
   "${SCRIPT_DIR}/data/gefach.desktop")"
@@ -164,6 +171,7 @@ install -Dm755 "${BIN_GEFACH}" "${PREFIX}/bin/gefach"
 install -Dm755 "${BIN_GEFNAG}" "${PREFIX}/bin/gefnag"
 install -Dm755 "${BIN_TERM}" "${PREFIX}/bin/gefach-sensible-terminal"
 install -Dm755 "${BIN_AUTO_OUT}" "${PREFIX}/bin/gefach-config-wizard"
+install -Dm755 "${BIN_UPDATE}" "${PREFIX}/bin/gefach-update-wizard"
 
 install -Dm644 "${DATA_DESKTOP}" "${PREFIX}/share/wayland-sessions/gefach.desktop"
 install -Dm644 "${DATA_PORTALS}" "${PREFIX}/share/xdg-desktop-portal/gefach-portals.conf"

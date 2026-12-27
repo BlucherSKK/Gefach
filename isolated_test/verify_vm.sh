@@ -68,6 +68,9 @@ echo "  OK: ZERO libxkbcommon linkage in /usr/local/bin/gefach"
 test -x /usr/local/bin/gefach-config-wizard
 /usr/local/bin/gefach-config-wizard --help >/dev/null
 echo "  OK: /usr/local/bin/gefach-config-wizard installed"
+test -x /usr/local/bin/gefach-update-wizard
+/usr/local/bin/gefach-update-wizard --help >/dev/null
+echo "  OK: /usr/local/bin/gefach-update-wizard installed"
 '
 
 echo "=== 1. Checking DRM connectors & kernel modes ==="

@@ -1,6 +1,6 @@
 # Gefach 0.1.9
 
-0.1.9 keeps the compositor alive when mpv opens a video, and it makes X11 windows show up as views.
+0.1.9 keeps the compositor alive when mpv opens a video, makes X11 windows show up as views, and ships `gefach-update-wizard`.
 
 ## Video
 
@@ -13,6 +13,10 @@
 ## Portals
 
 - The file chooser goes to the GTK portal. Screen cast and screenshots stay on `xdg-desktop-portal-wlr`.
+
+## Update
+
+- `gefach-update-wizard` is installed with the other client scripts. On Arch it takes the newest GitHub release and installs it with `pacman -U`. The release file is `gefach-<tag>-linux-x86_64.tar.gz`: the script checks the `.sha256`, packs that archive as `gefach-bin`, and gives the package to `pacman -U`. A `.pkg.tar.*` asset on the release is installed directly. Without `pacman` it says that distribution is not added yet. Run it as your user. `makepkg` will not build as root, and `pacman` asks for sudo.
 
 ## Install
 

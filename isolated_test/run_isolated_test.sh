@@ -123,6 +123,10 @@ copy_artifacts() {
         cp -f "${REPO_ROOT}/clients/gefach-config-wizard" "${SHARE_DIR}/bin/gefach-config-wizard"
         chmod +x "${SHARE_DIR}/bin/gefach-config-wizard"
     fi
+    if [[ -f "${REPO_ROOT}/clients/gefach-update-wizard" ]]; then
+        cp -f "${REPO_ROOT}/clients/gefach-update-wizard" "${SHARE_DIR}/bin/gefach-update-wizard"
+        chmod +x "${SHARE_DIR}/bin/gefach-update-wizard"
+    fi
     cp -rf "${SCRIPT_DIR}/configs/." "${SHARE_DIR}/configs/"
     mkdir -p "${SHARE_DIR}/edid"
     cp -f "${EDID_DIR}"/*.bin "${SHARE_DIR}/edid/"
@@ -262,6 +266,10 @@ write_files:
               sudo rm -f /usr/local/bin/gefach-auto-outputs
               sudo cp -f /mnt/gefach-host/bin/gefach-config-wizard /usr/local/bin/gefach-config-wizard
               sudo chmod +x /usr/local/bin/gefach-config-wizard
+          fi
+          if [ -f /mnt/gefach-host/bin/gefach-update-wizard ]; then
+              sudo cp -f /mnt/gefach-host/bin/gefach-update-wizard /usr/local/bin/gefach-update-wizard
+              sudo chmod +x /usr/local/bin/gefach-update-wizard
           fi
           mkdir -p "\$HOME/.config/gefach"
           cp -rf /mnt/gefach-host/configs/. "\$HOME/.config/gefach/"

@@ -1,0 +1,269 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-only
+# Copyright (C) 2026 BlucherSKK <rus.bondarenko2007@gmail.com>
+#
+# This program is free software: you can redistribute it and/or modify
+# it under the terms of the GNU General Public License as published by
+# the Free Software Foundation, version 3 of the License.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <https://www.gnu.org/licenses/>.
+#
+# Install the newest Gefach GitHub release with pacman -U.
+# A .pkg.tar.* asset is installed as-is. Current releases publish
+# gefach-<tag>-linux-x86_64.tar.gz, so that archive is packed into
+# gefach-bin the same way packaging/aur/generate_aur.py does, then installed.
+
+set -euo pipefail
+
+REPO="BlucherSKK/Gefach"
+API="https://api.github.com/repos/${REPO}/releases/latest"
+
+say() {
+  printf 'gefach-update-wizard: %s\n' "$*"
+}
+
+die() {
+  printf 'gefach-update-wizard: %s\n' "$*" >&2
+  exit 1
+}
+
+usage() {
+  cat <<'EOF'
+Usage: gefach-update-wizard
+
+Download the newest Gefach release from GitHub and install it with pacman -U.
+Arch Linux only. Other distributions are not added yet.
+
+Run as your user. makepkg will not build as root; pacman asks for sudo.
+EOF
+}
+
+if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
+  usage
+  exit 0
+fi
+if [[ $# -gt 0 ]]; then
+  die "unknown argument: $1"
+fi
+
+if ! command -v pacman >/dev/null 2>&1; then
+  say "pacman -U is not added for this distribution yet."
+  exit 1
+fi
+if [[ "$(uname -m)" != "x86_64" ]]; then
+  die "the GitHub release is built for x86_64"
+fi
+if [[ "$(id -u)" -eq 0 ]]; then
+  die "run this as your user. makepkg refuses root; pacman will ask for sudo."
+fi
+
+for cmd in curl python3 sha256sum; do
+  command -v "${cmd}" >/dev/null 2>&1 || die "missing ${cmd}"
+done
+
+workdir="$(mktemp -d "${TMPDIR:-/tmp}/gefach-update.XXXXXX")"
+trap 'rm -rf "${workdir}"' EXIT
+
+say "looking up the newest release"
+curl -fsSL --retry 3 --silent --show-error \
+  -H "Accept: application/vnd.github+json" \
+  -H "User-Agent: gefach-update-wizard" \
+  -o "${workdir}/release.json" \
+  "${API}"
+
+python3 - "${workdir}/release.json" "${workdir}/choice" <<'PY'
+import json
+import re
+import sys
+
+data = json.load(open(sys.argv[1], encoding="utf-8"))
+if "tag_name" not in data:
+    sys.exit(data.get("message", "GitHub did not return a release"))
+
+tag = data["tag_name"]
+pkgver = tag[1:] if tag.startswith("v") else tag
+if not re.fullmatch(r"[0-9A-Za-z._+]+", pkgver):
+    sys.exit(f"tag {tag} is not a pacman version")
+
+assets = {item["name"]: item["browser_download_url"] for item in data.get("assets") or []}
+
+def pkg_score(name):
+    if ".pkg.tar." not in name or "debug" in name:
+        return None
+    score = 0
+    if name.endswith(".pkg.tar.zst"):
+        score = 3
+    elif name.endswith(".pkg.tar.xz"):
+        score = 2
+    elif name.endswith(".pkg.tar.gz"):
+        score = 1
+    if "x86_64" in name:
+        score += 10
+    return score
+
+pkg_name = ""
+pkg_url = ""
+best = None
+for name, url in assets.items():
+    score = pkg_score(name)
+    if score is None:
+        continue
+    if best is None or score > best[0]:
+        best = (score, name, url)
+if best is not None:
+    pkg_name, pkg_url = best[1], best[2]
+
+tar_name = ""
+tar_url = ""
+for name, url in assets.items():
+    if name.endswith("-linux-x86_64.tar.gz"):
+        tar_name, tar_url = name, url
+        break
+
+def sha_for(name):
+    sha_name = name + ".sha256"
+    if name and sha_name in assets:
+        return sha_name, assets[sha_name]
+    return "", ""
+
+pkg_sha_name, pkg_sha_url = sha_for(pkg_name)
+tar_sha_name, tar_sha_url = sha_for(tar_name)
+
+def sh(value):
+    return "'" + value.replace("'", "'\\''") + "'"
+
+with open(sys.argv[2], "w", encoding="utf-8") as handle:
+    handle.write(f"TAG={sh(tag)}\n")
+    handle.write(f"PKGVER={sh(pkgver)}\n")
+    handle.write(f"PKG_NAME={sh(pkg_name)}\n")
+    handle.write(f"PKG_URL={sh(pkg_url)}\n")
+    handle.write(f"PKG_SHA_NAME={sh(pkg_sha_name)}\n")
+    handle.write(f"PKG_SHA_URL={sh(pkg_sha_url)}\n")
+    handle.write(f"TAR_NAME={sh(tar_name)}\n")
+    handle.write(f"TAR_URL={sh(tar_url)}\n")
+    handle.write(f"TAR_SHA_NAME={sh(tar_sha_name)}\n")
+    handle.write(f"TAR_SHA_URL={sh(tar_sha_url)}\n")
+PY
+
+# shellcheck disable=SC1091
+source "${workdir}/choice"
+
+download() {
+  local url="$1"
+  local dest="$2"
+  curl -fL --retry 3 --silent --show-error -o "${dest}" "${url}"
+}
+
+verify_sha() {
+  local file="$1"
+  local shafile="$2"
+  local sum
+  sum="$(awk 'NF { print $1; exit }' "${shafile}")"
+  [[ "${sum}" =~ ^[0-9a-fA-F]{64}$ ]] || die "checksum file is not a sha256"
+  (
+    cd "$(dirname "${file}")"
+    printf '%s  %s\n' "${sum}" "$(basename "${file}")" | sha256sum -c -
+  )
+}
+
+install_pkg() {
+  local file="$1"
+  say "pacman -U $(basename "${file}")"
+  if command -v sudo >/dev/null 2>&1; then
+    sudo pacman -U "${file}"
+  else
+    pacman -U "${file}"
+  fi
+}
+
+say "newest release is ${TAG}"
+
+if [[ -n "${PKG_URL}" ]]; then
+  download "${PKG_URL}" "${workdir}/${PKG_NAME}"
+  if [[ -n "${PKG_SHA_URL}" ]]; then
+    download "${PKG_SHA_URL}" "${workdir}/${PKG_SHA_NAME}"
+    verify_sha "${workdir}/${PKG_NAME}" "${workdir}/${PKG_SHA_NAME}"
+  fi
+  install_pkg "${workdir}/${PKG_NAME}"
+  exit 0
+fi
+
+[[ -n "${TAR_URL}" ]] || die "the newest release has no x86_64 package and no linux tarball"
+command -v makepkg >/dev/null 2>&1 || die "missing makepkg (package base-devel)"
+
+download "${TAR_URL}" "${workdir}/${TAR_NAME}"
+[[ -n "${TAR_SHA_URL}" ]] || die "the release tarball has no .sha256 asset"
+download "${TAR_SHA_URL}" "${workdir}/${TAR_SHA_NAME}"
+verify_sha "${workdir}/${TAR_NAME}" "${workdir}/${TAR_SHA_NAME}"
+SUM="$(awk 'NF { print $1; exit }' "${workdir}/${TAR_SHA_NAME}")"
+
+cat > "${workdir}/PKGBUILD" <<EOF
+# Maintainer: BlucherSKK <rus.bondarenko2007@gmail.com>
+pkgname=gefach-bin
+pkgver=${PKGVER}
+pkgrel=1
+_dir=${TAR_NAME%.tar.gz}
+pkgdesc='Lightweight pure-Rust Wayland stacking compositor (custom DRM/GBM/EGL/GLES2 stack, zero libxkbcommon) (prebuilt binary)'
+arch=('x86_64')
+url='https://github.com/${REPO}'
+license=('GPL-3.0-only')
+depends=('foot' 'glibc' 'gcc-libs' 'libdrm' 'libinput' 'mesa' 'python' 'seatd' 'systemd-libs' 'ttf-dejavu' 'wayland' 'wlr-randr')
+optdepends=(
+  'waybar: status bar with keyboard layout widget'
+  'socat: stream \$GEFACH_LAYOUT_SOCKET to waybar'
+  'xdg-desktop-portal-wlr: screen sharing and desktop portals'
+)
+provides=('gefach')
+conflicts=('gefach')
+options=('!strip' '!debug')
+backup=('etc/xdg/gefach/rc.xml' 'etc/xdg/gefach/menu.xml' 'etc/xdg/gefach/themerc-override')
+source=('${TAR_NAME}')
+sha256sums=('${SUM}')
+
+package() {
+  cd "\${_dir}"
+  install -Dm755 "bin/gefach" "\${pkgdir}/usr/bin/gefach"
+  install -Dm755 "bin/gefnag" "\${pkgdir}/usr/bin/gefnag"
+  install -Dm755 "bin/gefach-sensible-terminal" "\${pkgdir}/usr/bin/gefach-sensible-terminal"
+  install -Dm755 "bin/gefach-config-wizard" "\${pkgdir}/usr/bin/gefach-config-wizard"
+  if [[ -f "bin/gefach-update-wizard" ]]; then
+    install -Dm755 "bin/gefach-update-wizard" "\${pkgdir}/usr/bin/gefach-update-wizard"
+  fi
+
+  install -Dm644 "etc/xdg/gefach/rc.xml" "\${pkgdir}/etc/xdg/gefach/rc.xml"
+  install -Dm644 "etc/xdg/gefach/menu.xml" "\${pkgdir}/etc/xdg/gefach/menu.xml"
+  install -Dm644 "etc/xdg/gefach/themerc-override" "\${pkgdir}/etc/xdg/gefach/themerc-override"
+
+  install -Dm644 "share/wayland-sessions/gefach.desktop" "\${pkgdir}/usr/share/wayland-sessions/gefach.desktop"
+  install -Dm644 "share/xdg-desktop-portal/gefach-portals.conf" "\${pkgdir}/usr/share/xdg-desktop-portal/gefach-portals.conf"
+  install -Dm644 "lib/systemd/user/gefach-session.target" "\${pkgdir}/usr/lib/systemd/user/gefach-session.target"
+  install -Dm644 "share/icons/hicolor/scalable/apps/gefach.svg" "\${pkgdir}/usr/share/icons/hicolor/scalable/apps/gefach.svg"
+  install -Dm644 "share/icons/hicolor/scalable/apps/gefach-symbolic.svg" "\${pkgdir}/usr/share/icons/hicolor/scalable/apps/gefach-symbolic.svg"
+  install -Dm644 "share/pixmaps/gefach-logo.png" "\${pkgdir}/usr/share/pixmaps/gefach-logo.png"
+
+  install -Dm644 "docs/rc.xml" "\${pkgdir}/usr/share/doc/gefach/examples/rc.xml"
+  install -Dm644 "docs/menu.xml" "\${pkgdir}/usr/share/doc/gefach/examples/menu.xml"
+  install -Dm644 "docs/themerc" "\${pkgdir}/usr/share/doc/gefach/examples/themerc"
+
+  install -Dm644 "README.md" "\${pkgdir}/usr/share/doc/gefach/README.md"
+  install -Dm644 "README.ru.md" "\${pkgdir}/usr/share/doc/gefach/README.ru.md"
+  install -Dm644 "README.de.md" "\${pkgdir}/usr/share/doc/gefach/README.de.md"
+  install -Dm644 "LICENSE" "\${pkgdir}/usr/share/licenses/\${pkgname}/LICENSE"
+}
+EOF
+
+say "packing ${TAR_NAME} for pacman"
+(
+  cd "${workdir}"
+  makepkg --noconfirm
+)
+
+mapfile -t built < <(find "${workdir}" -maxdepth 1 -type f -name 'gefach-bin-*.pkg.tar.*' ! -name 'gefach-bin-debug-*' | sort)
+[[ "${#built[@]}" -eq 1 ]] || die "makepkg did not produce exactly one package"
+install_pkg "${built[0]}"

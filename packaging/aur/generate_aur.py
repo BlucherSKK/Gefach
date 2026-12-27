@@ -110,6 +110,7 @@ package() {{
   install -Dm755 "target/release/gefnag" "${{pkgdir}}/usr/bin/gefnag"
   install -Dm755 "clients/gefach-sensible-terminal" "${{pkgdir}}/usr/bin/gefach-sensible-terminal"
   install -Dm755 "clients/gefach-config-wizard" "${{pkgdir}}/usr/bin/gefach-config-wizard"
+  install -Dm755 "clients/gefach-update-wizard" "${{pkgdir}}/usr/bin/gefach-update-wizard"
 
   install -Dm644 "docs/rc.xml" "${{pkgdir}}/etc/xdg/gefach/rc.xml"
   install -Dm644 "docs/menu.xml" "${{pkgdir}}/etc/xdg/gefach/menu.xml"
@@ -161,6 +162,7 @@ package() {{
   install -Dm755 "bin/gefnag" "${{pkgdir}}/usr/bin/gefnag"
   install -Dm755 "bin/gefach-sensible-terminal" "${{pkgdir}}/usr/bin/gefach-sensible-terminal"
   install -Dm755 "bin/gefach-config-wizard" "${{pkgdir}}/usr/bin/gefach-config-wizard"
+  install -Dm755 "bin/gefach-update-wizard" "${{pkgdir}}/usr/bin/gefach-update-wizard"
 
   install -Dm644 "etc/xdg/gefach/rc.xml" "${{pkgdir}}/etc/xdg/gefach/rc.xml"
   install -Dm644 "etc/xdg/gefach/menu.xml" "${{pkgdir}}/etc/xdg/gefach/menu.xml"
