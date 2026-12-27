@@ -633,15 +633,35 @@ fn decode_icon(path: &Path, size: u32) -> Option<Pixmap> {
 
 fn decode_png(path: &Path, size: u32) -> Option<Pixmap> {
     let file = File::open(path).ok()?;
-    let mut decoder = png::Decoder::new(file);
+    let mut data = Vec::new();
+    file.take(8 * 1024 * 1024).read_to_end(&mut data).ok()?;
+    decode_png_bytes(&data, size)
+}
+
+/// Decode a PNG into a square pixmap. A huge or corrupt file is `None`.
+pub fn decode_png_bytes(data: &[u8], size: u32) -> Option<Pixmap> {
+    if data.is_empty() || data.len() > 8 * 1024 * 1024 || !(1..=256).contains(&size) {
+        return None;
+    }
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(data));
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder.read_info().ok()?;
-    let mut buf = vec![0; reader.output_buffer_size()];
+    {
+        let info = reader.info();
+        if info.width == 0 || info.height == 0 || info.width > 2048 || info.height > 2048 {
+            return None;
+        }
+    }
+    let buf_len = reader.output_buffer_size();
+    if buf_len > 2048 * 2048 * 4 {
+        return None;
+    }
+    let mut buf = vec![0; buf_len];
     let info = reader.next_frame(&mut buf).ok()?;
     let bytes = &buf[..info.buffer_size()];
     let sw = info.width;
     let sh = info.height;
-    if sw == 0 || sh == 0 {
+    if sw == 0 || sh == 0 || sw > 2048 || sh > 2048 {
         return None;
     }
     let bpp = match info.color_type {
@@ -688,10 +708,18 @@ fn premultiply(c: u8, a: u8) -> u8 {
 }
 
 fn decode_svg(path: &Path, size: u32) -> Option<Pixmap> {
-    let mut file = File::open(path).ok()?;
+    let file = File::open(path).ok()?;
     let mut data = Vec::new();
-    file.read_to_end(&mut data).ok()?;
-    let tree = resvg::usvg::Tree::from_data(&data, &resvg::usvg::Options::default()).ok()?;
+    file.take(1024 * 1024).read_to_end(&mut data).ok()?;
+    decode_svg_bytes(&data, size)
+}
+
+/// Rasterize an SVG into a square pixmap. A huge or corrupt file is `None`.
+pub fn decode_svg_bytes(data: &[u8], size: u32) -> Option<Pixmap> {
+    if data.is_empty() || data.len() > 1024 * 1024 || !(1..=256).contains(&size) {
+        return None;
+    }
+    let tree = resvg::usvg::Tree::from_data(data, &resvg::usvg::Options::default()).ok()?;
     let src = tree.size();
     if src.width() <= 0.0 || src.height() <= 0.0 {
         return None;

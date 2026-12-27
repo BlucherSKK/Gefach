@@ -527,9 +527,9 @@ fn setup_event_loop<D: 'static>(
             let disp = display_of(d);
             // SAFETY: `state_of` and `display_of` return disjoint fields (`data.state` and `data.display`).
             let _ = unsafe { disp.dispatch_clients(&mut *st_ptr) };
-            // `done` on an image-description info object is a destructor.
-            // It has to leave after this dispatch, or wayland-backend aborts.
-            gefach::protocols::drm_ext::finish_image_info(unsafe { &mut *st_ptr });
+            // Image-description `done` and a keyboard enter after a client
+            // disconnect both have to leave after this dispatch returns.
+            unsafe { &mut *st_ptr }.after_dispatch();
             let _ = disp.flush_clients();
             Ok(PostAction::Continue)
         },

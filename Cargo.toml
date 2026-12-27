@@ -58,7 +58,12 @@ rustix = { version = "1", features = ["event", "fs", "mm", "process", "shm", "ti
 x11rb = { version = "0.14", features = ["composite", "xfixes"] }
 
 [dev-dependencies]
+proptest = "1"
 tempfile = "3"
+
+[workspace]
+members = ["."]
+exclude = ["fuzz", "crates/xkbcommon"]
 
 [patch.crates-io]
 xkbcommon = { path = "crates/xkbcommon" }

@@ -48,7 +48,6 @@ use crate::config::rcxml::OutputConfig;
 use crate::input::{AxisSource, ButtonState, InputEvent, KeyState, handle_input_event};
 use crate::output::layout::select_best_mode_index;
 use crate::output::{OutputModeInfo, OutputState};
-use crate::protocols::drm_ext::finish_image_info;
 use crate::protocols::image_copy_capture::finish_image_copy;
 use crate::protocols::screencopy::finish_screencopy;
 use crate::render::egl::{EGLSurface, EglDevice};
@@ -1702,7 +1701,7 @@ pub fn run_udev(
 
         // Wayland clients are dispatched by the calloop source. A second
         // dispatch here read the same socket again and doubled the work.
-        finish_image_info(&mut data.state);
+        data.state.after_dispatch();
 
         if data.state.desktop_state_dirty {
             data.state.desktop_state_dirty = false;

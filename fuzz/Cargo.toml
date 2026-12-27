@@ -1,0 +1,49 @@
+[package]
+name = "gefach-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+license = "GPL-3.0-only"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+gefach = { path = ".." }
+libfuzzer-sys = "0.4"
+xcursor = "0.3"
+xkbcommon = { path = "../crates/xkbcommon" }
+
+[patch.crates-io]
+xkbcommon = { path = "../crates/xkbcommon" }
+
+[[bin]]
+name = "fuzz_rcxml_themerc_menu"
+path = "fuzz_targets/fuzz_rcxml_themerc_menu.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_sfnt_and_icons"
+path = "fuzz_targets/fuzz_sfnt_and_icons.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_xkb_keymap"
+path = "fuzz_targets/fuzz_xkb_keymap.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_wayland_wire"
+path = "fuzz_targets/fuzz_wayland_wire.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]
+members = ["."]

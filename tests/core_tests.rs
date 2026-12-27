@@ -1050,6 +1050,7 @@ fn dmabuf_v4_feedback_wayland_roundtrip() {
     for _ in 0..8 {
         conn.flush().unwrap();
         display.dispatch_clients(&mut state).unwrap();
+        state.after_dispatch();
         display.flush_clients().unwrap();
         eq.dispatch_pending(&mut cdata).unwrap();
         if let Some(guard) = eq.prepare_read() {
@@ -1541,6 +1542,7 @@ fn firefox_subsurface_empty_input_region_passes_clicks_to_parent() {
         for _ in 0..4 {
             conn.flush().unwrap();
             display.dispatch_clients(state).unwrap();
+            state.after_dispatch();
             display.flush_clients().unwrap();
             eq.dispatch_pending(cdata).unwrap();
             if let Some(guard) = eq.prepare_read() {
@@ -2012,6 +2014,7 @@ fn xdg_popup_anchor_gravity_hit_test_and_click_delivery() {
         for _ in 0..4 {
             conn.flush().unwrap();
             display.dispatch_clients(state).unwrap();
+            state.after_dispatch();
             display.flush_clients().unwrap();
             eq.dispatch_pending(cdata).unwrap();
             if let Some(guard) = eq.prepare_read() {
@@ -3115,6 +3118,7 @@ fn nemo_style_drag_and_drop_reaches_the_surface_under_the_pointer() {
         for _ in 0..6 {
             conn.flush().unwrap();
             display.dispatch_clients(state).unwrap();
+            state.after_dispatch();
             display.flush_clients().unwrap();
             eq.dispatch_pending(cdata).unwrap();
             if let Some(guard) = eq.prepare_read() {
@@ -3483,6 +3487,7 @@ fn toplevel_drag_follows_the_pointer_and_stays_on_empty_drop() {
         for _ in 0..6 {
             conn.flush().unwrap();
             display.dispatch_clients(state).unwrap();
+            state.after_dispatch();
             display.flush_clients().unwrap();
             eq.dispatch_pending(cdata).unwrap();
             if let Some(guard) = eq.prepare_read() {
@@ -3697,6 +3702,7 @@ fn labwc_protocol_globals_are_advertised() {
     for _ in 0..4 {
         conn.flush().unwrap();
         display.dispatch_clients(&mut state).unwrap();
+        state.after_dispatch();
         display.flush_clients().unwrap();
         eq.dispatch_pending(&mut cdata).unwrap();
         if let Some(guard) = eq.prepare_read() {
@@ -3789,6 +3795,7 @@ fn xwayland_shell_is_visible_only_to_its_client() {
         for _ in 0..4 {
             conn.flush().unwrap();
             display.dispatch_clients(state).unwrap();
+            state.after_dispatch();
             display.flush_clients().unwrap();
             eq.dispatch_pending(&mut cdata).unwrap();
             if let Some(guard) = eq.prepare_read() {
@@ -4262,6 +4269,7 @@ fn layer_shell_keyboard_interactivity_focus_and_restore() {
                 let _ = conn.flush();
             }
             display.dispatch_clients(state).unwrap();
+            state.after_dispatch();
             display.flush_clients().unwrap();
             for (_, eq, data) in clients.iter_mut() {
                 eq.dispatch_pending(*data).unwrap();
@@ -4822,6 +4830,7 @@ fn xwayland_grab_keeps_keys_on_a_wayland_window() {
                 let _ = conn.flush();
             }
             display.dispatch_clients(state).unwrap();
+            state.after_dispatch();
             display.flush_clients().unwrap();
             for (_, eq, data) in clients.iter_mut() {
                 eq.dispatch_pending(*data).unwrap();
@@ -5159,6 +5168,7 @@ fn raise_retargets_wheel_without_moving_the_cursor() {
                 let _ = conn.flush();
             }
             display.dispatch_clients(state).unwrap();
+            state.after_dispatch();
             display.flush_clients().unwrap();
             for (_, eq, data) in clients.iter_mut() {
                 eq.dispatch_pending(*data).unwrap();
@@ -5473,6 +5483,7 @@ fn keybind_hides_press_and_release_from_the_client() {
         for _ in 0..4 {
             let _ = conn.flush();
             display.dispatch_clients(state).unwrap();
+            state.after_dispatch();
             display.flush_clients().unwrap();
             eq.dispatch_pending(client).unwrap();
             if let Some(guard) = eq.prepare_read() {
@@ -5704,6 +5715,7 @@ fn firefox_copy_reuses_one_data_source_on_two_devices() {
         for _ in 0..4 {
             conn.flush().unwrap();
             display.dispatch_clients(state).unwrap();
+            state.after_dispatch();
             display.flush_clients().unwrap();
             eq.dispatch_pending(clip).unwrap();
             if let Some(guard) = eq.prepare_read() {

@@ -20,6 +20,7 @@ pub mod actions;
 pub mod backend;
 pub mod config;
 pub mod cycle;
+pub mod fuzz_hooks;
 pub mod icons;
 pub mod input;
 pub mod ipc;

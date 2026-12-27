@@ -1151,11 +1151,22 @@ impl GefachState {
             self.focused_layer_surface = None;
             self.active_view_id.and_then(|tid| self.keyboard_target_for_view(tid))
         };
-        if self.seat.keyboard.focused_surface() != desired.as_ref() {
+        if self.seat.keyboard.focus_needs_send(desired.as_ref()) {
             self.apply_keyboard_surface(desired);
         } else {
             crate::xwayland::note_keyboard_focus(self);
         }
+    }
+
+    /// Run after `Display::dispatch_clients` and before `flush_clients`.
+    ///
+    /// An exclusive layer that dies with its client is destroyed inside
+    /// `wl_client_destroy`. `wl_keyboard.enter` for the window underneath is
+    /// queued there and sometimes never leaves the server. Syncing again here
+    /// sends it once the destructor has returned.
+    pub fn after_dispatch(&mut self) {
+        crate::protocols::drm_ext::finish_image_info(self);
+        self.sync_keyboard_focus();
     }
 
     /// Seat target for `id`. An X11 window with a live keyboard grab is the grab
@@ -2969,14 +2980,28 @@ impl GefachState {
                                 .max(80);
                         client.size.w = client.size.w.min(max_w);
                         client.size.h = client.size.h.min(max_h);
-                        client.loc.x = client.loc.x.clamp(
-                            usable.loc.x + metrics.border_width,
-                            usable.loc.x + usable.size.w - client.size.w - metrics.border_width,
-                        );
-                        client.loc.y = client.loc.y.clamp(
-                            usable.loc.y + metrics.border_width + metrics.titlebar_height,
-                            usable.loc.y + usable.size.h - client.size.h - metrics.border_width,
-                        );
+                        let min_x = usable.loc.x.saturating_add(metrics.border_width);
+                        let max_x = usable
+                            .loc
+                            .x
+                            .saturating_add(usable.size.w)
+                            .saturating_sub(client.size.w)
+                            .saturating_sub(metrics.border_width)
+                            .max(min_x);
+                        let min_y = usable
+                            .loc
+                            .y
+                            .saturating_add(metrics.border_width)
+                            .saturating_add(metrics.titlebar_height);
+                        let max_y = usable
+                            .loc
+                            .y
+                            .saturating_add(usable.size.h)
+                            .saturating_sub(client.size.h)
+                            .saturating_sub(metrics.border_width)
+                            .max(min_y);
+                        client.loc.x = client.loc.x.clamp(min_x, max_x);
+                        client.loc.y = client.loc.y.clamp(min_y, max_y);
                         self.views[idx].location = client.loc;
                         self.views[idx]
                             .send_configure(Some(id) == self.active_view_id, Some(client.size));

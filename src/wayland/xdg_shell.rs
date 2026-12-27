@@ -685,42 +685,47 @@ impl Dispatch<XdgToplevel, ToplevelHandle> for GefachState {
                     state.open_menu_by_id("client-menu", true, Some(id));
                 }
             }
-            xdg_toplevel::Request::Destroy => {
-                {
-                    let mut inner = data.inner.lock().unwrap();
-                    inner.xdg_toplevel = None;
-                    inner.xdg_surface = None;
-                    inner.decoration = None;
-                    inner.wl_surface = None;
-                }
-                if let Some(idx) = state.view_index_by_surface(&wl) {
-                    let id = state.views[idx].id;
-                    state.views.remove(idx);
-                    state.workspaces.remove_show_desktop_view(id);
-                    if state
-                        .cycle
-                        .as_ref()
-                        .is_some_and(|c| c.entries.iter().any(|e| e.view_id == id))
-                    {
-                        state.dismiss_switcher(true);
-                    }
-                    if state.active_view_id == Some(id) {
-                        let ws = state.workspaces.current;
-                        let next = state
-                            .views
-                            .iter()
-                            .rev()
-                            .find(|v| v.is_visible_on_workspace(ws))
-                            .map(|v| v.id);
-                        state.active_view_id = None;
-                        state.focus_view(next);
-                    }
-                    state.mark_desktop_dirty();
-                }
-            }
+            xdg_toplevel::Request::Destroy => drop_toplevel(state, data),
             _ => {}
         }
     }
+
+    fn destroyed(
+        state: &mut Self,
+        _client: wayland_server::backend::ClientId,
+        _resource: &XdgToplevel,
+        data: &ToplevelHandle,
+    ) {
+        drop_toplevel(state, data);
+    }
+}
+
+fn drop_toplevel(state: &mut GefachState, data: &ToplevelHandle) {
+    let wl = data.try_wl_surface();
+    let idx = wl.as_ref().and_then(|surface| state.view_index_by_surface(surface));
+    {
+        let mut inner = data.inner.lock().unwrap();
+        inner.xdg_toplevel = None;
+        inner.xdg_surface = None;
+        inner.decoration = None;
+        inner.wl_surface = None;
+    }
+    let Some(idx) = idx else {
+        return;
+    };
+    let id = state.views[idx].id;
+    state.views.remove(idx);
+    state.workspaces.remove_show_desktop_view(id);
+    if state.cycle.as_ref().is_some_and(|c| c.entries.iter().any(|e| e.view_id == id)) {
+        state.dismiss_switcher(true);
+    }
+    if state.active_view_id == Some(id) {
+        let ws = state.workspaces.current;
+        let next = state.views.iter().rev().find(|v| v.is_visible_on_workspace(ws)).map(|v| v.id);
+        state.active_view_id = None;
+        state.focus_view(next);
+    }
+    state.mark_desktop_dirty();
 }
 
 impl Dispatch<XdgPopup, WlSurface> for GefachState {
@@ -757,12 +762,26 @@ impl Dispatch<XdgPopup, WlSurface> for GefachState {
                     p.send_configure();
                 }
             }
-            xdg_popup::Request::Destroy => {
-                state.xdg_shell_state.popups.retain(|p| p.wl_surface != *wl);
-                state.mark_all_outputs_dirty();
-            }
+            xdg_popup::Request::Destroy => drop_popup(state, wl),
             _ => {}
         }
+    }
+
+    fn destroyed(
+        state: &mut Self,
+        _client: wayland_server::backend::ClientId,
+        _resource: &XdgPopup,
+        wl: &WlSurface,
+    ) {
+        drop_popup(state, wl);
+    }
+}
+
+fn drop_popup(state: &mut GefachState, wl: &WlSurface) {
+    let before = state.xdg_shell_state.popups.len();
+    state.xdg_shell_state.popups.retain(|p| p.wl_surface != *wl);
+    if state.xdg_shell_state.popups.len() != before {
+        state.mark_all_outputs_dirty();
     }
 }
 
@@ -1049,6 +1068,15 @@ impl Dispatch<XdgActivationTokenV1, ()> for GefachState {
             }
             _ => {}
         }
+    }
+
+    fn destroyed(
+        state: &mut Self,
+        _client: wayland_server::backend::ClientId,
+        resource: &XdgActivationTokenV1,
+        _data: &(),
+    ) {
+        state.activation_pending.remove(&resource.id());
     }
 }
 

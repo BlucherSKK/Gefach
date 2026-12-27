@@ -89,8 +89,8 @@ struct Exported {
     imported_v2: Vec<ZxdgImportedV2>,
 }
 
-struct IconRecord {
-    name: Option<String>,
+pub struct IconRecord {
+    pub name: Option<String>,
     rgba: Option<(u32, u32, Vec<u8>)>,
     assigned: bool,
 }
@@ -99,7 +99,7 @@ pub struct ShellState {
     foreign: Vec<ForeignClient>,
     workspaces: Vec<WsClient>,
     exports: Vec<Exported>,
-    icons: HashMap<ObjectId, IconRecord>,
+    pub icons: HashMap<ObjectId, IconRecord>,
 }
 
 impl ShellState {

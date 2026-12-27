@@ -42,9 +42,9 @@ use crate::wayland::xdg_shell::{
 
 use crate::config::rcxml::XwaylandMode;
 
-pub use msg::{WmCommand, X11Bridge};
+pub use msg::{HostEvent, WmCommand, X11Bridge};
 
-use msg::{HostEvent, WindowInfo};
+use msg::WindowInfo;
 use server::HeldDisplay;
 
 /// How an X window should appear once its `wl_surface` is known.
@@ -56,7 +56,7 @@ enum Presence {
     Skip,
 }
 
-struct XWin {
+pub struct XWin {
     info: WindowInfo,
     presence: Presence,
     surface: Option<WlSurface>,
@@ -91,9 +91,9 @@ pub struct XwaylandState {
     grab_global: Option<GlobalId>,
     roles: HashMap<ObjectId, XwaylandSurfaceV1>,
     surface_ids: HashMap<u32, WlSurface>,
-    serial_surfaces: HashMap<u64, WlSurface>,
-    serial_windows: HashMap<u64, u32>,
-    windows: HashMap<u32, XWin>,
+    pub serial_surfaces: HashMap<u64, WlSurface>,
+    pub serial_windows: HashMap<u64, u32>,
+    pub windows: HashMap<u32, XWin>,
     pub unmanaged: Vec<Unmanaged>,
     grab: Option<WlSurface>,
     grabs: Vec<wayland_protocols::xwayland::keyboard_grab::zv1::server::zwp_xwayland_keyboard_grab_v1::ZwpXwaylandKeyboardGrabV1>,

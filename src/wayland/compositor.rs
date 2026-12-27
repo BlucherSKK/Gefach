@@ -598,6 +598,25 @@ impl Dispatch<WlSurface, SurfaceData> for GefachState {
             _ => {}
         }
     }
+
+    fn destroyed(
+        state: &mut Self,
+        _client: wayland_server::backend::ClientId,
+        resource: &WlSurface,
+        data: &SurfaceData,
+    ) {
+        // Client disconnect does not send `wl_surface.destroy`. Drop the
+        // buffer here so its shm pool is unmapped with the client. A layer
+        // role is also taken off the output.
+        let is_layer = {
+            let mut st = data.inner.lock().unwrap();
+            st.buffer = None;
+            matches!(st.role, SurfaceRole::LayerSurface)
+        };
+        if is_layer {
+            state.on_layer_surface_removed(resource);
+        }
+    }
 }
 
 impl GlobalDispatch<WlSubcompositor, ()> for GefachState {

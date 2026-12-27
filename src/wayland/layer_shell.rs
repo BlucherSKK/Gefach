@@ -88,7 +88,13 @@ impl LayerSurfaceHandle {
             }
             st.wl_surface.clone()
         };
-        SurfaceData::of(&wl).is_some_and(|sd| sd.inner.lock().unwrap().buffer.is_some())
+        // The shm buffer is released after the GLES upload, but the layer stays
+        // mapped. A null commit clears `buffer_px`.
+        SurfaceData::of(&wl).is_some_and(|sd| {
+            let st = sd.inner.lock().unwrap();
+            (st.buffer_px.0 > 0 && st.buffer_px.1 > 0)
+                || st.buffer.as_ref().is_some_and(Resource::is_alive)
+        })
     }
 
     pub fn has_exclusive_keyboard(&self) -> bool {

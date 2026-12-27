@@ -24,7 +24,6 @@ use wayland_server::Display;
 
 use crate::output::layout::select_best_mode_index;
 use crate::output::{OutputModeInfo, OutputState};
-use crate::protocols::drm_ext::finish_image_info;
 use crate::protocols::image_copy_capture::finish_image_copy;
 use crate::protocols::screencopy::finish_screencopy;
 use crate::render::software::SoftwareRenderer;
@@ -129,7 +128,7 @@ pub fn run_headless(
             move |_deadline, _meta, d| {
                 d.state.tick_timers();
                 let _ = d.display.dispatch_clients(&mut d.state);
-                finish_image_info(&mut d.state);
+                d.state.after_dispatch();
                 let _ = d.display.flush_clients();
                 TimeoutAction::ToDuration(Duration::from_millis(16))
             },

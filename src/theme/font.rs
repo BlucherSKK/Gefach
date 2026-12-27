@@ -18,7 +18,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -404,16 +404,27 @@ fn is_regular_style_name(stem_lower: &str) -> i32 {
 }
 
 fn read_sfnt_family_name(path: &Path) -> Option<String> {
-    let mut file = File::open(path).ok()?;
-    let mut header = [0u8; 12];
-    file.read_exact(&mut header).ok()?;
-    let tag = &header[0..4];
+    let file = File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(16 * 1024 * 1024).read_to_end(&mut bytes).ok()?;
+    sfnt_family_name(&bytes)
+}
+
+/// Family name from an SFNT (`name` id 16, else id 1). Garbage returns `None`.
+pub fn sfnt_family_name(bytes: &[u8]) -> Option<String> {
+    if bytes.len() < 12 || bytes.len() > 16 * 1024 * 1024 {
+        return None;
+    }
+    let tag = &bytes[0..4];
     if tag != [0, 1, 0, 0] && tag != b"OTTO" && tag != b"true" {
         return None;
     }
-    let num_tables = u16::from_be_bytes([header[4], header[5]]) as usize;
-    let mut table_dir = vec![0u8; num_tables.min(64) * 16];
-    file.read_exact(&mut table_dir).ok()?;
+    let num_tables = u16::from_be_bytes([bytes[4], bytes[5]]) as usize;
+    let dir_end = 12usize.checked_add(num_tables.min(64).checked_mul(16)?)?;
+    if dir_end > bytes.len() {
+        return None;
+    }
+    let table_dir = &bytes[12..dir_end];
     let mut name_offset = None;
     let mut name_len = 0usize;
     for chunk in table_dir.chunks_exact(16) {
@@ -423,13 +434,15 @@ fn read_sfnt_family_name(path: &Path) -> Option<String> {
             break;
         }
     }
-    let offset = name_offset?;
+    let offset = name_offset? as usize;
     if name_len < 6 || name_len > 256 * 1024 {
         return None;
     }
-    file.seek(SeekFrom::Start(u64::from(offset))).ok()?;
-    let mut data = vec![0u8; name_len];
-    file.read_exact(&mut data).ok()?;
+    let name_end = offset.checked_add(name_len)?;
+    if name_end > bytes.len() {
+        return None;
+    }
+    let data = &bytes[offset..name_end];
     let count = u16::from_be_bytes([data[2], data[3]]) as usize;
     let str_offset = u16::from_be_bytes([data[4], data[5]]) as usize;
     let mut family_1 = None;

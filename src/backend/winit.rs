@@ -32,7 +32,6 @@ use winit::window::{Window, WindowId};
 
 use crate::input::{AxisSource, ButtonState, InputEvent, KeyState, handle_input_event};
 use crate::output::{OutputModeInfo, OutputState};
-use crate::protocols::drm_ext::finish_image_info;
 use crate::protocols::image_copy_capture::finish_image_copy;
 use crate::protocols::screencopy::finish_screencopy;
 use crate::render::egl::{
@@ -511,7 +510,7 @@ pub fn run_winit(
         }
 
         let _ = data.display.dispatch_clients(&mut data.state);
-        finish_image_info(&mut data.state);
+        data.state.after_dispatch();
         let _ = data.display.flush_clients();
         let wait = if data.state.output_needs_redraw(0) {
             Duration::from_millis(8)

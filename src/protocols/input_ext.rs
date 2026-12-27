@@ -73,10 +73,10 @@ struct TextInput {
     serial: u32,
 }
 
-struct PendingText {
+pub struct PendingText {
     enable: Option<bool>,
     surrounding: Option<(String, i32, i32)>,
-    cursor: Option<(i32, i32, i32, i32)>,
+    pub cursor: Option<(i32, i32, i32, i32)>,
     content_hint: ContentHint,
     content_purpose: ContentPurpose,
 }
@@ -119,7 +119,7 @@ struct PadBinding {
 
 pub struct InputExtState {
     text_inputs: Vec<TextInput>,
-    pending: HashMap<ObjectId, PendingText>,
+    pub pending: HashMap<ObjectId, PendingText>,
     im: Option<ZwpInputMethodV2>,
     im_grab: Option<ZwpInputMethodKeyboardGrabV2>,
     im_pending: ImPending,
@@ -641,6 +641,21 @@ impl Dispatch<ZwpTextInputV3, ()> for GefachState {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn destroyed(
+        state: &mut Self,
+        _client: wayland_server::backend::ClientId,
+        resource: &ZwpTextInputV3,
+        _: &(),
+    ) {
+        // `kill -9` does not send `destroy`. Drop the pending commit and the
+        // object or the next client that reuses this id inherits them.
+        state.labwc.input.text_inputs.retain(|t| t.resource.id() != resource.id());
+        state.labwc.input.pending.remove(&resource.id());
+        if state.labwc.input.focused_text.as_ref() == Some(&resource.id()) {
+            state.labwc.input.focused_text = None;
         }
     }
 }

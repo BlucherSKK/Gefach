@@ -1,5 +1,7 @@
 /target
 /target-debian
+/fuzz/target
+/fuzz/artifacts
 /isolated_test/.cache
 /isolated_test/.runtime
 *.qcow2

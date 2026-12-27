@@ -77,6 +77,10 @@ pub struct KeyboardState {
     pub forward_to_focus: bool,
     active_layout: usize,
     focus: Option<WlSurface>,
+    /// `false` when `focus` was stored but `wl_keyboard.enter` was not sent.
+    /// That happens inside `wl_client_destroy`: the target is alive, and the
+    /// keyboard object cannot take an event until dispatch returns.
+    focus_sent: bool,
     resources: Vec<WlKeyboard>,
 }
 
@@ -145,12 +149,23 @@ impl KeyboardState {
             forward_to_focus: true,
             active_layout: 0,
             focus: None,
+            focus_sent: true,
             resources: Vec::new(),
         }
     }
 
     pub fn keymap_string(&self) -> &str {
         &self.keymap_text
+    }
+
+    /// Layout names last passed to [`Self::reload_keymap`], such as `us,ru`.
+    pub fn layout_name(&self) -> &str {
+        &self.layout_str
+    }
+
+    /// Bits in `xkb_state.serialize_mods(STATE_MODS_DEPRESSED)`.
+    pub fn depressed_mods(&self) -> u32 {
+        self.xkb_state.serialize_mods(xkb::STATE_MODS_DEPRESSED)
     }
 
     pub fn repeat_pair(&self) -> (i32, i32) {
@@ -246,21 +261,31 @@ impl KeyboardState {
         self.focus.as_ref()
     }
 
+    /// The seat does not yet show `desired` to the client.
+    pub fn focus_needs_send(&self, desired: Option<&WlSurface>) -> bool {
+        self.focus.as_ref() != desired || !self.focus_sent
+    }
+
     pub fn set_focus(&mut self, next: Option<WlSurface>, serial: u32) {
-        if self.focus == next {
+        let same = self.focus == next;
+        if same && (self.focus_sent || next.is_none()) {
+            self.focus_sent = true;
             return;
         }
         self.resources.retain(Resource::is_alive);
-        if let Some(prev) = self.focus.take() {
-            if prev.is_alive() {
-                if let Some(prev_client) = prev.client() {
-                    for kb in &self.resources {
-                        if kb.client().as_ref() == Some(&prev_client) {
-                            kb.leave(serial, &prev);
+        if !same {
+            if let Some(prev) = self.focus.take() {
+                if prev.is_alive() {
+                    if let Some(prev_client) = prev.client() {
+                        for kb in &self.resources {
+                            if kb.client().as_ref() == Some(&prev_client) {
+                                kb.leave(serial, &prev);
+                            }
                         }
                     }
                 }
             }
+            self.focus_sent = false;
         }
         if let Some(ref target) = next {
             if target.is_alive() {
@@ -269,10 +294,13 @@ impl KeyboardState {
                         if kb.client().as_ref() == Some(&target_client) {
                             kb.enter(serial, target, Vec::new());
                             self.send_modifiers_to(kb, serial);
+                            self.focus_sent = true;
                         }
                     }
                 }
             }
+        } else {
+            self.focus_sent = true;
         }
         self.focus = next;
     }
@@ -777,6 +805,7 @@ impl Dispatch<WlSeat, ()> for GefachState {
                         let serial = crate::types::next_serial();
                         kb.enter(serial, &focused, Vec::new());
                         state.seat.keyboard.send_modifiers_to(&kb, serial);
+                        state.seat.keyboard.focus_sent = true;
                     }
                 }
                 state.seat.keyboard.resources.retain(Resource::is_alive);

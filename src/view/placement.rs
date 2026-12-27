@@ -30,14 +30,21 @@ pub fn place_window(
     cascade_index: usize,
     rc: &RcXml,
 ) -> Point<i32, Logical> {
-    let outer_w = client_size.w + metrics.border_width * 2;
-    let outer_h = client_size.h + metrics.border_width * 2 + metrics.titlebar_height;
+    let outer_w = client_size.w.saturating_add(metrics.border_width.saturating_mul(2));
+    let outer_h = client_size
+        .h
+        .saturating_add(metrics.border_width.saturating_mul(2))
+        .saturating_add(metrics.titlebar_height);
 
     let clamp_to_usable = |ox: i32, oy: i32| -> Point<i32, Logical> {
         let min_x = usable_area.loc.x;
         let min_y = usable_area.loc.y;
-        let max_x = (usable_area.loc.x + usable_area.size.w - outer_w).max(min_x);
-        let max_y = (usable_area.loc.y + usable_area.size.h - outer_h).max(min_y);
+        // A window wider than the usable area used to make `max < min`, and
+        // `i32::clamp` panics on that.
+        let max_x =
+            usable_area.loc.x.saturating_add(usable_area.size.w).saturating_sub(outer_w).max(min_x);
+        let max_y =
+            usable_area.loc.y.saturating_add(usable_area.size.h).saturating_sub(outer_h).max(min_y);
         let final_ox = ox.clamp(min_x, max_x);
         let final_oy = oy.clamp(min_y, max_y);
         Point::from((
@@ -48,8 +55,10 @@ pub fn place_window(
 
     match policy {
         PlacementPolicy::Center => {
-            let ox = usable_area.loc.x + (usable_area.size.w - outer_w) / 2;
-            let oy = usable_area.loc.y + (usable_area.size.h - outer_h) / 2;
+            let ox =
+                usable_area.loc.x.saturating_add(usable_area.size.w.saturating_sub(outer_w) / 2);
+            let oy =
+                usable_area.loc.y.saturating_add(usable_area.size.h.saturating_sub(outer_h) / 2);
             clamp_to_usable(ox, oy)
         }
         PlacementPolicy::Cursor => {
@@ -60,21 +69,43 @@ pub fn place_window(
         PlacementPolicy::Cascade => {
             let step_x = rc.cascade_offset_x.max(12);
             let step_y = rc.cascade_offset_y.max(12);
-            let max_steps_x = ((usable_area.size.w - outer_w).max(0) / step_x).max(1) as usize;
-            let max_steps_y = ((usable_area.size.h - outer_h).max(0) / step_y).max(1) as usize;
+            let max_steps_x =
+                (usable_area.size.w.saturating_sub(outer_w).max(0) / step_x).max(1) as usize;
+            let max_steps_y =
+                (usable_area.size.h.saturating_sub(outer_h).max(0) / step_y).max(1) as usize;
             let steps = max_steps_x.min(max_steps_y).max(1);
             let idx = cascade_index % steps;
-            let ox = usable_area.loc.x + rc.gap + (idx as i32 + 1) * step_x;
-            let oy = usable_area.loc.y + rc.gap + (idx as i32 + 1) * step_y;
+            let ox = usable_area
+                .loc
+                .x
+                .saturating_add(rc.gap)
+                .saturating_add((idx as i32).saturating_add(1).saturating_mul(step_x));
+            let oy = usable_area
+                .loc
+                .y
+                .saturating_add(rc.gap)
+                .saturating_add((idx as i32).saturating_add(1).saturating_mul(step_y));
             clamp_to_usable(ox, oy)
         }
         PlacementPolicy::Automatic => {
             // Grid search for position minimizing overlap area with existing windows.
             let step = 32;
-            let min_x = usable_area.loc.x + rc.gap;
-            let min_y = usable_area.loc.y + rc.gap;
-            let max_x = (usable_area.loc.x + usable_area.size.w - outer_w - rc.gap).max(min_x);
-            let max_y = (usable_area.loc.y + usable_area.size.h - outer_h - rc.gap).max(min_y);
+            let min_x = usable_area.loc.x.saturating_add(rc.gap);
+            let min_y = usable_area.loc.y.saturating_add(rc.gap);
+            let max_x = usable_area
+                .loc
+                .x
+                .saturating_add(usable_area.size.w)
+                .saturating_sub(outer_w)
+                .saturating_sub(rc.gap)
+                .max(min_x);
+            let max_y = usable_area
+                .loc
+                .y
+                .saturating_add(usable_area.size.h)
+                .saturating_sub(outer_h)
+                .saturating_sub(rc.gap)
+                .max(min_y);
 
             let mut best = (min_x, min_y);
             let mut best_overlap = i64::MAX;
@@ -98,9 +129,17 @@ pub fn place_window(
                             return clamp_to_usable(best.0, best.1);
                         }
                     }
-                    x += step;
+                    let next = x.saturating_add(step);
+                    if next == x {
+                        break;
+                    }
+                    x = next;
                 }
-                y += step;
+                let next = y.saturating_add(step);
+                if next == y {
+                    break;
+                }
+                y = next;
             }
             clamp_to_usable(best.0, best.1)
         }
