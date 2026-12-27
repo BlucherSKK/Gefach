@@ -187,6 +187,8 @@ pub struct UdevData {
     pub display: Display<GefachState>,
     seat: Arc<Mutex<Seat>>,
     libinput: Libinput,
+    /// Live devices so a Reconfigure can apply `<libinput>` again.
+    input_devices: Vec<input::Device>,
     gpus: Vec<GpuBackend>,
     active: bool,
     pending_pause: Arc<Mutex<Option<bool>>>,
@@ -1497,6 +1499,12 @@ fn dispatch_extra_input(data: &mut UdevData, ev: LiEvent) {
         LiEvent::Device(input::event::device::DeviceEvent::Added(ev)) => {
             let mut dev = input::event::EventTrait::device(&ev);
             apply_libinput_config(&data.state, &mut dev);
+            data.input_devices.push(dev);
+        }
+        LiEvent::Device(input::event::device::DeviceEvent::Removed(ev)) => {
+            let gone = input::event::EventTrait::device(&ev);
+            let sysname = gone.sysname().to_string();
+            data.input_devices.retain(|dev| dev.sysname() != sysname);
         }
         LiEvent::TabletPad(TabletPadEvent::Ring(ev)) => {
             let dev = ev.device();
@@ -1610,6 +1618,7 @@ pub fn run_udev(
         display,
         seat,
         libinput,
+        input_devices: Vec::new(),
         gpus,
         active: true,
         pending_pause,
@@ -1695,6 +1704,9 @@ pub fn run_udev(
         if data.state.pending_reconfigure {
             data.state.pending_reconfigure = false;
             data.state.reconfigure();
+            for dev in &mut data.input_devices {
+                apply_libinput_config(&data.state, dev);
+            }
         }
         handle_pending_output_reconfig(&mut data);
         data.state.tick_timers();

@@ -780,7 +780,33 @@ impl Dispatch<WpLinuxDrmSyncobjTimelineV1, u32> for GefachState {
         _: &DisplayHandle,
         _: &mut DataInit<'_, Self>,
     ) {
-        state.labwc.drm.timelines.remove(&resource.id());
+        drop_timeline(state, resource.id());
+    }
+
+    fn destroyed(
+        state: &mut Self,
+        _client: wayland_server::backend::ClientId,
+        resource: &WpLinuxDrmSyncobjTimelineV1,
+        _: &u32,
+    ) {
+        drop_timeline(state, resource.id());
+    }
+}
+
+fn drop_timeline(state: &mut GefachState, id: ObjectId) {
+    let Some(handle) = state.labwc.drm.timelines.remove(&id) else {
+        return;
+    };
+    if let Some(card) = state.labwc.drm.card.as_ref() {
+        let _ = card.destroy_syncobj(handle);
+    }
+    for slot in &mut state.labwc.drm.surfaces {
+        if slot.acquire.as_ref().is_some_and(|(timeline, _)| *timeline == id) {
+            slot.acquire = None;
+        }
+        if slot.release.as_ref().is_some_and(|(timeline, _)| *timeline == id) {
+            slot.release = None;
+        }
     }
 }
 

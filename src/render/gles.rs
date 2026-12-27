@@ -88,6 +88,15 @@ void main() {
 
 const INITIAL_VBO_BYTES: i32 = 64 * 6 * 6 * 4;
 const SURFACE_IDLE_EVICT_FRAMES: u64 = 120;
+
+/// Drop a cached surface texture. A live `wl_shm` surface whose buffer was
+/// already released has no pixels left except this texture.
+fn evict_cached_surface(alive: bool, frames_since_draw: u64, pixels_only_in_texture: bool) -> bool {
+    if !alive {
+        return true;
+    }
+    frames_since_draw > SURFACE_IDLE_EVICT_FRAMES && !pixels_only_in_texture
+}
 const SURFACE_CACHE_SOFT_CAP: usize = 512;
 /// `GL_BGRA`. GLES2 does not require it; a failed read falls back to `GL_RGBA`.
 const GL_BGRA: u32 = 0x80E1;
@@ -387,9 +396,9 @@ impl GlesRenderer {
         let frame_gen = self.frame_gen;
         let mut dead_surfaces = Vec::new();
         for (id, c) in &self.surface_cache {
-            if !c.surface.is_alive()
-                || frame_gen.saturating_sub(c.last_used_gen) > SURFACE_IDLE_EVICT_FRAMES
-            {
+            let idle_for = frame_gen.saturating_sub(c.last_used_gen);
+            let only_texture = SurfaceData::pixels_live_only_in_texture(&c.surface);
+            if evict_cached_surface(c.surface.is_alive(), idle_for, only_texture) {
                 dead_surfaces.push(id.clone());
             }
         }
@@ -403,7 +412,14 @@ impl GlesRenderer {
             let mut by_age: Vec<(u64, ObjectId)> = self
                 .surface_cache
                 .iter()
-                .filter(|(_, c)| c.last_used_gen < frame_gen)
+                .filter(|(_, c)| {
+                    c.last_used_gen < frame_gen
+                        && evict_cached_surface(
+                            c.surface.is_alive(),
+                            frame_gen.saturating_sub(c.last_used_gen),
+                            SurfaceData::pixels_live_only_in_texture(&c.surface),
+                        )
+                })
                 .map(|(id, c)| (c.last_used_gen, id.clone()))
                 .collect();
             by_age.sort_unstable_by_key(|(g, _)| *g);
@@ -1290,8 +1306,19 @@ unsafe fn compile_shader(gl: &glow::Context, kind: u32, src: &str) -> Result<glo
 
 #[cfg(test)]
 mod tests {
-    use super::{WlTransform, surface_sample_uvs, swizzle_readback};
+    use super::{
+        SURFACE_IDLE_EVICT_FRAMES, WlTransform, evict_cached_surface, surface_sample_uvs,
+        swizzle_readback,
+    };
     use crate::types::Transform;
+
+    #[test]
+    fn released_shm_texture_survives_the_idle_limit() {
+        assert!(!evict_cached_surface(true, SURFACE_IDLE_EVICT_FRAMES + 1, true));
+        assert!(evict_cached_surface(true, SURFACE_IDLE_EVICT_FRAMES + 1, false));
+        assert!(evict_cached_surface(false, 0, true));
+        assert!(!evict_cached_surface(true, SURFACE_IDLE_EVICT_FRAMES, false));
+    }
 
     #[test]
     fn normal_uv_covers_the_buffer() {

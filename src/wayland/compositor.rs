@@ -262,6 +262,17 @@ impl SurfaceData {
             buf.release();
         }
     }
+
+    /// The shm pool was released after the GLES upload. The only copy of the
+    /// pixels is the cached texture, so dropping that texture blanks the window
+    /// until the client commits again.
+    pub fn pixels_live_only_in_texture(surface: &WlSurface) -> bool {
+        let Some(data) = Self::of(surface) else {
+            return false;
+        };
+        let st = data.inner.lock().unwrap();
+        st.shm_released && st.buffer.is_none()
+    }
 }
 
 /// Recursively fire pending `wl_callback.done(time_msec)` on `surface` and its subsurfaces.
