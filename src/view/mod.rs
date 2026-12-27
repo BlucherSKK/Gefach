@@ -68,6 +68,8 @@ pub struct View {
     pub skip_taskbar: bool,
     pub fixed_position: bool,
     pub placed: bool,
+    /// The window is attached to an `xdg_toplevel_drag_v1` and must not receive the drop.
+    pub dnd_passthrough: bool,
 
     // Cached rendered SSD
     pub cached_ssd: Option<CachedSsd>,
@@ -96,6 +98,7 @@ impl View {
             skip_taskbar: false,
             fixed_position: false,
             placed: false,
+            dnd_passthrough: false,
             cached_ssd: None,
             ssd_dirty: true,
             last_ssd_key: None,

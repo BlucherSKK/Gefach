@@ -17,7 +17,8 @@
 //!
 //! Clipboard selection and pointer drag-and-drop share `wl_data_device`. A drag keeps
 //! the implicit button grab on the origin surface and delivers `enter`/`motion`/`drop`
-//! to the client under the pointer.
+//! to the client under the pointer. `xdg_toplevel_drag_v1` can move a window with that
+//! same grab.
 
 use std::os::unix::io::AsFd;
 use std::sync::{Arc, Mutex};
@@ -52,6 +53,7 @@ use wayland_server::{Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, 
 
 use crate::types::{Logical, Point, next_serial};
 use crate::wayland::compositor::{SurfaceData, SurfaceRole};
+use crate::wayland::toplevel_drag::ToplevelDragSession;
 
 use crate::state::GefachState;
 
@@ -202,6 +204,7 @@ pub struct DataDeviceState {
     _primary_global: GlobalId,
     _wlr_dc_global: GlobalId,
     _ext_dc_global: GlobalId,
+    _toplevel_drag_global: GlobalId,
     pub clipboard: Option<ActiveSelection>,
     pub primary: Option<ActiveSelection>,
     pub data_devices: Vec<WlDataDevice>,
@@ -209,6 +212,7 @@ pub struct DataDeviceState {
     pub wlr_devices: Vec<ZwlrDataControlDeviceV1>,
     pub ext_devices: Vec<ExtDataControlDeviceV1>,
     drag: Option<Drag>,
+    pub toplevel_drags: Vec<ToplevelDragSession>,
 }
 
 impl DataDeviceState {
@@ -221,6 +225,7 @@ impl DataDeviceState {
                 .create_global::<GefachState, ZwlrDataControlManagerV1, ()>(2, ()),
             _ext_dc_global: display
                 .create_global::<GefachState, ExtDataControlManagerV1, ()>(1, ()),
+            _toplevel_drag_global: Self::toplevel_drag_global(display),
             clipboard: None,
             primary: None,
             data_devices: Vec::new(),
@@ -228,7 +233,12 @@ impl DataDeviceState {
             wlr_devices: Vec::new(),
             ext_devices: Vec::new(),
             drag: None,
+            toplevel_drags: Vec::new(),
         }
+    }
+
+    pub(crate) fn drag_source_handle(&self) -> Option<WlDataSource> {
+        self.drag.as_ref().filter(|drag| drag.grabbing).and_then(|drag| drag.source.clone())
     }
 
     pub fn drag_grabbing(&self) -> bool {
@@ -295,6 +305,11 @@ impl DataDeviceState {
             .as_ref()
             .is_some_and(|drag| drag.focus.as_ref().is_some_and(|focus| focus.rejected));
         let has_focus = self.drag.as_ref().is_some_and(|drag| drag.focus.is_some());
+        let attached = self.current_toplevel_attachment().is_some();
+        if (!has_focus || rejected) && attached {
+            self.complete_unowned_toplevel_drop();
+            return;
+        }
         if !has_focus || rejected {
             if let Some(drag) = &mut self.drag {
                 drag.grabbing = false;
@@ -325,25 +340,33 @@ impl DataDeviceState {
         }
         let chosen = self.drag.as_ref().map(|drag| drag.chosen).unwrap_or(DND_NONE);
         if chosen == DND_NONE {
-            self.cancel_drag(dh);
+            if self.current_toplevel_attachment().is_some() {
+                self.complete_unowned_toplevel_drop();
+            } else {
+                self.cancel_drag(dh);
+            }
             return;
         }
         self.send_chosen_action(chosen);
-        let Some(drag) = &mut self.drag else {
-            return;
-        };
-        drag.dropped = true;
-        if let Some(focus) = &drag.focus {
-            if focus.device.is_alive() {
-                focus.device.drop();
+        let source = {
+            let Some(drag) = &mut self.drag else {
+                return;
+            };
+            drag.dropped = true;
+            if let Some(focus) = &drag.focus {
+                if focus.device.is_alive() {
+                    focus.device.drop();
+                }
             }
-        }
-        if let Some(source) = &drag.source {
+            drag.source.clone()
+        };
+        let source_alive = source.as_ref().is_some_and(|source| source.is_alive());
+        if let Some(source) = &source {
             if source.is_alive() && source.version() >= 3 {
                 source.dnd_drop_performed();
             }
+            self.mark_toplevel_drag_ended(source);
         }
-        let source_alive = drag.source.as_ref().is_some_and(|source| source.is_alive());
         if !source_alive {
             self.drag = None;
         }
@@ -363,7 +386,31 @@ impl DataDeviceState {
                 if source.is_alive() && source.version() >= 3 {
                     source.cancelled();
                 }
+                self.mark_toplevel_drag_ended(source);
             }
+        }
+    }
+
+    /// Button released with a toplevel attached and no accepting drop target.
+    /// The source hears a finished drop, so the client keeps the new window.
+    pub fn complete_unowned_toplevel_drop(&mut self) {
+        let Some(drag) = self.drag.take() else {
+            return;
+        };
+        if let Some(focus) = &drag.focus {
+            if focus.device.is_alive() {
+                focus.device.leave();
+            }
+        }
+        if let Some(source) = &drag.source {
+            if source.is_alive() {
+                source.target(None);
+                if source.version() >= 3 {
+                    source.dnd_drop_performed();
+                    source.dnd_finished();
+                }
+            }
+            self.mark_toplevel_drag_ended(source);
         }
     }
 
@@ -989,6 +1036,7 @@ impl Dispatch<WlDataSource, SourceMimes> for GefachState {
                     } else {
                         state.data_device_state.cancel_drag(&dh);
                     }
+                    state.settle_toplevel_drag(false);
                 }
             }
             _ => {}
@@ -1012,6 +1060,9 @@ impl Dispatch<WlDataDevice, ()> for GefachState {
                 ..
             } => {
                 if let Some(source) = source.as_ref() {
+                    if crate::wayland::toplevel_drag::reject_selection_source(state, source) {
+                        return;
+                    }
                     if source_already_used(source) {
                         resource.post_error(
                             wl_data_device::Error::UsedSource,
@@ -1075,6 +1126,7 @@ impl Dispatch<WlDataDevice, ()> for GefachState {
                     }
                 } else if state.data_device_state.drag.is_some() {
                     state.data_device_state.cancel_drag(&dh);
+                    state.settle_toplevel_drag(false);
                 }
                 if let Some(source) = source.as_ref() {
                     mark_source_used(source);
@@ -1104,6 +1156,7 @@ impl Dispatch<WlDataDevice, ()> for GefachState {
                 let under = state.surface_under(pos);
                 let mods = state.seat.keyboard.modifier_state();
                 state.data_device_state.drag_motion(&dh, under, 0, mods.ctrl, mods.shift);
+                state.sync_toplevel_drag_window();
             }
             _ => {}
         }

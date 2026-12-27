@@ -388,6 +388,7 @@ fn handle_keyboard(state: &mut GefachState, keycode: u32, key_state: KeyState, t
     if cancel_drag {
         let dh = state.display_handle.clone();
         state.data_device_state.cancel_drag(&dh);
+        state.settle_toplevel_drag(false);
         return;
     }
     if state.data_device_state.drag_grabbing() {
@@ -491,6 +492,21 @@ fn handle_pointer_motion(state: &mut GefachState, pos: Point<f64, Logical>, time
     state.cursor_last_activity = Instant::now();
     state.cursor_hidden = false;
 
+    if state.data_device_state.drag_grabbing() {
+        state.sync_toplevel_drag_window();
+        if state.interactive_move.is_some() || state.interactive_resize.is_some() {
+            state.update_interactive_grab(pos);
+        }
+        let under = state.surface_under(pos);
+        let mods = state.seat.keyboard.modifier_state();
+        let dh = state.display_handle.clone();
+        state.data_device_state.drag_motion(&dh, under, time_msec, mods.ctrl, mods.shift);
+        if !state.data_device_state.drag_grabbing() {
+            state.settle_toplevel_drag(false);
+        }
+        return;
+    }
+
     if state.interactive_move.is_some() || state.interactive_resize.is_some() {
         state.update_interactive_grab(pos);
         return;
@@ -499,14 +515,6 @@ fn handle_pointer_motion(state: &mut GefachState, pos: Point<f64, Logical>, time
     if let Some(ref mut menu) = state.open_menu {
         let font_sz = state.rc.font_menu_item.size + 2.0;
         menu.update_hover(pos, &state.theme, &state.font, font_sz);
-        return;
-    }
-
-    if state.data_device_state.drag_grabbing() {
-        let under = state.surface_under(pos);
-        let mods = state.seat.keyboard.modifier_state();
-        let dh = state.display_handle.clone();
-        state.data_device_state.drag_motion(&dh, under, time_msec, mods.ctrl, mods.shift);
         return;
     }
 
@@ -575,12 +583,18 @@ fn handle_pointer_button(
     };
 
     if btn_state == ButtonState::Released {
+        let mut ended_toplevel_drag = false;
         if state.data_device_state.drag_grabbing() && state.seat.pointer.buttons_down <= 1 {
             let mods = state.seat.keyboard.modifier_state();
             let dh = state.display_handle.clone();
+            ended_toplevel_drag = state.toplevel_drag_view.is_some();
             state.data_device_state.end_drag_grab(&dh, mods.ctrl, mods.shift);
+            state.settle_toplevel_drag(true);
         }
-        if state.interactive_move.is_some() || state.interactive_resize.is_some() {
+        if ended_toplevel_drag
+            || state.interactive_move.is_some()
+            || state.interactive_resize.is_some()
+        {
             state.finish_interactive_grab();
             state.pending_press = None;
             state.seat.pointer.button(button_code, false, serial, time);

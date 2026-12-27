@@ -23,4 +23,5 @@ pub mod seat;
 pub mod session_lock;
 pub mod shm;
 pub mod socket;
+pub mod toplevel_drag;
 pub mod xdg_shell;

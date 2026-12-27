@@ -157,6 +157,8 @@ pub struct GefachState {
     pub cursor_last_activity: Instant,
     pub cursor_manager: CursorManager,
     pub interactive_move: Option<InteractiveMove>,
+    /// View currently moved by `xdg_toplevel_drag_v1`, if the drag is still positioning it.
+    pub toplevel_drag_view: Option<u64>,
     pub interactive_resize: Option<InteractiveResize>,
     pub snap_preview: Option<Rectangle<i32, Logical>>,
     pub pending_press: Option<PendingButtonPress>,
@@ -278,6 +280,7 @@ impl GefachState {
             cursor_last_activity: Instant::now(),
             cursor_manager: CursorManager::new(),
             interactive_move: None,
+            toplevel_drag_view: None,
             interactive_resize: None,
             snap_preview: None,
             pending_press: None,
@@ -313,8 +316,15 @@ impl GefachState {
 
         if let Some(idx) = self.view_index_by_surface(surface) {
             let vid = self.views[idx].id;
+            let unmapped = SurfaceData::of(surface)
+                .is_some_and(|data| data.inner.lock().unwrap().buffer.is_none());
+            if unmapped {
+                self.detach_unmapped_toplevel_drag(surface);
+            }
             self.place_view_if_needed(vid);
-            self.views[idx].mark_ssd_dirty();
+            if let Some(idx) = self.view_index_by_id(vid) {
+                self.views[idx].mark_ssd_dirty();
+            }
             return;
         }
 
@@ -619,6 +629,19 @@ impl GefachState {
             return;
         };
         if self.views[idx].placed {
+            return;
+        }
+        let surface = self.views[idx].toplevel.try_wl_surface();
+        let claimed =
+            self.data_device_state.current_toplevel_attachment().is_some_and(|attached| {
+                attached
+                    .toplevel
+                    .data::<ToplevelHandle>()
+                    .and_then(|handle| handle.try_wl_surface())
+                    == surface
+            });
+        if claimed {
+            self.sync_toplevel_drag_window();
             return;
         }
         let geom = self.views[idx].toplevel.geometry();
@@ -978,7 +1001,10 @@ impl GefachState {
         let ws = self.workspaces.current;
         for layer in [StackingLayer::Top, StackingLayer::Normal, StackingLayer::Bottom] {
             for view in self.views.iter().rev() {
-                if view.stacking != layer || !view.is_visible_on_workspace(ws) {
+                if view.dnd_passthrough
+                    || view.stacking != layer
+                    || !view.is_visible_on_workspace(ws)
+                {
                     continue;
                 }
                 let metrics = view.ssd_metrics(&self.theme, &self.rc);
@@ -1065,6 +1091,9 @@ impl GefachState {
             let Some((root_vid, surf_origin)) = self.popup_surface_origin(p) else {
                 continue;
             };
+            if self.views.iter().any(|view| view.id == root_vid && view.dnd_passthrough) {
+                continue;
+            }
             let rel = Point::new(pt.x - surf_origin.x as f64, pt.y - surf_origin.y as f64);
             if let Some((surf, local)) =
                 crate::wayland::compositor::surface_hit_test(&p.wl_surface, rel)
@@ -1331,6 +1360,75 @@ impl GefachState {
         }
         if self.interactive_resize.take().is_some() {
             self.cursor_icon = CursorIcon::Default;
+        }
+    }
+
+    /// Position the toplevel attached to the running drag and start moving it.
+    pub fn sync_toplevel_drag_window(&mut self) {
+        let Some((toplevel, x_offset, y_offset)) = self
+            .data_device_state
+            .current_toplevel_attachment()
+            .map(|attached| (attached.toplevel.clone(), attached.x_offset, attached.y_offset))
+        else {
+            return;
+        };
+        let Some(handle) = toplevel.data::<ToplevelHandle>() else {
+            return;
+        };
+        let Some(surface) = handle.try_wl_surface() else {
+            return;
+        };
+        let Some(idx) = self.view_index_by_surface(&surface) else {
+            return;
+        };
+        let geom = self.views[idx].toplevel.geometry();
+        if geom.size.w <= 0 || geom.size.h <= 0 {
+            return;
+        }
+        let id = self.views[idx].id;
+        self.views[idx].dnd_passthrough = true;
+        if self.interactive_move.as_ref().is_some_and(|mv| mv.view_id == id) {
+            self.toplevel_drag_view = Some(id);
+            return;
+        }
+        let cursor = self.cursor_pos;
+        self.views[idx].location =
+            Point::from((cursor.x.round() as i32 - x_offset, cursor.y.round() as i32 - y_offset));
+        self.views[idx].placed = true;
+        self.views[idx].mark_ssd_dirty();
+        self.toplevel_drag_view = Some(id);
+        self.raise_view(id);
+        self.start_move(id);
+    }
+
+    /// Drop ended. Stop moving the attached window and let it take hits again.
+    pub fn settle_toplevel_drag(&mut self, snap: bool) {
+        for view in &mut self.views {
+            view.dnd_passthrough = false;
+        }
+        let Some(id) = self.toplevel_drag_view.take() else {
+            return;
+        };
+        if self.interactive_move.as_ref().is_some_and(|mv| mv.view_id == id) {
+            if !snap {
+                if let Some(mv) = &mut self.interactive_move {
+                    mv.pending_snap = None;
+                }
+            }
+            self.finish_interactive_grab();
+        }
+    }
+
+    fn detach_unmapped_toplevel_drag(&mut self, surface: &WlSurface) {
+        if !self.data_device_state.clear_toplevel_attachment_for_surface(surface) {
+            return;
+        }
+        let id = self.view_index_by_surface(surface).map(|idx| self.views[idx].id);
+        if let Some(idx) = self.view_index_by_surface(surface) {
+            self.views[idx].dnd_passthrough = false;
+        }
+        if id.is_some() && self.toplevel_drag_view == id {
+            self.settle_toplevel_drag(false);
         }
     }
 
