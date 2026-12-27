@@ -1,0 +1,412 @@
+name: QA fuzz ASan Miri coverage
+
+on:
+  workflow_dispatch:
+    inputs:
+      fuzz_seconds:
+        description: "libFuzzer seconds per target (2–10 min is enough)"
+        required: false
+        default: 120
+        type: number
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qa-fuzz-asan-miri-cov
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  fuzz:
+    name: Fuzz (4 targets)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config clang lld \
+            libudev-dev libinput-dev libseat-dev libgbm-dev libdrm-dev \
+            libwayland-dev libegl-dev libgles-dev libclang-dev
+
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            fuzz
+          shared-key: qa-fuzz
+
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+
+      - name: Run four fuzz targets
+        id: fuzz
+        env:
+          CC: clang
+          CXX: clang++
+          FUZZ_SECONDS: ${{ inputs.fuzz_seconds }}
+        run: |
+          set -uo pipefail
+          mkdir -p reports fuzz-crashes
+          SECS="${FUZZ_SECONDS:-120}"
+          if ! [[ "${SECS}" =~ ^[0-9]+$ ]] || [[ "${SECS}" -lt 30 ]]; then
+            SECS=120
+          fi
+          {
+            echo "fuzz_seconds=${SECS}"
+            echo "commit=${GITHUB_SHA}"
+            echo
+          } | tee reports/fuzz.log
+          failed=0
+          for target in fuzz_rcxml_themerc_menu fuzz_sfnt_and_icons fuzz_xkb_keymap fuzz_wayland_wire; do
+            echo "===== ${target} =====" | tee -a reports/fuzz.log
+            if cargo fuzz run "${target}" --fuzz-dir fuzz -- \
+              -max_total_time="${SECS}" -print_final_stats=1 \
+              >>reports/fuzz.log 2>&1; then
+              echo "${target}: ok" | tee -a reports/fuzz.log
+            else
+              echo "${target}: FAILED" | tee -a reports/fuzz.log
+              failed=1
+            fi
+            if [[ -d "fuzz/artifacts/${target}" ]]; then
+              cp -a "fuzz/artifacts/${target}" "fuzz-crashes/${target}" || true
+            fi
+          done
+          echo "failed=${failed}" >> "${GITHUB_OUTPUT}"
+          python3 - "${failed}" "${SECS}" <<'PY'
+          import pathlib, sys
+          failed = sys.argv[1] != "0"
+          secs = sys.argv[2]
+          log = pathlib.Path("reports/fuzz.log").read_text(encoding="utf-8", errors="replace")
+          crashes = sorted(p.as_posix() for p in pathlib.Path("fuzz-crashes").rglob("*") if p.is_file())
+          status = "FAIL" if failed else "PASS"
+          lines = [
+              f"# Fuzz",
+              "",
+              f"- status: **{status}**",
+              f"- seconds per target: `{secs}`",
+              f"- targets: `fuzz_rcxml_themerc_menu`, `fuzz_sfnt_and_icons`, `fuzz_xkb_keymap`, `fuzz_wayland_wire`",
+              f"- crash files: {len(crashes)}",
+              "",
+          ]
+          if crashes:
+              lines.append("## Crashes")
+              lines.append("")
+              lines.extend(f"- `{c}`" for c in crashes)
+              lines.append("")
+          lines += ["## Log", "", "```", log[-80000:], "```", ""]
+          pathlib.Path("reports/fuzz.md").write_text("\n".join(lines), encoding="utf-8")
+          PY
+          exit "${failed}"
+
+      - name: Upload fuzz report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa-part-fuzz
+          path: |
+            reports/
+            fuzz-crashes/
+          if-no-files-found: warn
+
+  asan:
+    name: ASan / LSan
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libudev-dev libinput-dev libseat-dev libgbm-dev libdrm-dev \
+            libwayland-dev libegl-dev libgles-dev libclang-dev
+
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          targets: x86_64-unknown-linux-gnu
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: qa-asan
+
+      - name: Run tests under AddressSanitizer
+        env:
+          CARGO_INCREMENTAL: "0"
+          RUSTFLAGS: "-Zsanitizer=address"
+          RUSTDOCFLAGS: "-Zsanitizer=address"
+          ASAN_OPTIONS: "detect_leaks=1:abort_on_error=1:detect_stack_use_after_return=1"
+        run: |
+          set -uo pipefail
+          mkdir -p reports
+          failed=0
+          cargo +nightly test --locked --target x86_64-unknown-linux-gnu -- \
+            --skip abrupt_client_disconnect_without_destroy_releases_all_handles_and_fds \
+            --skip two_clients_with_identical_protocol_ids_never_collide \
+            --skip xwayland_destroy_lifecycle_leaves_zero_entries_in_serial_maps \
+            >reports/asan.log 2>&1 || failed=1
+          python3 - "${failed}" <<'PY'
+          import pathlib, sys
+          failed = sys.argv[1] != "0"
+          log = pathlib.Path("reports/asan.log").read_text(encoding="utf-8", errors="replace")
+          status = "FAIL" if failed else "PASS"
+          skipped = (
+              "abrupt_client_disconnect_without_destroy_releases_all_handles_and_fds, "
+              "two_clients_with_identical_protocol_ids_never_collide, "
+              "xwayland_destroy_lifecycle_leaves_zero_entries_in_serial_maps"
+          )
+          text = "\n".join([
+              "# ASan / LSan",
+              "",
+              f"- status: **{status}**",
+              "- command: `RUSTFLAGS=-Zsanitizer=address cargo +nightly test --locked --target x86_64-unknown-linux-gnu`",
+              f"- skipped FD-count tests (ASan holds extra descriptors): {skipped}",
+              "",
+              "## Log",
+              "",
+              "```",
+              log[-80000:],
+              "```",
+              "",
+          ])
+          pathlib.Path("reports/asan.md").write_text(text, encoding="utf-8")
+          PY
+          exit "${failed}"
+
+      - name: Upload ASan report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa-part-asan
+          path: reports/
+          if-no-files-found: warn
+
+  miri:
+    name: Miri
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libudev-dev libinput-dev libseat-dev libgbm-dev libdrm-dev \
+            libwayland-dev libegl-dev libgles-dev libclang-dev
+
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri, rust-src
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: qa-miri
+
+      - name: cargo miri setup
+        run: cargo +nightly miri setup
+
+      - name: Run Miri on xkbcommon and parser tests
+        env:
+          MIRIFLAGS: "-Zmiri-disable-isolation"
+        run: |
+          set -uo pipefail
+          mkdir -p reports
+          failed=0
+          {
+            echo "===== crates/xkbcommon --no-default-features ====="
+            cargo +nightly miri test --manifest-path crates/xkbcommon/Cargo.toml --no-default-features
+            echo "===== gefach --lib theme:: ====="
+            cargo +nightly miri test --lib theme::
+            echo "===== gefach --lib input::cursor:: ====="
+            cargo +nightly miri test --lib input::cursor::
+            echo "===== gefach --lib icons:: ====="
+            cargo +nightly miri test --lib icons::
+          } >reports/miri.log 2>&1 || failed=1
+          python3 - "${failed}" <<'PY'
+          import pathlib, sys
+          failed = sys.argv[1] != "0"
+          log = pathlib.Path("reports/miri.log").read_text(encoding="utf-8", errors="replace")
+          status = "FAIL" if failed else "PASS"
+          text = "\n".join([
+              "# Miri",
+              "",
+              f"- status: **{status}**",
+              "- `crates/xkbcommon` with `--no-default-features` (packed keysym tables, no memmap)",
+              "- `cargo miri test --lib` filters: `theme::`, `input::cursor::`, `icons::`",
+              "- `MIRIFLAGS=-Zmiri-disable-isolation` so theme/icon tests can use tempfile",
+              "- Full compositor `cargo test` is not run under Miri (DRM/libinput/EGL FFI).",
+              "",
+              "## Log",
+              "",
+              "```",
+              log[-80000:],
+              "```",
+              "",
+          ])
+          pathlib.Path("reports/miri.md").write_text(text, encoding="utf-8")
+          PY
+          exit "${failed}"
+
+      - name: Upload Miri report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa-part-miri
+          path: reports/
+          if-no-files-found: warn
+
+  coverage:
+    name: llvm-cov
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libudev-dev libinput-dev libseat-dev libgbm-dev libdrm-dev \
+            libwayland-dev libegl-dev libgles-dev libclang-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: qa-cov
+
+      - name: Install cargo-llvm-cov
+        run: cargo install cargo-llvm-cov --locked
+
+      - name: Generate HTML coverage
+        run: |
+          set -uo pipefail
+          mkdir -p reports coverage-html
+          failed=0
+          cargo llvm-cov --locked --html --output-dir coverage-html \
+            >reports/coverage.log 2>&1 || failed=1
+          python3 - "${failed}" <<'PY'
+          import pathlib, sys
+          failed = sys.argv[1] != "0"
+          log = pathlib.Path("reports/coverage.log").read_text(encoding="utf-8", errors="replace")
+          status = "FAIL" if failed else "PASS"
+          tail = "\n".join(log.splitlines()[-40:])
+          text = "\n".join([
+              "# llvm-cov",
+              "",
+              f"- status: **{status}**",
+              "- HTML: artifact `coverage-html` (`index.html`)",
+              "- `cargo llvm-cov --locked --html`",
+              "",
+              "## Summary",
+              "",
+              "```",
+              tail,
+              "```",
+              "",
+              "## Log (tail)",
+              "",
+              "```",
+              log[-40000:],
+              "```",
+              "",
+          ])
+          pathlib.Path("reports/coverage.md").write_text(text, encoding="utf-8")
+          PY
+          exit "${failed}"
+
+      - name: Upload coverage report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa-part-coverage
+          path: reports/
+          if-no-files-found: warn
+
+      - name: Upload coverage HTML
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-html
+          path: coverage-html/
+          if-no-files-found: warn
+
+  summary:
+    name: Markdown summary
+    runs-on: ubuntu-latest
+    needs: [fuzz, asan, miri, coverage]
+    if: always()
+    steps:
+      - name: Download job reports
+        uses: actions/download-artifact@v4
+        with:
+          pattern: qa-part-*
+          path: parts
+          merge-multiple: true
+
+      - name: Build QA-REPORT.md
+        env:
+          FUZZ: ${{ needs.fuzz.result }}
+          ASAN: ${{ needs.asan.result }}
+          MIRI: ${{ needs.miri.result }}
+          COV: ${{ needs.coverage.result }}
+        run: |
+          python3 - <<'PY'
+          import os, pathlib
+          parts = pathlib.Path("parts")
+          def read(name):
+              p = parts / name
+              if p.is_file():
+                  return p.read_text(encoding="utf-8", errors="replace")
+              return f"_missing {name}_\n"
+          run_url = f"{os.environ.get('GITHUB_SERVER_URL','')}/{os.environ.get('GITHUB_REPOSITORY','')}/actions/runs/{os.environ.get('GITHUB_RUN_ID','')}"
+          jobs = [
+              ("fuzz", os.environ.get("FUZZ", "?")),
+              ("asan", os.environ.get("ASAN", "?")),
+              ("miri", os.environ.get("MIRI", "?")),
+              ("coverage", os.environ.get("COV", "?")),
+          ]
+          overall = "PASS" if all(s == "success" for _, s in jobs) else "FAIL"
+          out = [
+              "# QA report: fuzz, ASan, Miri, coverage",
+              "",
+              f"- overall: **{overall}**",
+              f"- commit: `{os.environ.get('GITHUB_SHA','')}`",
+              f"- run: {run_url}",
+              f"- ref: `{os.environ.get('GITHUB_REF','')}`",
+              "",
+              "Nothing was published. This workflow only uploads artifacts.",
+              "",
+              "| Job | Result |",
+              "| --- | --- |",
+          ]
+          out.extend(f"| {name} | `{status}` |" for name, status in jobs)
+          out += ["", "---", "", read("fuzz.md"), "---", "", read("asan.md"), "---", "", read("miri.md"), "---", "", read("coverage.md")]
+          pathlib.Path("QA-REPORT.md").write_text("\n".join(out), encoding="utf-8")
+          PY
+
+      - name: Upload QA-REPORT.md
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: QA-REPORT-fuzz-asan-miri-cov
+          path: QA-REPORT.md
+          if-no-files-found: error
