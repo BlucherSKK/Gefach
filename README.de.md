@@ -282,7 +282,7 @@ Das letzte Vorkommen eines Schlüsselworts gewinnt. Diese vier Wörter sind rese
 - `Iconify` minimiert das Fenster und fokussiert das nächste sichtbare Fenster des aktuellen Bereichs.
 - `Move` startet ein interaktives Verschieben. `Resize` startet eine Größenänderung an der Rahmenkante unter dem Zeiger oder an der nächstliegenden Ecke.
 - `MoveTo` setzt den Ursprung der Clientfläche auf `x` und `y`. `MoveRelative` addiert `x` und `y`.
-- `ResizeTo` setzt die Clientgröße auf `width` und `height`. `ResizeRelative` verschiebt die Kanten um `left`, `right`, `top` und `bottom`. Der Client bleibt mindestens 100 auf 60.
+- `ResizeTo` setzt die Clientgröße auf `width` und `height`. Eine fehlende Seite behält ihre aktuelle Größe. `ResizeRelative` verschiebt die Kanten um `left`, `right`, `top` und `bottom`. Der Client bleibt mindestens 100 auf 60.
 - `MoveToEdge` schiebt das Fenster an eine Seite der nutzbaren Fläche unter dem Zeiger. `direction` ist `left`, `right`, `up`/`top` oder `down`/`bottom`.
 - `MoveToCursor` legt die Fenstermitte auf den Zeiger.
 - `MoveToOutput` schiebt das Fenster in die Mitte eines anderen Monitors, ohne die Größe zu ändern. `output` ist ein Monitorname. Ohne Namen bedeutet `direction` `left`/`prev`/`previous` den vorherigen Output in der Liste, jeder andere Wert den nächsten. `wrap="yes"` wickelt an den Enden um.

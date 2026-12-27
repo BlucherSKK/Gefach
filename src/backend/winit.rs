@@ -500,6 +500,7 @@ pub fn run_winit(
                         send_surface_frame_callbacks(&icon, now_msec);
                     }
                     data.state.send_layer_frame_callbacks(0, now_msec);
+                    data.state.send_queued_frame_callbacks(now_msec);
                 }
             }
         }

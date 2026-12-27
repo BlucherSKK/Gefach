@@ -250,6 +250,7 @@ pub fn run_headless(
                 send_surface_frame_callbacks(s, now_msec);
             }
             data.state.send_layer_frame_callbacks(oi, now_msec);
+            data.state.send_queued_frame_callbacks(now_msec);
         }
         if any_rendered {
             if let Some(icon) = data.state.data_device_state.drag_icon() {

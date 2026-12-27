@@ -459,7 +459,7 @@ impl Dispatch<WlSurface, SurfaceData> for GefachState {
                 data.inner.lock().unwrap().pending.input_region = Some(snapshot);
             }
             wl_surface::Request::Commit => {
-                let old_buf = {
+                let (old_buf, queued_frame) = {
                     let mut st = data.inner.lock().unwrap();
                     let pending = std::mem::take(&mut st.pending);
                     let scale_changed = pending.buffer_scale.is_some();
@@ -481,6 +481,7 @@ impl Dispatch<WlSurface, SurfaceData> for GefachState {
                     if let Some(tear) = pending.tearing_async {
                         st.tearing_async = tear;
                     }
+                    let queued_frame = !pending.frame_callbacks.is_empty();
                     st.frame_callbacks.extend(pending.frame_callbacks);
                     if let Some((dx, dy)) = pending.buffer_offset {
                         st.buffer_origin.0 = st.buffer_origin.0.wrapping_add(dx);
@@ -514,12 +515,15 @@ impl Dispatch<WlSurface, SurfaceData> for GefachState {
                             st.buffer_size = Size::new(bw / sc, bh / sc);
                         }
                     }
-                    released
+                    (released, queued_frame)
                 };
                 if let Some(buf) = old_buf {
                     if buf.is_alive() {
                         buf.release();
                     }
+                }
+                if queued_frame {
+                    state.note_frame_callback(resource);
                 }
                 state.on_surface_commit(resource);
                 crate::protocols::drm_ext::wait_acquire(state, resource);

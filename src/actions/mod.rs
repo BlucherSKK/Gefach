@@ -48,9 +48,11 @@ pub enum Action {
         x: i32,
         y: i32,
     },
+    /// `None` keeps the current size of that side. `0` used to be sent as 1px
+    /// and the window disappeared.
     ResizeTo {
-        width: i32,
-        height: i32,
+        width: Option<i32>,
+        height: Option<i32>,
     },
     ResizeRelative {
         left: i32,
@@ -282,8 +284,8 @@ impl Action {
                 y: attr_or_child("y").and_then(|s| s.parse().ok()).unwrap_or(0),
             }),
             "resizeto" => Some(Self::ResizeTo {
-                width: attr_or_child("width").and_then(|s| s.parse().ok()).unwrap_or(0),
-                height: attr_or_child("height").and_then(|s| s.parse().ok()).unwrap_or(0),
+                width: attr_or_child("width").and_then(|s| s.parse().ok()),
+                height: attr_or_child("height").and_then(|s| s.parse().ok()),
             }),
             "resizerelative" => Some(Self::ResizeRelative {
                 left: attr_or_child("left").and_then(|s| s.parse().ok()).unwrap_or(0),

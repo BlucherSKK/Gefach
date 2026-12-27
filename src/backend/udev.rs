@@ -140,8 +140,15 @@ struct CrtcSurface {
     current_front: Option<FrontBuffer>,
     pending_front: Option<FrontBuffer>,
     pending_vblank: bool,
+    /// When `pending_vblank` was set. A missing page-flip event must not park
+    /// the output: Electron stops painting if the frame callback never arrives.
+    vblank_since: Option<Instant>,
     needs_modeset: bool,
     next_frame_due: Instant,
+}
+
+fn page_flip_deadline(started: Instant, interval: Duration) -> Instant {
+    started + interval * 3 + Duration::from_millis(40)
 }
 
 struct GpuBackend {
@@ -655,6 +662,7 @@ fn open_gpu(
                 current_front: None,
                 pending_front: None,
                 pending_vblank: false,
+                vblank_since: None,
                 needs_modeset: true,
                 next_frame_due: Instant::now(),
             },
@@ -721,6 +729,7 @@ fn handle_pending_output_reconfig(data: &mut UdevData) {
                         surf.width = w;
                         surf.height = h;
                         surf.pending_vblank = false;
+                        surf.vblank_since = None;
                         surf.needs_modeset = true;
                     }
                 }
@@ -831,10 +840,10 @@ fn render_output_surface(data: &mut UdevData, gpu_idx: usize, crtc_h: crtc::Hand
     }
     let now = Instant::now();
     let (out_idx, out_name, egl_surface, width, height, transform) = {
-        let Some(gpu) = data.gpus.get(gpu_idx) else {
+        let Some(gpu) = data.gpus.get_mut(gpu_idx) else {
             return;
         };
-        let Some(surf) = gpu.surfaces.get(&crtc_h) else {
+        let Some(surf) = gpu.surfaces.get_mut(&crtc_h) else {
             return;
         };
         let has_capture =
@@ -842,6 +851,23 @@ fn render_output_surface(data: &mut UdevData, gpu_idx: usize, crtc_h: crtc::Hand
                 || data.state.image_copy.pending.iter().any(|p| p.output_name == surf.output_name)
                 || crate::protocols::drm_ext::export_pending(&data.state, &surf.output_name);
         let gamma_dirty = data.state.outputs.get(surf.output_index).is_some_and(|o| o.gamma_dirty);
+        let interval = data
+            .state
+            .outputs
+            .get(surf.output_index)
+            .map(|o| o.refresh_interval())
+            .unwrap_or_else(|| Duration::from_secs_f64(1.0 / 60.0));
+        if surf.pending_vblank
+            && now >= page_flip_deadline(surf.vblank_since.unwrap_or(now), interval)
+        {
+            debug!("page-flip event missing on {}, painting again", surf.output_name);
+            if let Some(front) = surf.pending_front.take() {
+                surf.current_front = Some(front);
+            }
+            surf.pending_vblank = false;
+            surf.vblank_since = None;
+            surf.next_frame_due = now;
+        }
         let dirty = data.state.output_needs_redraw(surf.output_index)
             || surf.needs_modeset
             || has_capture
@@ -1076,6 +1102,7 @@ fn render_output_surface(data: &mut UdevData, gpu_idx: usize, crtc_h: crtc::Hand
                     _fb: fb,
                 });
                 surf.pending_vblank = true;
+                surf.vblank_since = Some(now);
                 surf.next_frame_due = now + interval;
             }
             Err(err) => {
@@ -1099,6 +1126,7 @@ fn render_output_surface(data: &mut UdevData, gpu_idx: usize, crtc_h: crtc::Hand
         }
     }
     data.state.send_layer_frame_callbacks(out_idx, now_msec);
+    data.state.send_queued_frame_callbacks(now_msec);
 }
 
 fn dispatch_libinput_events(data: &mut UdevData) {
@@ -1526,6 +1554,7 @@ pub fn run_udev(
                                     if let DrmControlEvent::PageFlip(pf) = ev {
                                         if let Some(surf) = gpu.surfaces.get_mut(&pf.crtc) {
                                             surf.pending_vblank = false;
+                                            surf.vblank_since = None;
                                             if let Some(new_front) = surf.pending_front.take() {
                                                 let _old = surf.current_front.replace(new_front);
                                                 drop(_old);
@@ -1565,6 +1594,7 @@ pub fn run_udev(
                 for gpu in &mut data.gpus {
                     for surf in gpu.surfaces.values_mut() {
                         surf.pending_vblank = false;
+                        surf.vblank_since = None;
                         surf.needs_modeset = true;
                         surf.next_frame_due = Instant::now();
                     }
@@ -1623,13 +1653,24 @@ pub fn run_udev(
             .map(|s| s.next_frame_due.saturating_duration_since(now))
             .min()
             .map(|d| d.clamp(Duration::from_millis(1), Duration::from_millis(16)));
+        let vblank_wait = data
+            .gpus
+            .iter()
+            .flat_map(|g| g.surfaces.values())
+            .filter(|s| s.pending_vblank)
+            .map(|s| {
+                let interval = data
+                    .state
+                    .outputs
+                    .get(s.output_index)
+                    .map(|o| o.refresh_interval())
+                    .unwrap_or_else(|| Duration::from_secs_f64(1.0 / 60.0));
+                page_flip_deadline(s.vblank_since.unwrap_or(now), interval)
+                    .saturating_duration_since(now)
+            })
+            .min();
         let timer_wait = data.state.next_timer_wait();
-        let next_wait = match (redraw_wait, timer_wait) {
-            (Some(r), Some(t)) => Some(r.min(t)),
-            (Some(r), None) => Some(r),
-            (None, Some(t)) => Some(t),
-            (None, None) => None,
-        };
+        let next_wait = [redraw_wait, vblank_wait, timer_wait].into_iter().flatten().min();
 
         event_loop.dispatch(next_wait, &mut data)?;
     }
@@ -1666,6 +1707,14 @@ mod tests {
     #[test]
     fn resolve_drm_main_device_nonexistent_returns_zero() {
         assert_eq!(resolve_drm_main_device(Path::new("/nonexistent/card99")), 0);
+    }
+
+    #[test]
+    fn page_flip_deadline_waits_three_refreshes() {
+        let start = Instant::now();
+        let interval = Duration::from_millis(16);
+        let deadline = page_flip_deadline(start, interval);
+        assert_eq!(deadline.duration_since(start), interval * 3 + Duration::from_millis(40));
     }
 
     #[test]

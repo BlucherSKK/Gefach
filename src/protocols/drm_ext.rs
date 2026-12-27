@@ -106,6 +106,9 @@ pub struct DrmExtState {
     surfaces: Vec<SyncSurface>,
     releases: Vec<(syncobj::Handle, u64)>,
     exports: Vec<ExportJob>,
+    /// Kept unset. Advertising this global makes Electron 45 stop listening
+    /// for `wl_buffer.release`. See `attach_drm`.
+    #[allow(dead_code)]
     syncobj_global: Option<GlobalId>,
     lease_global: Option<GlobalId>,
     /// `wp_image_description_info_v1.done` is a destructor. Sending it inside
@@ -148,7 +151,13 @@ pub fn finish_image_info(state: &mut GefachState) {
     state.labwc.drm.finish_image_info();
 }
 
-/// Remember the DRM node and advertise syncobj plus an empty lease device.
+/// Remember the DRM node and advertise an empty lease device.
+///
+/// `wp_linux_drm_syncobj_manager_v1` stays hidden. Electron 45 (Vesktop,
+/// Chromium 156) picks syncobj for every dmabuf once this global exists, and
+/// then does not listen for `wl_buffer.release`. A commit without an acquire
+/// fence also has no release point, so that buffer never comes back. The pool
+/// empties and the window stops painting; clicks and audio still run.
 pub fn attach_drm(state: &mut GefachState, path: PathBuf, master: OwnedFd) {
     if state.labwc.drm.card.is_none() {
         state.labwc.drm.card = Some(DrmFd {
@@ -157,10 +166,6 @@ pub fn attach_drm(state: &mut GefachState, path: PathBuf, master: OwnedFd) {
     }
     state.labwc.drm.node_path = Some(path);
     let dh = state.display_handle.clone();
-    if state.labwc.drm.syncobj_global.is_none() {
-        state.labwc.drm.syncobj_global =
-            Some(dh.create_global::<GefachState, WpLinuxDrmSyncobjManagerV1, ()>(1, ()));
-    }
     if state.labwc.drm.lease_global.is_none() {
         state.labwc.drm.lease_global =
             Some(dh.create_global::<GefachState, WpDrmLeaseDeviceV1, ()>(1, ()));

@@ -248,6 +248,10 @@ pub struct GefachState {
     pub needs_redraw: u64,
     pub desktop_state_dirty: bool,
     pub xwayland_sync_dirty: bool,
+    /// Surfaces whose committed `wl_surface.frame` callback has not been done.
+    /// Painted surfaces are signaled from the backend; this list also covers
+    /// ones the frame culled, so a client is not left waiting with no redraw.
+    pending_frame_surfaces: Vec<WlSurface>,
 
     // Wayland protocol states (custom pure-Rust stack)
     pub compositor_state: CompositorState,
@@ -368,6 +372,7 @@ impl GefachState {
             needs_redraw: u64::MAX,
             desktop_state_dirty: true,
             xwayland_sync_dirty: true,
+            pending_frame_surfaces: Vec::new(),
             compositor_state,
             xdg_shell_state,
             layer_shell_state,
@@ -522,6 +527,27 @@ impl GefachState {
         }
 
         self.mark_all_outputs_dirty();
+    }
+
+    /// A commit carried `wl_surface.frame`. Remember the surface until the
+    /// next presented refresh signals it.
+    pub fn note_frame_callback(&mut self, surface: &WlSurface) {
+        self.pending_frame_surfaces.retain(Resource::is_alive);
+        if !self.pending_frame_surfaces.iter().any(|queued| queued == surface) {
+            self.pending_frame_surfaces.push(surface.clone());
+        }
+    }
+
+    /// `wl_callback.done` for every committed frame request, including surfaces
+    /// this refresh did not paint. Electron will not commit again until the
+    /// callback arrives.
+    pub fn send_queued_frame_callbacks(&mut self, time_msec: u32) {
+        let pending = std::mem::take(&mut self.pending_frame_surfaces);
+        for surface in pending {
+            if surface.is_alive() {
+                crate::wayland::compositor::send_surface_frame_callbacks(&surface, time_msec);
+            }
+        }
     }
 
     /// Deliver `wl_callback.done` for layer surfaces that were not in the
@@ -2396,12 +2422,38 @@ impl GefachState {
                 height,
             } => {
                 if let Some(id) = vid {
-                    if let Some(idx) = self.view_index_by_id(id) {
-                        self.views[idx].send_configure(
-                            Some(id) == self.active_view_id,
-                            Some(Size::from((*width, *height))),
-                        );
-                        self.views[idx].mark_ssd_dirty();
+                    let base = self.view_index_by_id(id).map(|idx| {
+                        let view = &self.views[idx];
+                        let current = view.client_geometry().size;
+                        let floating =
+                            view.maximized.is_any() || view.fullscreen || view.tiled.is_some();
+                        view.natural_geometry
+                            .filter(|_| floating)
+                            .map(|nat| (nat.size.w, nat.size.h))
+                            .unwrap_or((current.w, current.h))
+                    });
+                    if self.views.iter().any(|v| v.id == id && v.fullscreen) {
+                        self.set_view_fullscreen(id, false);
+                    }
+                    if self
+                        .views
+                        .iter()
+                        .any(|v| v.id == id && (v.maximized.is_any() || v.tiled.is_some()))
+                    {
+                        self.set_view_maximized(id, false, false);
+                    }
+                    if let Some((base_w, base_h)) = base {
+                        if let Some(idx) = self.view_index_by_id(id) {
+                            let nw = width.unwrap_or(base_w).max(100);
+                            let nh = height.unwrap_or(base_h).max(60);
+                            let size = Size::from((nw, nh));
+                            self.views[idx]
+                                .send_configure(Some(id) == self.active_view_id, Some(size));
+                            self.views[idx].natural_geometry =
+                                Some(Rectangle::new(self.views[idx].location, size));
+                            self.views[idx].mark_ssd_dirty();
+                            self.mark_desktop_dirty();
+                        }
                     }
                 }
             }

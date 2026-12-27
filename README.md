@@ -282,7 +282,7 @@ The last copy of a keyword wins. Those four words are reserved, so an output wit
 - `Iconify` minimizes the window and focuses the next visible window on the current workspace.
 - `Move` starts an interactive move. `Resize` starts an interactive resize from the border under the pointer, or from the corner nearest the pointer.
 - `MoveTo` sets the client origin to `x` and `y`. `MoveRelative` adds `x` and `y` to that origin.
-- `ResizeTo` sets the client size to `width` and `height`. `ResizeRelative` shifts the edges by `left`, `right`, `top`, and `bottom`. The client stays at least 100 by 60.
+- `ResizeTo` sets the client size to `width` and `height`. A missing side keeps its current size. `ResizeRelative` shifts the edges by `left`, `right`, `top`, and `bottom`. The client stays at least 100 by 60.
 - `MoveToEdge` moves the window against one side of the usable area under the pointer. `direction` is `left`, `right`, `up`/`top`, or `down`/`bottom`.
 - `MoveToCursor` places the window center on the pointer.
 - `MoveToOutput` moves the window to the center of another monitor without resizing it. `output` is a monitor name. Without a name, `direction` is `left`/`prev`/`previous` or anything else, which means the next monitor in list order. `wrap="yes"` wraps at the ends.

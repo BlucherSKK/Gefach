@@ -1,22 +1,16 @@
-# Gefach 0.1.9
+# Gefach 0.1.10
 
-0.1.9 keeps the compositor alive when mpv opens a video, makes X11 windows show up as views, and ships `gefach-update-wizard`.
+0.1.10 keeps Vesktop painting, and `ResizeTo` changes only the side you name.
 
-## Video
+## Vesktop
 
-- mpv asks for the output image description as soon as playback starts: `get_preferred`, then `get_information`. Gefach answered with `wp_image_description_info_v1.done` inside that same request. `done` destroys the new object. wayland-backend then tried to store user data on an id that was already gone and aborted. The last frame stayed on the primary output, and the login screen came up on the other one. `done` is sent after the request has been dispatched.
+- Electron 45 (Vesktop, Chromium 156) switches every dmabuf to explicit sync when the compositor advertises `wp_linux_drm_syncobj_manager_v1`, and then it does not listen for `wl_buffer.release`. A frame with no acquire fence also has no release point, so that buffer never comes back. Once the pool is empty the window stays on the last picture. Clicks and sound still work. Gefach no longer advertises that global. Vesktop uses implicit sync again and receives `wl_buffer.release`.
+- Electron will not commit the next frame until `wl_surface.frame` is answered. A callback on a surface this refresh did not paint is answered too, so a culled subsurface cannot stall the window.
+- A missing page-flip event used to leave the output waiting. After three refreshes plus 40 ms Gefach paints again.
 
-## X11
+## ResizeTo
 
-- Rootless Xwayland creates a `wl_surface` only after the window manager calls `CompositeRedirectSubwindows` with Manual. Gefach never sent that, so Steam and `xmessage` mapped in X and never became views. The redirect is set when the manager takes the screen. The composite overlay is unmapped and is not treated as a client window.
-
-## Portals
-
-- The file chooser goes to the GTK portal. Screen cast and screenshots stay on `xdg-desktop-portal-wlr`.
-
-## Update
-
-- `gefach-update-wizard` is installed with the other client scripts. On Arch it takes the newest GitHub release and installs it with `pacman -U`. The release file is `gefach-<tag>-linux-x86_64.tar.gz`: the script checks the `.sha256`, packs that archive as `gefach-bin`, and gives the package to `pacman -U`. A `.pkg.tar.*` asset on the release is installed directly. Without `pacman` it says that distribution is not added yet. Run it as your user. `makepkg` will not build as root, and `pacman` asks for sudo.
+- `ResizeTo` with only `height`, or only `width`, filled the other side with 0 and then sent at least 1 pixel. `height="720"` made the window 1 pixel wide: off the screen, still listed in the switcher, still playing sound. The omitted side now keeps its current size. An explicit size stays at least 100 by 60. Maximize, fullscreen, and snap are cleared first, so a following `MoveToCenter` does not put the old size back.
 
 ## Install
 

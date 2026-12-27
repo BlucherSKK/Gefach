@@ -2624,6 +2624,52 @@ fn classic_osd_draws_app_icon_and_fallback() {
 }
 
 #[test]
+fn resize_to_keeps_the_side_that_was_not_set() {
+    let doc = roxmltree::Document::parse(r#"<action name="ResizeTo" height="720"/>"#).unwrap();
+    let parsed = Action::from_xml(doc.root_element()).unwrap();
+    assert!(matches!(
+        parsed,
+        Action::ResizeTo {
+            width: None,
+            height: Some(720),
+        }
+    ));
+    let doc = roxmltree::Document::parse(r#"<action name="ResizeTo"><width>1100</width></action>"#)
+        .unwrap();
+    let parsed = Action::from_xml(doc.root_element()).unwrap();
+    assert!(matches!(
+        parsed,
+        Action::ResizeTo {
+            width: Some(1100),
+            height: None,
+        }
+    ));
+
+    let (_display, mut state, _tmp, ids) =
+        make_headless_state_with_views(&[("app-a", "Window A", 0)]);
+    let id = ids[0];
+    state.views[0].toplevel.inner.lock().unwrap().geometry =
+        Some(Rectangle::new(Point::new(40, 50), Size::new(900, 500)));
+    state.views[0].location = Point::from((40, 50));
+    state.execute_action(
+        &Action::ResizeTo {
+            width: None,
+            height: Some(720),
+        },
+        Some(id),
+    );
+    assert_eq!(state.views[0].toplevel.inner.lock().unwrap().pending_size, Some((900, 720)));
+    state.execute_action(
+        &Action::ResizeTo {
+            width: Some(1100),
+            height: None,
+        },
+        Some(id),
+    );
+    assert_eq!(state.views[0].toplevel.inner.lock().unwrap().pending_size, Some((1100, 500)));
+}
+
+#[test]
 fn move_to_center_outputs_monitor_cursor_and_focus() {
     use gefach::actions::parse_move_to_center_outputs;
     use gefach::output::{OutputModeInfo, OutputState};
