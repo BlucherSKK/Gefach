@@ -155,14 +155,7 @@ impl CycleState {
             let iy = (bw + pad + i as i32 * item_h) as f32;
             if i != self.selected {
                 if let Some(bg) = theme.osd_switcher_item_bg_color {
-                    fill_rect(
-                        &mut pixmap,
-                        (bw + pad) as f32,
-                        iy,
-                        inner_w,
-                        item_h as f32,
-                        bg,
-                    );
+                    fill_rect(&mut pixmap, (bw + pad) as f32, iy, inner_w, item_h as f32, bg);
                 }
             }
             if i == self.selected {
