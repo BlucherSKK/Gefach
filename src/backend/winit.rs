@@ -449,6 +449,9 @@ pub fn run_winit(
                 ls.send_frame(now_msec);
             }
         }
+        if let Some(icon) = data.state.data_device_state.drag_icon() {
+            send_surface_frame_callbacks(&icon, now_msec);
+        }
 
         let _ = data.display.dispatch_clients(&mut data.state);
         let _ = data.display.flush_clients();

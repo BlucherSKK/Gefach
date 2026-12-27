@@ -1,20 +1,18 @@
-# Gefach 0.1.0
+# Gefach 0.1.1
 
-0.1.0 is the first near-stable release of Gefach. The compositor is usable as a daily stacking desktop: it starts from a display manager or a TTY, reads one XML config, draws its own window frames, and talks to a panel. It is still young, so treat the config names and the smaller actions as something that can still move.
+0.1.1 is a fix release on top of 0.1.0. Two desktop gestures that 0.1.0 dropped on the floor now finish the way the client asked.
 
-Gefach takes its configuration habits from Openbox and leaves the X11 window manager behind. It is a Wayland compositor written in Rust, with its own Wayland, DRM, GBM, EGL, and GLES2 path.
+## Notifications stay in the notification daemon
 
-## What is not Openbox
+A client can ask the compositor to raise a window through `xdg_activation_v1`. Telegram was doing that for an incoming notification, so the chat window unfolded and took focus, and mako never got to show the notification.
 
-- **Wayland, not X11.** Clients speak Wayland. There is no X server in the stack and no dependency on `libxkbcommon`, `xkb-data`, or `pixman`.
-- **Keyboard maps are built in.** Layouts `us`, `ru`, `de`, `ua`, `fr`, `es`, `pl`, `gb`, and `by` are generated in memory. `Alt+Shift` changes layout when the modifiers are released, and `Alt+Shift+Tab` does not also change the layout. A keybind such as `W-a` matches on every layout.
-- **One config file.** `rc.xml` holds the environment, autostart commands, monitors, keyboard layouts, keybinds, mousebinds, menus are still `menu.xml`, and the theme name. Openbox splits environment and autostart into separate files and does not describe monitors at all.
-- **A layout socket for Waybar.** On connect, and on every layout change, Gefach writes one JSON line to `$XDG_RUNTIME_DIR/gefach-layout.sock`. The panel can show the layout and send `next`, `prev`, or `set`.
-- **Openbox themes, plus a way to ignore them.** A theme name loads `openbox-3/themerc`. Openbox color keys fill the matching Gefach colors, including the window-switcher frame, so a theme like Breeze-Dark does not leave that frame white. The name `default` loads nothing: built-in colors stay, and `<overwrite>` in `rc.xml` sets each Gefach color by name. Colors accept `#rrggbb` and CSS names such as `cyan` or `dark cyan`.
-- **A window switcher.** `NextWindow` keeps an on-screen list while Alt or Super is held. The classic list draws each application's icon, or `fallbackAppIcon` when the icon theme has none. The thumbnail style shows the window itself. The list can follow focus order or creation order, and it can be limited to one monitor.
-- **`MoveToCenter`.** The action centers a window on a named monitor, on the monitor under the pointer, or on the focused monitor, and can move the pointer and focus with `cursor`/`nocursor` and `focus`/`nofocus`.
-- **First-run setup.** `install.sh` can ask for the primary monitor, up to four layouts, and a layout shortcut, then write `rc.xml`. Openbox has no installer step like that.
-- **Desktop protocols Openbox never had.** Layer shell for panels, output management, screencopy and portal capture, server-side decorations that honor `decoration=none`, and a clipboard that delivers selections.
+Gefach now accepts an activation token only when its serial belongs to a key or a pointer button from the last five seconds. A token that arrives with a notification is ignored: the window stays minimized, and it is not raised. A click or a key press still produces a token the compositor will honor, so a notification daemon can focus the chat when you activate that notification.
+
+## File drag-and-drop
+
+`wl_data_device` used to carry the clipboard only. `start_drag` was ignored, so a file dragged out of Nemo never entered the window under the pointer and Nemo never heard that the drop finished.
+
+A held pointer button now runs the drag. The window under the cursor receives `enter`, `motion`, and, on release, `drop`. The source receives `dnd_drop_performed`, and `dnd_finished` after the target calls `finish`. Offered types such as `text/uri-list` and `x-special/gnome-copied-files` are passed through. Copy, Move, and Ask are chosen from the actions both sides offer. The target's preferred action wins. Ctrl selects Copy, Shift selects Move, and Ctrl+Shift selects Ask, when that action is one of the offered ones. The drag icon follows the pointer, using the surface offset as the grab point. Escape cancels the drag. A surface that rejects the type or the action cancels the source instead of reporting a successful drop.
 
 ## Install
 

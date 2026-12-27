@@ -1026,6 +1026,9 @@ fn render_output_surface(data: &mut UdevData, gpu_idx: usize, crtc_h: crtc::Hand
             ls.send_frame(now_msec);
         }
     }
+    if let Some(icon) = data.state.data_device_state.drag_icon() {
+        send_surface_frame_callbacks(&icon, now_msec);
+    }
 }
 
 fn dispatch_libinput_events(data: &mut UdevData) {

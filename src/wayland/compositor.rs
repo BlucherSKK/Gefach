@@ -49,6 +49,8 @@ pub enum SurfaceRole {
     Subsurface,
     LockSurface,
     Cursor,
+    /// `wl_data_device.start_drag` icon. The role stays for the lifetime of the surface.
+    DragIcon,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,7 +92,9 @@ impl RegionData {
 #[derive(Debug, Default)]
 pub struct SurfacePending {
     pub buffer: Option<Option<WlBuffer>>,
-    pub buffer_offset: (i32, i32),
+    /// Delta of the new buffer's top-left relative to the current one. `None` if this
+    /// commit did not send `wl_surface.attach` x/y or `wl_surface.offset`.
+    pub buffer_offset: Option<(i32, i32)>,
     pub buffer_scale: Option<i32>,
     pub buffer_transform: Option<wayland_server::protocol::wl_output::Transform>,
     pub frame_callbacks: Vec<WlCallback>,
@@ -104,6 +108,9 @@ pub struct SurfaceState {
     pub role: SurfaceRole,
     pub buffer: Option<WlBuffer>,
     pub buffer_size: Size<i32, Logical>,
+    /// Accumulated buffer top-left relative to the surface origin. Drag icons are drawn
+    /// so this point sits on the pointer: clients send the hotspot as a negative delta.
+    pub buffer_origin: (i32, i32),
     pub buffer_scale: i32,
     pub commit_serial: u64,
     pub viewport_src: Option<(f64, f64, f64, f64)>,
@@ -123,6 +130,7 @@ impl Default for SurfaceState {
             role: SurfaceRole::None,
             buffer: None,
             buffer_size: Size::new(0, 0),
+            buffer_origin: (0, 0),
             buffer_scale: 1,
             commit_serial: 0,
             viewport_src: None,
@@ -363,7 +371,22 @@ impl Dispatch<WlSurface, SurfaceData> for GefachState {
             } => {
                 let mut st = data.inner.lock().unwrap();
                 st.pending.buffer = Some(buffer);
-                st.pending.buffer_offset = (x, y);
+                if resource.version() >= 5 {
+                    if x != 0 || y != 0 {
+                        resource.post_error(
+                            wl_surface::Error::InvalidOffset,
+                            "non-zero attach offset requires wl_surface.offset",
+                        );
+                    }
+                } else {
+                    st.pending.buffer_offset = Some((x, y));
+                }
+            }
+            wl_surface::Request::Offset {
+                x,
+                y,
+            } => {
+                data.inner.lock().unwrap().pending.buffer_offset = Some((x, y));
             }
             wl_surface::Request::Frame {
                 callback,
@@ -412,6 +435,10 @@ impl Dispatch<WlSurface, SurfaceData> for GefachState {
                         st.input_region = ir;
                     }
                     st.frame_callbacks.extend(pending.frame_callbacks);
+                    if let Some((dx, dy)) = pending.buffer_offset {
+                        st.buffer_origin.0 = st.buffer_origin.0.wrapping_add(dx);
+                        st.buffer_origin.1 = st.buffer_origin.1.wrapping_add(dy);
+                    }
                     let mut released = None;
                     if let Some(maybe_buf) = pending.buffer {
                         if st.buffer.as_ref() != maybe_buf.as_ref() {

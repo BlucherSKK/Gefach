@@ -14,7 +14,7 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 //! Central compositor state (`GefachState`) and action execution logic.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -97,6 +97,8 @@ pub struct InteractiveResize {
     pub start_client: Rectangle<i32, Logical>,
 }
 
+const USER_SERIAL_SECS: u64 = 5;
+
 #[derive(Debug, Clone)]
 pub struct PendingButtonPress {
     pub button: crate::config::mousebind::MouseButton,
@@ -165,6 +167,13 @@ pub struct GefachState {
         Point<f64, Logical>,
     )>,
     pub last_hover_view: Option<u64>,
+    /// Pointer-button and key serials from the last few seconds. An
+    /// `xdg_activation_v1` token is honored only when it names one of these.
+    pub user_serials: VecDeque<(u32, Instant)>,
+    /// Tokens issued for a fresh user serial. `Activate` consumes one.
+    pub valid_activation: VecDeque<String>,
+    /// In-progress activation tokens, keyed by the token object's protocol id.
+    pub activation_pending: HashMap<u32, Option<u32>>,
 
     // Session lock
     pub session_locked: bool,
@@ -274,6 +283,9 @@ impl GefachState {
             pending_press: None,
             last_click: None,
             last_hover_view: None,
+            user_serials: VecDeque::new(),
+            valid_activation: VecDeque::new(),
+            activation_pending: HashMap::new(),
             session_locked: false,
             lock_surfaces: HashMap::new(),
             pending_vt_switch: None,
@@ -671,6 +683,31 @@ impl GefachState {
             self.focus_view(next);
         }
         true
+    }
+
+    /// Remember a serial that was delivered for a real key or pointer button.
+    pub fn note_user_serial(&mut self, serial: u32) {
+        self.prune_user_serials();
+        self.user_serials.push_back((serial, Instant::now()));
+    }
+
+    fn prune_user_serials(&mut self) {
+        let now = Instant::now();
+        self.user_serials.retain(|(_, at)| {
+            now.saturating_duration_since(*at) <= Duration::from_secs(USER_SERIAL_SECS)
+        });
+        while self.user_serials.len() > 64 {
+            self.user_serials.pop_front();
+        }
+    }
+
+    /// `None` and a serial older than a few seconds are not a user gesture.
+    pub fn user_serial_is_fresh(&mut self, serial: Option<u32>) -> bool {
+        let Some(serial) = serial else {
+            return false;
+        };
+        self.prune_user_serials();
+        self.user_serials.iter().any(|(stored, _)| *stored == serial)
     }
 
     pub fn focus_view(&mut self, target_id: Option<u64>) {

@@ -2714,3 +2714,396 @@ fn move_to_center_outputs_monitor_cursor_and_focus() {
         state.views.iter().find(|v| v.id == a).unwrap().outer_geometry(&state.theme, &state.rc);
     assert!(outer.loc.x >= 1280, "focus token uses the focused window's output");
 }
+
+#[test]
+fn activation_requires_a_recent_user_serial() {
+    let (_display, mut state, _tmp, _ids) = make_headless_state_with_views(&[]);
+    assert!(!state.user_serial_is_fresh(None));
+    assert!(!state.user_serial_is_fresh(Some(7)));
+    state.note_user_serial(7);
+    assert!(state.user_serial_is_fresh(Some(7)));
+    let stale = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(6)).unwrap();
+    state.user_serials.clear();
+    state.user_serials.push_back((7, stale));
+    assert!(!state.user_serial_is_fresh(Some(7)));
+}
+
+#[test]
+fn nemo_style_drag_and_drop_reaches_the_surface_under_the_pointer() {
+    use std::os::unix::io::AsFd;
+    use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
+
+    use gefach::input::{ButtonState, InputEvent, handle_input_event};
+    use gefach::output::{OutputModeInfo, OutputState};
+    use gefach::state::{GefachClientState, GefachState};
+    use gefach::wayland::compositor::SurfaceData;
+    use wayland_client::protocol::{
+        wl_buffer, wl_compositor, wl_data_device, wl_data_device_manager, wl_data_offer,
+        wl_data_source, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface,
+    };
+    use wayland_client::{Connection, Dispatch, QueueHandle, WEnum, event_created_child};
+    use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+    use wayland_server::Display;
+
+    #[derive(Default)]
+    struct DnD {
+        compositor: Option<wl_compositor::WlCompositor>,
+        shm: Option<wl_shm::WlShm>,
+        wm_base: Option<xdg_wm_base::XdgWmBase>,
+        seat: Option<wl_seat::WlSeat>,
+        pointer: Option<wl_pointer::WlPointer>,
+        data_manager: Option<wl_data_device_manager::WlDataDeviceManager>,
+        data_device: Option<wl_data_device::WlDataDevice>,
+        press_serial: Option<u32>,
+        offer: Option<wl_data_offer::WlDataOffer>,
+        mimes: Vec<String>,
+        entered: bool,
+        dropped: bool,
+        performed: bool,
+        finished: bool,
+        action_bits: u32,
+    }
+
+    impl Dispatch<wl_registry::WlRegistry, ()> for DnD {
+        fn event(
+            state: &mut Self,
+            reg: &wl_registry::WlRegistry,
+            ev: wl_registry::Event,
+            _: &(),
+            _: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            if let wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } = ev
+            {
+                match interface.as_str() {
+                    "wl_compositor" => {
+                        state.compositor = Some(reg.bind(name, version.min(6), qh, ()))
+                    }
+                    "wl_shm" => state.shm = Some(reg.bind(name, version.min(1), qh, ())),
+                    "xdg_wm_base" => state.wm_base = Some(reg.bind(name, version.min(1), qh, ())),
+                    "wl_seat" => {
+                        let seat: wl_seat::WlSeat = reg.bind(name, version.min(5), qh, ());
+                        state.pointer = Some(seat.get_pointer(qh, ()));
+                        state.seat = Some(seat);
+                    }
+                    "wl_data_device_manager" => {
+                        state.data_manager = Some(reg.bind(name, version.min(3), qh, ()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    macro_rules! ignore {
+        ($ty:ty, $ev:ty) => {
+            impl Dispatch<$ty, ()> for DnD {
+                fn event(
+                    _: &mut Self,
+                    _: &$ty,
+                    _: $ev,
+                    _: &(),
+                    _: &Connection,
+                    _: &QueueHandle<Self>,
+                ) {
+                }
+            }
+        };
+    }
+    ignore!(wl_compositor::WlCompositor, wl_compositor::Event);
+    ignore!(wl_surface::WlSurface, wl_surface::Event);
+    ignore!(wl_shm::WlShm, wl_shm::Event);
+    ignore!(wl_shm_pool::WlShmPool, wl_shm_pool::Event);
+    ignore!(wl_buffer::WlBuffer, wl_buffer::Event);
+    ignore!(wl_seat::WlSeat, wl_seat::Event);
+    ignore!(wl_data_device_manager::WlDataDeviceManager, wl_data_device_manager::Event);
+
+    impl Dispatch<xdg_wm_base::XdgWmBase, ()> for DnD {
+        fn event(
+            _: &mut Self,
+            wm: &xdg_wm_base::XdgWmBase,
+            ev: xdg_wm_base::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let xdg_wm_base::Event::Ping {
+                serial,
+            } = ev
+            {
+                wm.pong(serial);
+            }
+        }
+    }
+    impl Dispatch<xdg_surface::XdgSurface, ()> for DnD {
+        fn event(
+            _: &mut Self,
+            xs: &xdg_surface::XdgSurface,
+            ev: xdg_surface::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let xdg_surface::Event::Configure {
+                serial,
+            } = ev
+            {
+                xs.ack_configure(serial);
+            }
+        }
+    }
+    impl Dispatch<xdg_toplevel::XdgToplevel, ()> for DnD {
+        fn event(
+            _: &mut Self,
+            _: &xdg_toplevel::XdgToplevel,
+            _: xdg_toplevel::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<wl_pointer::WlPointer, ()> for DnD {
+        fn event(
+            state: &mut Self,
+            _: &wl_pointer::WlPointer,
+            ev: wl_pointer::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let wl_pointer::Event::Button {
+                serial,
+                state: WEnum::Value(wl_pointer::ButtonState::Pressed),
+                ..
+            } = ev
+            {
+                state.press_serial = Some(serial);
+            }
+        }
+    }
+    impl Dispatch<wl_data_device::WlDataDevice, ()> for DnD {
+        event_created_child!(DnD, wl_data_device::WlDataDevice, [
+            0 => (wl_data_offer::WlDataOffer, ())
+        ]);
+
+        fn event(
+            state: &mut Self,
+            _: &wl_data_device::WlDataDevice,
+            ev: wl_data_device::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            match ev {
+                wl_data_device::Event::DataOffer {
+                    id,
+                } => state.offer = Some(id),
+                wl_data_device::Event::Enter {
+                    ..
+                } => state.entered = true,
+                wl_data_device::Event::Drop => state.dropped = true,
+                _ => {}
+            }
+        }
+    }
+    impl Dispatch<wl_data_offer::WlDataOffer, ()> for DnD {
+        fn event(
+            state: &mut Self,
+            _: &wl_data_offer::WlDataOffer,
+            ev: wl_data_offer::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let wl_data_offer::Event::Offer {
+                mime_type,
+            } = ev
+            {
+                state.mimes.push(mime_type);
+            }
+        }
+    }
+    impl Dispatch<wl_data_source::WlDataSource, ()> for DnD {
+        fn event(
+            state: &mut Self,
+            _: &wl_data_source::WlDataSource,
+            ev: wl_data_source::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            match ev {
+                wl_data_source::Event::DndDropPerformed => state.performed = true,
+                wl_data_source::Event::DndFinished => state.finished = true,
+                wl_data_source::Event::Action {
+                    dnd_action,
+                } => {
+                    state.action_bits = match dnd_action {
+                        WEnum::Value(action) => action.bits(),
+                        WEnum::Unknown(bits) => bits,
+                    };
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let pump = |conn: &Connection,
+                display: &mut Display<GefachState>,
+                state: &mut GefachState,
+                eq: &mut wayland_client::EventQueue<DnD>,
+                cdata: &mut DnD| {
+        for _ in 0..6 {
+            conn.flush().unwrap();
+            display.dispatch_clients(state).unwrap();
+            display.flush_clients().unwrap();
+            eq.dispatch_pending(cdata).unwrap();
+            if let Some(guard) = eq.prepare_read() {
+                let _ = guard.read();
+            }
+            eq.dispatch_pending(cdata).unwrap();
+        }
+    };
+
+    let tmp_cfg = tempfile::tempdir().unwrap();
+    let mut display: Display<GefachState> = Display::new().unwrap();
+    let mut dh = display.handle();
+    let mut state = GefachState::new(
+        dh.clone(),
+        "test-dnd".to_string(),
+        None,
+        Some(tmp_cfg.path().to_path_buf()),
+        false,
+    );
+    let mode = OutputModeInfo {
+        width: 1280,
+        height: 720,
+        refresh_mhz: 60_000,
+        preferred: true,
+    };
+    state.outputs.push(OutputState::new(
+        &dh,
+        "TEST-1".to_string(),
+        "test".to_string(),
+        (320, 180),
+        gefach::types::Subpixel::Unknown,
+        vec![mode],
+        mode,
+        Point::from((0, 0)),
+        Transform::Normal,
+        1.0,
+        true,
+    ));
+    state.refresh_outputs_and_notify();
+
+    let (server_sock, client_sock) = UnixStream::pair().unwrap();
+    dh.insert_client(server_sock, Arc::new(GefachClientState::default())).unwrap();
+    let conn = Connection::from_socket(client_sock).unwrap();
+    let mut eq = conn.new_event_queue::<DnD>();
+    let qh = eq.handle();
+    let _reg = conn.display().get_registry(&qh, ());
+    let mut cdata = DnD::default();
+    pump(&conn, &mut display, &mut state, &mut eq, &mut cdata);
+    cdata.data_device = Some(cdata.data_manager.as_ref().unwrap().get_data_device(
+        cdata.seat.as_ref().unwrap(),
+        &qh,
+        (),
+    ));
+    pump(&conn, &mut display, &mut state, &mut eq, &mut cdata);
+
+    let comp = cdata.compositor.clone().unwrap();
+    let shm = cdata.shm.clone().unwrap();
+    let wm = cdata.wm_base.clone().unwrap();
+    let device = cdata.data_device.clone().unwrap();
+    let manager = cdata.data_manager.clone().unwrap();
+
+    let (w, h) = (200i32, 120i32);
+    let stride = w * 4;
+    let size = (stride * h) as usize;
+    let shm_file = tempfile::tempfile().unwrap();
+    shm_file.set_len(size as u64).unwrap();
+    let pool = shm.create_pool(shm_file.as_fd(), size as i32, &qh, ());
+    let buf = pool.create_buffer(0, w, h, stride, wl_shm::Format::Argb8888, &qh, ());
+
+    let origin = comp.create_surface(&qh, ());
+    let xdg_surf = wm.get_xdg_surface(&origin, &qh, ());
+    let _toplevel = xdg_surf.get_toplevel(&qh, ());
+    origin.attach(Some(&buf), 0, 0);
+    origin.commit();
+    pump(&conn, &mut display, &mut state, &mut eq, &mut cdata);
+    origin.commit();
+    pump(&conn, &mut display, &mut state, &mut eq, &mut cdata);
+
+    let view_loc = state.views[0].location;
+    let px = (view_loc.x + 40) as f64;
+    let py = (view_loc.y + 30) as f64;
+    handle_input_event(
+        &mut state,
+        InputEvent::PointerMotionAbsolute {
+            norm_x: px / 1280.0,
+            norm_y: py / 720.0,
+            time_msec: 1,
+        },
+    );
+    handle_input_event(
+        &mut state,
+        InputEvent::PointerButton {
+            button_code: 0x110,
+            state: ButtonState::Pressed,
+            time_msec: 2,
+        },
+    );
+    pump(&conn, &mut display, &mut state, &mut eq, &mut cdata);
+    let serial = cdata.press_serial.expect("button press serial");
+
+    let source = manager.create_data_source(&qh, ());
+    source.offer("text/uri-list".to_string());
+    source.offer("x-special/gnome-copied-files".to_string());
+    source.set_actions(
+        wl_data_device_manager::DndAction::Copy | wl_data_device_manager::DndAction::Move,
+    );
+    let icon = comp.create_surface(&qh, ());
+    icon.attach(Some(&buf), 0, 0);
+    icon.offset(-4, -6);
+    icon.commit();
+    device.start_drag(Some(&source), &origin, Some(&icon), serial);
+    pump(&conn, &mut display, &mut state, &mut eq, &mut cdata);
+
+    assert!(cdata.entered, "target must receive wl_data_device.enter");
+    assert!(cdata.mimes.iter().any(|mime| mime == "text/uri-list"));
+    let drag_icon = state.data_device_state.drag_icon().expect("drag icon");
+    let hotspot = SurfaceData::of(&drag_icon).unwrap().inner.lock().unwrap().buffer_origin;
+    assert_eq!(hotspot, (-4, -6));
+
+    let offer = cdata.offer.clone().unwrap();
+    offer.accept(serial, Some("text/uri-list".to_string()));
+    offer.set_actions(
+        wl_data_device_manager::DndAction::Copy | wl_data_device_manager::DndAction::Move,
+        wl_data_device_manager::DndAction::Move,
+    );
+    pump(&conn, &mut display, &mut state, &mut eq, &mut cdata);
+    assert_eq!(cdata.action_bits, wl_data_device_manager::DndAction::Move.bits());
+
+    handle_input_event(
+        &mut state,
+        InputEvent::PointerButton {
+            button_code: 0x110,
+            state: ButtonState::Released,
+            time_msec: 3,
+        },
+    );
+    pump(&conn, &mut display, &mut state, &mut eq, &mut cdata);
+    assert!(cdata.dropped, "button release over an accepted surface sends drop");
+    assert!(cdata.performed, "source receives dnd_drop_performed");
+
+    offer.finish();
+    pump(&conn, &mut display, &mut state, &mut eq, &mut cdata);
+    assert!(cdata.finished, "offer.finish sends dnd_finished");
+    assert!(state.data_device_state.drag_icon().is_none());
+}

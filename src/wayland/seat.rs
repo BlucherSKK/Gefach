@@ -329,6 +329,10 @@ pub struct PointerState {
     focus: Option<WlSurface>,
     resources: Vec<WlPointer>,
     relative_resources: Vec<ZwpRelativePointerV1>,
+    /// Buttons currently held. A drag-and-drop grab ends when this returns to zero.
+    pub buttons_down: u32,
+    /// Serial of the `wl_pointer.button` press that began the current implicit grab.
+    pub grab_serial: Option<u32>,
 }
 
 impl PointerState {
@@ -337,6 +341,8 @@ impl PointerState {
             focus: None,
             resources: Vec::new(),
             relative_resources: Vec::new(),
+            buttons_down: 0,
+            grab_serial: None,
         }
     }
 
@@ -408,6 +414,17 @@ impl PointerState {
     }
 
     pub fn button(&mut self, button: u32, pressed: bool, serial: u32, time: u32) {
+        if pressed {
+            if self.buttons_down == 0 {
+                self.grab_serial = Some(serial);
+            }
+            self.buttons_down = self.buttons_down.saturating_add(1);
+        } else {
+            self.buttons_down = self.buttons_down.saturating_sub(1);
+            if self.buttons_down == 0 {
+                self.grab_serial = None;
+            }
+        }
         let Some(ref target) = self.focus else {
             return;
         };

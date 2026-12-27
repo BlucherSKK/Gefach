@@ -17,10 +17,15 @@ on:
         required: false
         default: true
         type: boolean
-      url:
-        description: "HTTPS URL of a Markdown file used as the release text. When set, generated commit links are not included. A github.com blob link is fetched as raw Markdown."
+      overwrite_release_message:
+        description: "Overwrite release message"
         required: false
-        default: ""
+        default: false
+        type: boolean
+      url:
+        description: "Markdown file used as the release text when Overwrite release message is checked. A github.com blob link is fetched as raw Markdown."
+        required: false
+        default: "https://github.com/BlucherSKK/Gefach/blob/main/RELEASE.md"
         type: string
 
 permissions:
@@ -197,6 +202,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           IS_PRERELEASE: ${{ inputs.prerelease }}
+          OVERWRITE_RELEASE_MESSAGE: ${{ inputs.overwrite_release_message }}
           NOTES_URL: ${{ inputs.url }}
         run: |
           set -euo pipefail
@@ -205,7 +211,11 @@ jobs:
             EXTRA_ARGS+=(--prerelease)
           fi
           NOTES_ARGS=(--generate-notes)
-          if [[ -n "${NOTES_URL}" ]]; then
+          if [[ "${OVERWRITE_RELEASE_MESSAGE}" == "true" ]]; then
+            if [[ -z "${NOTES_URL}" ]]; then
+              echo "ERROR: Overwrite release message is checked, but url is empty" >&2
+              exit 1
+            fi
             case "${NOTES_URL}" in
               https://github.com/*/blob/*)
                 NOTES_URL="https://raw.githubusercontent.com/${NOTES_URL#https://github.com/}"

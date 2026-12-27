@@ -243,7 +243,17 @@ pub fn collect_output_render_items(
         }
     }
 
-    // 13. Software cursor (always topmost)
+    // 13. Drag-and-drop icon, then the software cursor above it.
+    if let Some(icon) = state.data_device_state.drag_icon() {
+        let (ox, oy) = SurfaceData::of(&icon)
+            .map(|data| data.inner.lock().unwrap().buffer_origin)
+            .unwrap_or((0, 0));
+        let pos = Point::new(
+            state.cursor_pos.x.round() as i32 + ox - out_loc.x,
+            state.cursor_pos.y.round() as i32 + oy - out_loc.y,
+        );
+        push_surface_tree(&mut items, &icon, pos);
+    }
     if show_cursor && !state.cursor_hidden {
         push_cursor(&mut items, state, out_loc);
     }

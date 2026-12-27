@@ -904,12 +904,20 @@ impl Dispatch<XdgActivationV1, ()> for GefachState {
             xdg_activation_v1::Request::GetActivationToken {
                 id,
             } => {
-                data_init.init(id, ());
+                let token = data_init.init(id, ());
+                state.activation_pending.insert(token.id().protocol_id(), None);
             }
             xdg_activation_v1::Request::Activate {
+                token,
                 surface,
-                ..
             } => {
+                // A notification client asks to be raised without a click. Only a
+                // token tied to a key or button from the last few seconds may focus.
+                let allowed = state.valid_activation.iter().any(|stored| stored == &token);
+                state.valid_activation.retain(|stored| stored != &token);
+                if !allowed {
+                    return;
+                }
                 if let Some(idx) = state.view_index_by_surface(&surface) {
                     let id = state.views[idx].id;
                     state.raise_view(id);
@@ -923,7 +931,7 @@ impl Dispatch<XdgActivationV1, ()> for GefachState {
 
 impl Dispatch<XdgActivationTokenV1, ()> for GefachState {
     fn request(
-        _state: &mut Self,
+        state: &mut Self,
         _client: &Client,
         resource: &XdgActivationTokenV1,
         request: xdg_activation_token_v1::Request,
@@ -931,8 +939,29 @@ impl Dispatch<XdgActivationTokenV1, ()> for GefachState {
         _dhandle: &DisplayHandle,
         _data_init: &mut DataInit<'_, Self>,
     ) {
-        if let xdg_activation_token_v1::Request::Commit = request {
-            resource.done(format!("gefach-tok-{}", next_serial()));
+        match request {
+            xdg_activation_token_v1::Request::SetSerial {
+                serial,
+                ..
+            } => {
+                state.activation_pending.insert(resource.id().protocol_id(), Some(serial));
+            }
+            xdg_activation_token_v1::Request::Commit => {
+                let serial =
+                    state.activation_pending.get(&resource.id().protocol_id()).copied().flatten();
+                let name = format!("gefach-tok-{}", next_serial());
+                if state.user_serial_is_fresh(serial) {
+                    state.valid_activation.push_back(name.clone());
+                    while state.valid_activation.len() > 32 {
+                        state.valid_activation.pop_front();
+                    }
+                }
+                resource.done(name);
+            }
+            xdg_activation_token_v1::Request::Destroy => {
+                state.activation_pending.remove(&resource.id().protocol_id());
+            }
+            _ => {}
         }
     }
 }

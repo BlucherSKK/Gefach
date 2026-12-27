@@ -220,6 +220,7 @@ fn handle_keyboard(state: &mut GefachState, keycode: u32, key_state: KeyState, t
     } else if !state.keys_down.insert(keycode) {
         return;
     }
+    state.note_user_serial(serial);
     let cycle_active = state.cycle.is_some();
     let cycle_open_mods = state.cycle.as_ref().map(|c| c.held_mods).unwrap_or_default();
     let menu_active = state.open_menu.is_some();
@@ -233,6 +234,8 @@ fn handle_keyboard(state: &mut GefachState, keycode: u32, key_state: KeyState, t
     let mut commit_cycle = false;
     let mut step_cycle: Option<bool> = None;
     let mut menu_nav: Option<MenuNav> = None;
+    let mut cancel_drag = false;
+    let drag_grabbing = state.data_device_state.drag_grabbing();
 
     let mut chord = ModifierChordState {
         peak: state.mod_chord_peak,
@@ -249,6 +252,11 @@ fn handle_keyboard(state: &mut GefachState, keycode: u32, key_state: KeyState, t
 
         if !is_release {
             chord.on_key_press(mod_bit, norm_mods);
+        }
+
+        if drag_grabbing && !is_release && raw_sym.raw() == keysyms::KEY_Escape {
+            cancel_drag = true;
+            return KeyFilterResult::Intercept;
         }
 
         // Ctrl+Alt+F1..F12 VT switch
@@ -377,6 +385,16 @@ fn handle_keyboard(state: &mut GefachState, keycode: u32, key_state: KeyState, t
     state.mod_chord_peak = chord.peak;
     state.mod_chord_dirty = chord.dirty;
 
+    if cancel_drag {
+        let dh = state.display_handle.clone();
+        state.data_device_state.cancel_drag(&dh);
+        return;
+    }
+    if state.data_device_state.drag_grabbing() {
+        let mods = state.seat.keyboard.modifier_state();
+        state.data_device_state.refresh_action(mods.ctrl, mods.shift);
+    }
+
     if let Some(vt) = vt_switch {
         state.pending_vt_switch = Some(vt);
         return;
@@ -484,6 +502,14 @@ fn handle_pointer_motion(state: &mut GefachState, pos: Point<f64, Logical>, time
         return;
     }
 
+    if state.data_device_state.drag_grabbing() {
+        let under = state.surface_under(pos);
+        let mods = state.seat.keyboard.modifier_state();
+        let dh = state.display_handle.clone();
+        state.data_device_state.drag_motion(&dh, under, time_msec, mods.ctrl, mods.shift);
+        return;
+    }
+
     if let Some(ref mut press) = state.pending_press {
         if !press.drag_started {
             let dx = pos.x - press.press_pos.x;
@@ -529,6 +555,7 @@ fn handle_pointer_button(
     time: u32,
 ) {
     let serial = next_serial();
+    state.note_user_serial(serial);
     let pos = state.cursor_pos;
     state.cursor_last_activity = Instant::now();
     state.cursor_hidden = false;
@@ -548,6 +575,11 @@ fn handle_pointer_button(
     };
 
     if btn_state == ButtonState::Released {
+        if state.data_device_state.drag_grabbing() && state.seat.pointer.buttons_down <= 1 {
+            let mods = state.seat.keyboard.modifier_state();
+            let dh = state.display_handle.clone();
+            state.data_device_state.end_drag_grab(&dh, mods.ctrl, mods.shift);
+        }
         if state.interactive_move.is_some() || state.interactive_resize.is_some() {
             state.finish_interactive_grab();
             state.pending_press = None;

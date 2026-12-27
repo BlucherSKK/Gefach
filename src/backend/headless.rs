@@ -219,6 +219,9 @@ pub fn run_headless(
         for s in surfaces {
             send_surface_frame_callbacks(&s, now_msec);
         }
+        if let Some(icon) = data.state.data_device_state.drag_icon() {
+            send_surface_frame_callbacks(&icon, now_msec);
+        }
         let _ = data.display.flush_clients();
     }
 
