@@ -208,6 +208,24 @@ pub fn run_headless(
                 }
             }
 
+            let refresh_ns = data
+                .state
+                .outputs
+                .get(oi)
+                .map(|o| u32::try_from(o.refresh_interval().as_nanos()).unwrap_or(u32::MAX))
+                .unwrap_or(16_666_667);
+            let shown = crate::render::presented_surfaces(&items);
+            crate::protocols::feedback::present_frame(&mut data.state, &shown, refresh_ns, &name);
+            if crate::protocols::drm_ext::export_pending(&data.state, &name) {
+                crate::protocols::drm_ext::finish_exports(
+                    &mut data.state,
+                    &name,
+                    Some(&renderer.pixels),
+                    renderer.width as u32,
+                    renderer.height as u32,
+                );
+            }
+
             // Send frame callbacks to layer surfaces on this output.
             let layers: Vec<_> = data.state.outputs[oi].layer_map.layers().cloned().collect();
             for ls in layers {

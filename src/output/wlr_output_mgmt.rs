@@ -338,6 +338,10 @@ impl GlobalDispatch<ZwlrOutputManagerV1, ()> for GefachState {
         });
         manager.done(serial);
     }
+
+    fn can_view(client: Client, _: &()) -> bool {
+        !crate::state::client_is_sandboxed(&client)
+    }
 }
 
 impl Dispatch<ZwlrOutputManagerV1, ()> for GefachState {
@@ -563,6 +567,10 @@ impl GlobalDispatch<ZwlrOutputPowerManagerV1, ()> for GefachState {
         data_init: &mut DataInit<'_, Self>,
     ) {
         data_init.init(resource, ());
+    }
+
+    fn can_view(client: Client, _: &()) -> bool {
+        !crate::state::client_is_sandboxed(&client)
     }
 }
 

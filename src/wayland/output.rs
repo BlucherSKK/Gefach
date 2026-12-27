@@ -96,6 +96,17 @@ impl OutputHandle {
         self.inner.lock().unwrap().name.clone()
     }
 
+    /// A `wl_output` bound by `client`, if that client has seen this output.
+    pub fn resource_for_client(&self, client: &wayland_server::Client) -> Option<WlOutput> {
+        self.inner
+            .lock()
+            .unwrap()
+            .resources
+            .iter()
+            .find(|r| r.is_alive() && r.client().as_ref() == Some(client))
+            .cloned()
+    }
+
     pub fn scale(&self) -> f64 {
         self.inner.lock().unwrap().scale
     }

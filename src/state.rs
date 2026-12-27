@@ -55,6 +55,7 @@ use crate::output::layout::{clamp_pointer_to_outputs, layout_bounding_box, outpu
 use crate::output::wlr_output_mgmt::{
     OutputManagementState, PendingHeadConfig, notify_output_managers,
 };
+use crate::protocols::LabwcExt;
 use crate::protocols::image_copy_capture::ImageCopyCaptureState;
 use crate::protocols::screencopy::ScreencopyState;
 use crate::theme::Theme;
@@ -68,8 +69,30 @@ use crate::view::ssd::{ResizeEdge, SsdPart, hit_test_ssd};
 use crate::view::{MaximizeState, StackingLayer, View};
 use crate::workspace::WorkspaceManager;
 
+/// Metadata a sandbox engine attaches with `wp_security_context_v1`.
+#[derive(Debug, Clone, Default)]
+pub struct SandboxMeta {
+    pub engine: Option<String>,
+    pub app_id: Option<String>,
+    pub instance: Option<String>,
+}
+
 #[derive(Default)]
-pub struct GefachClientState;
+pub struct GefachClientState {
+    pub security: std::sync::Mutex<Option<SandboxMeta>>,
+}
+
+impl GefachClientState {
+    pub fn sandboxed(meta: SandboxMeta) -> Self {
+        Self {
+            security: std::sync::Mutex::new(Some(meta)),
+        }
+    }
+
+    pub fn is_sandboxed(&self) -> bool {
+        self.security.lock().ok().is_some_and(|g| g.is_some())
+    }
+}
 
 impl ClientData for GefachClientState {
     fn initialized(&self, _client_id: wayland_server::backend::ClientId) {}
@@ -79,6 +102,11 @@ impl ClientData for GefachClientState {
         _reason: wayland_server::backend::DisconnectReason,
     ) {
     }
+}
+
+/// Privileged globals stay hidden from a client that carries a security context.
+pub fn client_is_sandboxed(client: &wayland_server::Client) -> bool {
+    client.get_data::<GefachClientState>().is_some_and(GefachClientState::is_sandboxed)
 }
 
 #[derive(Debug, Clone)]
@@ -199,6 +227,7 @@ pub struct GefachState {
     pub output_mgmt: OutputManagementState,
     pub screencopy: ScreencopyState,
     pub image_copy: ImageCopyCaptureState,
+    pub labwc: LabwcExt,
 
     pub clock_start: Instant,
 }
@@ -245,6 +274,7 @@ impl GefachState {
         let output_mgmt = OutputManagementState::new(&display_handle);
         let screencopy = ScreencopyState::new(&display_handle);
         let image_copy = ImageCopyCaptureState::new(&display_handle);
+        let labwc = LabwcExt::new(&display_handle);
 
         Self {
             display_handle,
@@ -306,6 +336,7 @@ impl GefachState {
             output_mgmt,
             screencopy,
             image_copy,
+            labwc,
             clock_start: Instant::now(),
         }
     }
@@ -734,6 +765,7 @@ impl GefachState {
     }
 
     pub fn focus_view(&mut self, target_id: Option<u64>) {
+        let target_id = target_id.map(|tid| self.modal_focus_target(tid));
         if let Some(tid) = target_id {
             if let Some(idx) = self.view_index_by_id(tid) {
                 if self.views[idx].minimized {
@@ -773,10 +805,29 @@ impl GefachState {
         });
 
         let focus_client = focus_surface.as_ref().and_then(|surface| surface.client());
-        self.seat.keyboard.set_focus(focus_surface, next_serial());
+        self.seat.keyboard.set_focus(focus_surface.clone(), next_serial());
         let primary = self.rc.primary_selection;
         let dh = self.display_handle.clone();
         self.data_device_state.on_keyboard_focus(&dh, focus_client.as_ref(), primary);
+        crate::protocols::input_ext::ime_surface_focus(self, focus_surface);
+    }
+
+    /// A modal child of `id` takes keyboard focus while it is mapped.
+    fn modal_focus_target(&self, id: u64) -> u64 {
+        let Some(idx) = self.view_index_by_id(id) else {
+            return id;
+        };
+        let Some(surface) = self.views[idx].toplevel.try_wl_surface() else {
+            return id;
+        };
+        self.views
+            .iter()
+            .rev()
+            .find(|v| {
+                v.modal && !v.minimized && v.toplevel.parent_surface().as_ref() == Some(&surface)
+            })
+            .map(|v| v.id)
+            .unwrap_or(id)
     }
 
     pub fn activate_view(&mut self, view_id: u64) {
@@ -838,20 +889,38 @@ impl GefachState {
         }
         let active_index =
             self.active_view_id.and_then(|id| ordered_ids.iter().position(|x| *x == id));
-        let specs: Vec<(u64, String, String)> = ordered_ids
-            .iter()
-            .filter_map(|id| {
-                let v = self.views.iter().find(|v| v.id == *id)?;
-                Some((v.id, v.display_label(), v.app_id()))
-            })
-            .collect();
+        let specs: Vec<(u64, String, String, Option<String>, Option<(u32, u32, Vec<u8>)>)> =
+            ordered_ids
+                .iter()
+                .filter_map(|id| {
+                    let v = self.views.iter().find(|v| v.id == *id)?;
+                    Some((
+                        v.id,
+                        v.display_label(),
+                        v.app_id(),
+                        v.client_icon_name.clone(),
+                        v.client_icon_rgba.clone(),
+                    ))
+                })
+                .collect();
         let font_sz = self.rc.font_osd.size + 2.0;
         let icon_px = classic_icon_px(&self.font, font_sz);
         let theme_name = self.rc.icon_theme_name.clone();
         let fallback = self.rc.fallback_app_icon.clone();
         let mut entries = Vec::with_capacity(specs.len());
-        for (id, label, app_id) in specs {
-            let icon = self.icons.icon_for_app(theme_name.as_deref(), &app_id, &fallback, icon_px);
+        for (id, label, app_id, client_name, client_rgba) in specs {
+            let named = client_name
+                .as_deref()
+                .filter(|name| !name.is_empty())
+                .and_then(|name| self.icons.icon_for_app(theme_name.as_deref(), name, "", icon_px));
+            let painted = named.or_else(|| {
+                client_rgba.as_ref().and_then(|(w, h, bytes)| {
+                    crate::icons::pixmap_from_premultiplied(*w, *h, bytes, icon_px)
+                })
+            });
+            let icon = painted.or_else(|| {
+                self.icons.icon_for_app(theme_name.as_deref(), &app_id, &fallback, icon_px)
+            });
             entries.push(CycleEntry {
                 view_id: id,
                 label,
@@ -943,10 +1012,11 @@ impl GefachState {
             self.views[idx].toplevel.try_wl_surface()
         });
         let focus_client = focus_surface.as_ref().and_then(|surface| surface.client());
-        self.seat.keyboard.set_focus(focus_surface, next_serial());
+        self.seat.keyboard.set_focus(focus_surface.clone(), next_serial());
         let primary = self.rc.primary_selection;
         let dh = self.display_handle.clone();
         self.data_device_state.on_keyboard_focus(&dh, focus_client.as_ref(), primary);
+        crate::protocols::input_ext::ime_surface_focus(self, focus_surface);
     }
 
     pub fn dismiss_switcher(&mut self, restore_focus: bool) {
@@ -983,9 +1053,26 @@ impl GefachState {
     }
 
     pub fn raise_view(&mut self, id: u64) {
-        if let Some(idx) = self.view_index_by_id(id) {
+        let parent = self.view_index_by_id(id).and_then(|idx| {
             let v = self.views.remove(idx);
+            let surface = v.toplevel.try_wl_surface();
             self.views.push(v);
+            surface
+        });
+        let Some(parent) = parent else {
+            return;
+        };
+        let children: Vec<u64> = self
+            .views
+            .iter()
+            .filter(|v| v.toplevel.parent_surface().as_ref() == Some(&parent))
+            .map(|v| v.id)
+            .collect();
+        for child in children {
+            if let Some(idx) = self.view_index_by_id(child) {
+                let v = self.views.remove(idx);
+                self.views.push(v);
+            }
         }
     }
 

@@ -275,6 +275,10 @@ impl GlobalDispatch<ZwlrLayerShellV1, ()> for GefachState {
     ) {
         data_init.init(resource, ());
     }
+
+    fn can_view(client: Client, _: &()) -> bool {
+        !crate::state::client_is_sandboxed(&client)
+    }
 }
 
 impl Dispatch<ZwlrLayerShellV1, ()> for GefachState {

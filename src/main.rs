@@ -17,10 +17,13 @@
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
+use calloop::channel::Event as ChannelEvent;
 use calloop::generic::Generic;
 use calloop::signals::{Signal, Signals};
+use calloop::timer::{TimeoutAction, Timer};
 use calloop::{EventLoop, Interest, LoopHandle, Mode, PostAction};
 use clap::Parser;
 use gefach::wayland::socket::ListeningSocketSource;
@@ -37,7 +40,50 @@ use gefach::config::session::{
     stop_systemd_session_target, sync_activation_environment,
 };
 use gefach::ipc::{LayoutCommand, LayoutIpcServer, resolve_layout_socket_path};
+use gefach::protocols::feedback::idle_tick;
 use gefach::state::{GefachClientState, GefachState};
+
+fn udev_state(data: &mut UdevData) -> &mut GefachState {
+    &mut data.state
+}
+
+fn winit_state(data: &mut WinitData) -> &mut GefachState {
+    &mut data.state
+}
+
+fn headless_state(data: &mut HeadlessData) -> &mut GefachState {
+    &mut data.state
+}
+
+fn register_labwc_runtime<T: 'static>(
+    handle: &LoopHandle<'static, T>,
+    state: &mut GefachState,
+    state_of: fn(&mut T) -> &mut GefachState,
+) -> Result<()> {
+    let rx = state.labwc.take_sandbox_rx();
+    handle
+        .insert_source(Timer::from_duration(Duration::from_secs(1)), move |_, _, data| {
+            idle_tick(state_of(data));
+            TimeoutAction::ToDuration(Duration::from_secs(1))
+        })
+        .map_err(|e| anyhow::anyhow!("idle timer: {e}"))?;
+    if let Some(rx) = rx {
+        handle
+            .insert_source(rx, move |event, _, data| {
+                if let ChannelEvent::Msg((stream, meta)) = event {
+                    let st = state_of(data);
+                    if let Err(err) = st
+                        .display_handle
+                        .insert_client(stream, Arc::new(GefachClientState::sandboxed(meta)))
+                    {
+                        warn!("sandbox client: {err}");
+                    }
+                }
+            })
+            .map_err(|e| anyhow::anyhow!("sandbox channel: {e}"))?;
+    }
+    Ok(())
+}
 
 const GEFACH_VERSION: &str = match option_env!("GEFACH_VERSION") {
     Some(v) => v,
@@ -329,6 +375,7 @@ fn main() -> Result<()> {
                 merge_config,
             );
             let h = event_loop.handle();
+            register_labwc_runtime(&h, &mut state, udev_state)?;
             let layout_sock =
                 init_and_register_layout_ipc(&mut state, &h, |d: &mut UdevData| &mut d.state);
             h.insert_source(sock, |stream, _, d: &mut UdevData| {
@@ -377,6 +424,7 @@ fn main() -> Result<()> {
                 merge_config,
             );
             let h = event_loop.handle();
+            register_labwc_runtime(&h, &mut state, winit_state)?;
             let layout_sock =
                 init_and_register_layout_ipc(&mut state, &h, |d: &mut WinitData| &mut d.state);
             h.insert_source(sock, |stream, _, d: &mut WinitData| {
@@ -425,6 +473,7 @@ fn main() -> Result<()> {
                 merge_config,
             );
             let h = event_loop.handle();
+            register_labwc_runtime(&h, &mut state, headless_state)?;
             let layout_sock =
                 init_and_register_layout_ipc(&mut state, &h, |d: &mut HeadlessData| &mut d.state);
             h.insert_source(sock, |stream, _, d: &mut HeadlessData| {

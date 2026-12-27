@@ -101,6 +101,10 @@ pub struct SurfacePending {
     pub viewport_src: Option<Option<(f64, f64, f64, f64)>>,
     pub viewport_dst: Option<Option<(i32, i32)>>,
     pub input_region: Option<Option<RegionState>>,
+    /// `wp_alpha_modifier_v1` multiplier, applied on commit. `u32::MAX` is opaque.
+    pub alpha_multiplier: Option<u32>,
+    /// `wp_tearing_control_v1` async hint, applied on commit.
+    pub tearing_async: Option<bool>,
 }
 
 #[derive(Debug)]
@@ -122,6 +126,10 @@ pub struct SurfaceState {
     pub subsurface_parent: Option<WlSurface>,
     pub subsurface_pos: Point<i32, Logical>,
     pub fractional_scales: Vec<WpFractionalScaleV1>,
+    /// Premultiplied opacity from `wp_alpha_modifier_v1`. 1.0 is unchanged.
+    pub alpha: f32,
+    /// Fullscreen client asked to present without waiting for vblank.
+    pub tearing_async: bool,
 }
 
 impl Default for SurfaceState {
@@ -142,6 +150,8 @@ impl Default for SurfaceState {
             subsurface_parent: None,
             subsurface_pos: Point::new(0, 0),
             fractional_scales: Vec::new(),
+            alpha: 1.0,
+            tearing_async: false,
         }
     }
 }
@@ -434,6 +444,12 @@ impl Dispatch<WlSurface, SurfaceData> for GefachState {
                     if let Some(ir) = pending.input_region {
                         st.input_region = ir;
                     }
+                    if let Some(mul) = pending.alpha_multiplier {
+                        st.alpha = (mul as f32) / (u32::MAX as f32);
+                    }
+                    if let Some(tear) = pending.tearing_async {
+                        st.tearing_async = tear;
+                    }
                     st.frame_callbacks.extend(pending.frame_callbacks);
                     if let Some((dx, dy)) = pending.buffer_offset {
                         st.buffer_origin.0 = st.buffer_origin.0.wrapping_add(dx);
@@ -474,6 +490,7 @@ impl Dispatch<WlSurface, SurfaceData> for GefachState {
                     }
                 }
                 state.on_surface_commit(resource);
+                crate::protocols::drm_ext::wait_acquire(state, resource);
             }
             wl_surface::Request::Destroy => {
                 let parent = data.inner.lock().unwrap().subsurface_parent.take();

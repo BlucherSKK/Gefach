@@ -98,6 +98,7 @@ pub enum InputEvent {
 }
 
 pub fn handle_input_event(state: &mut GefachState, event: InputEvent) {
+    crate::protocols::feedback::note_activity(state);
     match event {
         InputEvent::Keyboard {
             keycode,
@@ -381,6 +382,10 @@ fn handle_keyboard(state: &mut GefachState, keycode: u32, key_state: KeyState, t
 
         KeyFilterResult::Forward
     });
+
+    if crate::protocols::input_ext::ime_grabbed(state) {
+        crate::protocols::input_ext::forward_grab_key(state, keycode, !is_release, serial, time);
+    }
 
     state.mod_chord_peak = chord.peak;
     state.mod_chord_dirty = chord.dirty;

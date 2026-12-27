@@ -129,6 +129,7 @@ pub struct ToplevelInner {
     pub resizing: bool,
     pub decoration_mode: Option<XdgDecoMode>,
     pub geometry: Option<Rectangle<i32, Logical>>,
+    pub parent: Option<WlSurface>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -139,6 +140,10 @@ pub struct ToplevelHandle {
 impl ToplevelHandle {
     pub fn try_wl_surface(&self) -> Option<WlSurface> {
         self.inner.lock().unwrap().wl_surface.clone()
+    }
+
+    pub fn parent_surface(&self) -> Option<WlSurface> {
+        self.inner.lock().unwrap().parent.clone()
     }
 
     pub fn wl_surface(&self) -> WlSurface {
@@ -459,6 +464,7 @@ impl Dispatch<XdgSurface, Arc<Mutex<XdgSurfaceData>>> for GefachState {
                         resizing: false,
                         decoration_mode: Some(protocol_deco_mode(state.rc.decoration)),
                         geometry: data.lock().unwrap().geometry,
+                        parent: None,
                     })),
                 };
                 let tl = data_init.init(id, handle.clone());
@@ -592,6 +598,12 @@ impl Dispatch<XdgToplevel, ToplevelHandle> for GefachState {
                     let id = state.views[idx].id;
                     state.set_view_fullscreen(id, false);
                 }
+            }
+            xdg_toplevel::Request::SetParent {
+                parent,
+            } => {
+                data.inner.lock().unwrap().parent = parent
+                    .and_then(|p| p.data::<ToplevelHandle>().and_then(|h| h.try_wl_surface()));
             }
             xdg_toplevel::Request::SetMinimized => {
                 if let Some(idx) = state.view_index_by_surface(&wl) {
@@ -982,6 +994,10 @@ impl GlobalDispatch<ExtForeignToplevelListV1, ()> for GefachState {
         for id in ids {
             attach_foreign_handle(state, &list, id);
         }
+    }
+
+    fn can_view(client: Client, _: &()) -> bool {
+        !crate::state::client_is_sandboxed(&client)
     }
 }
 

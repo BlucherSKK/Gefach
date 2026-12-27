@@ -78,12 +78,27 @@ fn push_surface_tree(
     }
 }
 
+/// Surfaces painted in this frame, in back-to-front order.
+pub fn presented_surfaces(items: &[RenderItem]) -> Vec<WlSurface> {
+    items
+        .iter()
+        .filter_map(|item| match item {
+            RenderItem::Surface {
+                surface,
+                ..
+            } => Some(surface.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Build an ordered back-to-front list of `RenderItem`s in output-local logical coordinates.
 pub fn collect_output_render_items(
     state: &mut GefachState,
     output_name: &str,
     show_cursor: bool,
 ) -> Vec<RenderItem> {
+    crate::protocols::shell::publish_desktop(state);
     let mut items = Vec::new();
     let Some(out_idx) = state.outputs.iter().position(|o| o.name == output_name) else {
         return items;

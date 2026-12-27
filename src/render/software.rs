@@ -77,6 +77,7 @@ impl SoftwareRenderer {
                         pos.x,
                         pos.y,
                         false,
+                        1.0,
                     );
                 }
                 RenderItem::Surface {
@@ -87,7 +88,10 @@ impl SoftwareRenderer {
                     let Some(sd) = SurfaceData::of(surface) else {
                         continue;
                     };
-                    let maybe_buf = sd.inner.lock().unwrap().buffer.clone();
+                    let (maybe_buf, alpha) = {
+                        let st = sd.inner.lock().unwrap();
+                        (st.buffer.clone(), st.alpha)
+                    };
                     let Some(buf) = maybe_buf else {
                         continue;
                     };
@@ -106,6 +110,7 @@ impl SoftwareRenderer {
                                     pos.x,
                                     pos.y,
                                     opaque,
+                                    alpha,
                                 );
                             });
                         }
@@ -116,7 +121,7 @@ impl SoftwareRenderer {
                             a,
                         }) => {
                             let inv = 1.0 / (u32::MAX as f32);
-                            let af = *a as f32 * inv;
+                            let af = *a as f32 * inv * alpha.clamp(0.0, 1.0);
                             self.blend_solid(
                                 pos.x,
                                 pos.y,
@@ -183,6 +188,7 @@ impl SoftwareRenderer {
         dx: i32,
         dy: i32,
         force_opaque: bool,
+        alpha: f32,
     ) {
         let x0 = dx.max(0);
         let y0 = dy.max(0);
@@ -203,13 +209,14 @@ impl SoftwareRenderer {
                     continue;
                 }
                 let di = d_row + px as usize * 4;
-                let sb = src[si] as u32;
-                let sg = src[si + 1] as u32;
-                let sr = src[si + 2] as u32;
+                let mul = (alpha.clamp(0.0, 1.0) * 255.0).round() as u32;
+                let sb = src[si] as u32 * mul / 255;
+                let sg = src[si + 1] as u32 * mul / 255;
+                let sr = src[si + 2] as u32 * mul / 255;
                 let sa = if force_opaque {
-                    255
+                    mul
                 } else {
-                    src[si + 3] as u32
+                    src[si + 3] as u32 * mul / 255
                 };
                 if sa == 255 {
                     self.pixels[di] = sb as u8;

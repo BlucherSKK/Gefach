@@ -121,6 +121,10 @@ impl GlobalDispatch<ExtImageCopyCaptureManagerV1, ()> for GefachState {
     ) {
         data_init.init(resource, ());
     }
+
+    fn can_view(client: Client, _: &()) -> bool {
+        !crate::state::client_is_sandboxed(&client)
+    }
 }
 
 impl GlobalDispatch<ExtOutputImageCaptureSourceManagerV1, ()> for GefachState {
@@ -134,6 +138,10 @@ impl GlobalDispatch<ExtOutputImageCaptureSourceManagerV1, ()> for GefachState {
     ) {
         data_init.init(resource, ());
     }
+
+    fn can_view(client: Client, _: &()) -> bool {
+        !crate::state::client_is_sandboxed(&client)
+    }
 }
 
 impl GlobalDispatch<ExtForeignToplevelImageCaptureSourceManagerV1, ()> for GefachState {
@@ -146,6 +154,10 @@ impl GlobalDispatch<ExtForeignToplevelImageCaptureSourceManagerV1, ()> for Gefac
         data_init: &mut DataInit<'_, Self>,
     ) {
         data_init.init(resource, ());
+    }
+
+    fn can_view(client: Client, _: &()) -> bool {
+        !crate::state::client_is_sandboxed(&client)
     }
 }
 

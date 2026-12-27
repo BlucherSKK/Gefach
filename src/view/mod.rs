@@ -70,6 +70,11 @@ pub struct View {
     pub placed: bool,
     /// The window is attached to an `xdg_toplevel_drag_v1` and must not receive the drop.
     pub dnd_passthrough: bool,
+    /// `xdg_dialog_v1` marked this toplevel modal to its parent.
+    pub modal: bool,
+    /// Icon supplied by `xdg_toplevel_icon_v1`: theme name, or RGBA pixels.
+    pub client_icon_name: Option<String>,
+    pub client_icon_rgba: Option<(u32, u32, Vec<u8>)>,
 
     // Cached rendered SSD
     pub cached_ssd: Option<CachedSsd>,
@@ -99,6 +104,9 @@ impl View {
             fixed_position: false,
             placed: false,
             dnd_passthrough: false,
+            modal: false,
+            client_icon_name: None,
+            client_icon_rgba: None,
             cached_ssd: None,
             ssd_dirty: true,
             last_ssd_key: None,

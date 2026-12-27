@@ -53,7 +53,7 @@ use crate::render::egl::{EGLSurface, EglDevice};
 use crate::render::gles::GlesRenderer;
 use crate::render::{RenderItem, backdrop_color, collect_output_render_items};
 use crate::state::GefachState;
-use crate::types::{Color32F, Point, Subpixel, Transform};
+use crate::types::{Color32F, Logical, Point, Subpixel, Transform};
 use crate::wayland::compositor::{SurfaceData, send_surface_frame_callbacks};
 use crate::wayland::dmabuf::{DmabufData, DmabufState};
 use crate::wayland::shm::BufferData;
@@ -592,7 +592,8 @@ fn open_gpu(
             .map(Point::from)
             .unwrap_or_else(|| Point::from((*next_auto_x, 0)));
 
-        let out_state = OutputState::new(
+        let gamma_size = card.get_crtc(st.crtc_h).map(|info| info.gamma_length()).unwrap_or(0);
+        let mut out_state = OutputState::new(
             &state.display_handle,
             st.name.clone(),
             format!("DRM {}", st.name),
@@ -605,6 +606,7 @@ fn open_gpu(
             st.scale,
             primary,
         );
+        out_state.gamma_size = gamma_size;
         let logical_size = out_state.logical_geometry().size;
         *next_auto_x = (*next_auto_x).max(pos.x + logical_size.w);
         let output_index = state.outputs.len();
@@ -645,6 +647,10 @@ fn open_gpu(
                 next_frame_due: Instant::now(),
             },
         );
+    }
+
+    if let Ok(node) = File::options().read(true).write(true).open(path) {
+        crate::protocols::drm_ext::attach_drm(state, path.to_path_buf(), OwnedFd::from(node));
     }
 
     Ok(Some(GpuBackend {
@@ -820,7 +826,8 @@ fn render_output_surface(data: &mut UdevData, gpu_idx: usize, crtc_h: crtc::Hand
         let Some(surf) = gpu.surfaces.get(&crtc_h) else {
             return;
         };
-        if surf.pending_vblank || now < surf.next_frame_due {
+        let tear = crate::protocols::feedback::output_wants_tearing(&data.state, &surf.output_name);
+        if surf.pending_vblank || (!tear && now < surf.next_frame_due) {
             return;
         }
         (
@@ -857,6 +864,26 @@ fn render_output_surface(data: &mut UdevData, gpu_idx: usize, crtc_h: crtc::Hand
             surf.next_frame_due = now + Duration::from_millis(50);
         }
         return;
+    }
+
+    let ramp = data.state.outputs.get(out_idx).and_then(|out| {
+        if out.gamma_dirty {
+            out.gamma_ramp.clone()
+        } else {
+            None
+        }
+    });
+    if let Some((red, green, blue)) = ramp {
+        let applied = data
+            .gpus
+            .get(gpu_idx)
+            .and_then(|gpu| gpu.card.set_gamma(crtc_h, &red, &green, &blue).ok())
+            .is_some();
+        if applied {
+            if let Some(out) = data.state.outputs.get_mut(out_idx) {
+                out.gamma_dirty = false;
+            }
+        }
     }
 
     let gpu = &mut data.gpus[gpu_idx];
@@ -923,6 +950,25 @@ fn render_output_surface(data: &mut UdevData, gpu_idx: usize, crtc_h: crtc::Hand
                 dur.subsec_nanos(),
             );
         }
+    }
+
+    let refresh_ns = data
+        .state
+        .outputs
+        .get(out_idx)
+        .map(|o| u32::try_from(o.refresh_interval().as_nanos()).unwrap_or(u32::MAX))
+        .unwrap_or(16_666_667);
+    let shown = crate::render::presented_surfaces(&items);
+    crate::protocols::feedback::present_frame(&mut data.state, &shown, refresh_ns, &out_name);
+    if crate::protocols::drm_ext::export_pending(&data.state, &out_name) {
+        let (pixels, pw, ph) = gpu.renderer.read_pixels_xrgb(width, height, transform);
+        crate::protocols::drm_ext::finish_exports(
+            &mut data.state,
+            &out_name,
+            Some(&pixels),
+            pw,
+            ph,
+        );
     }
 
     if let Err(err) = gpu.egl.swap_buffers(egl_surface) {
@@ -1114,8 +1160,219 @@ fn dispatch_libinput_events(data: &mut UdevData) {
                     },
                 );
             }
-            _ => {}
+            other => dispatch_extra_input(data, other),
         }
+    }
+}
+
+fn layout_span(state: &GefachState) -> (u32, u32) {
+    let bounds = state.total_layout_bounds();
+    (bounds.size.w.max(1) as u32, bounds.size.h.max(1) as u32)
+}
+
+fn place_absolute(state: &mut GefachState, x: f64, y: f64) -> Point<f64, Logical> {
+    let bounds = state.total_layout_bounds();
+    let pos = Point::from((bounds.loc.x as f64 + x, bounds.loc.y as f64 + y));
+    state.cursor_pos = pos;
+    pos
+}
+
+fn dispatch_extra_input(data: &mut UdevData, ev: LiEvent) {
+    use input::event::EventTrait;
+    use input::event::gesture::{
+        GestureEndEvent, GestureEvent, GestureEventCoordinates, GestureEventTrait,
+        GestureHoldEvent, GesturePinchEvent, GesturePinchEventTrait, GestureSwipeEvent,
+    };
+    use input::event::tablet_pad::{TabletPadEvent, TabletPadEventTrait};
+    use input::event::tablet_tool::{
+        ProximityState, TabletToolEvent, TabletToolEventTrait, TabletToolType, TipState,
+    };
+    use input::event::touch::{TouchEvent, TouchEventPosition, TouchEventSlot, TouchEventTrait};
+
+    use crate::protocols::feedback::{
+        GesturePhase, gesture_hold, gesture_pinch, gesture_swipe, note_activity,
+    };
+    use crate::protocols::input_ext::{
+        tablet_motion, tablet_pad_button, tablet_pad_ring, tablet_proximity, tablet_tip,
+    };
+    use crate::types::next_serial;
+
+    note_activity(&mut data.state);
+    match ev {
+        LiEvent::Touch(TouchEvent::Down(ev)) => {
+            data.state.seat.announce_touch();
+            let (w, h) = layout_span(&data.state);
+            let pos = place_absolute(&mut data.state, ev.x_transformed(w), ev.y_transformed(h));
+            if let Some((surface, local)) = data.state.surface_under(pos) {
+                let id = ev.seat_slot() as i32;
+                data.state.seat.touch_down(
+                    next_serial(),
+                    ev.time(),
+                    &surface,
+                    id,
+                    local.x,
+                    local.y,
+                );
+            }
+        }
+        LiEvent::Touch(TouchEvent::Motion(ev)) => {
+            let (w, h) = layout_span(&data.state);
+            let pos = place_absolute(&mut data.state, ev.x_transformed(w), ev.y_transformed(h));
+            if let Some((_, local)) = data.state.surface_under(pos) {
+                data.state.seat.touch_motion(ev.time(), ev.seat_slot() as i32, local.x, local.y);
+            }
+        }
+        LiEvent::Touch(TouchEvent::Up(ev)) => {
+            data.state.seat.touch_up(next_serial(), ev.time(), ev.seat_slot() as i32);
+        }
+        LiEvent::Touch(TouchEvent::Cancel(_)) => data.state.seat.touch_cancel(),
+        LiEvent::Touch(TouchEvent::Frame(_)) => data.state.seat.touch_frame(),
+        LiEvent::Gesture(GestureEvent::Swipe(sw)) => {
+            let fingers = sw.finger_count().max(0) as u32;
+            let time = sw.time();
+            let (phase, dx, dy) = match &sw {
+                GestureSwipeEvent::Begin(_) => (GesturePhase::Begin, 0.0, 0.0),
+                GestureSwipeEvent::Update(update) => {
+                    (GesturePhase::Update, update.dx(), update.dy())
+                }
+                GestureSwipeEvent::End(end) => (
+                    GesturePhase::End {
+                        cancelled: end.cancelled(),
+                    },
+                    0.0,
+                    0.0,
+                ),
+                _ => return,
+            };
+            gesture_swipe(&mut data.state, phase, fingers, time, dx, dy);
+        }
+        LiEvent::Gesture(GestureEvent::Pinch(pin)) => {
+            let fingers = pin.finger_count().max(0) as u32;
+            let time = pin.time();
+            let scale = pin.scale();
+            let (phase, dx, dy, rotation) = match &pin {
+                GesturePinchEvent::Begin(_) => (GesturePhase::Begin, 0.0, 0.0, 0.0),
+                GesturePinchEvent::Update(update) => {
+                    (GesturePhase::Update, update.dx(), update.dy(), update.angle_delta())
+                }
+                GesturePinchEvent::End(end) => (
+                    GesturePhase::End {
+                        cancelled: end.cancelled(),
+                    },
+                    0.0,
+                    0.0,
+                    0.0,
+                ),
+                _ => return,
+            };
+            gesture_pinch(&mut data.state, phase, fingers, time, dx, dy, scale, rotation);
+        }
+        LiEvent::Gesture(GestureEvent::Hold(hold)) => {
+            let fingers = hold.finger_count().max(0) as u32;
+            let time = hold.time();
+            match hold {
+                GestureHoldEvent::Begin(_) => {
+                    gesture_hold(&mut data.state, true, fingers, time, false)
+                }
+                GestureHoldEvent::End(end) => {
+                    gesture_hold(&mut data.state, false, fingers, time, end.cancelled())
+                }
+                _ => {}
+            }
+        }
+        LiEvent::Tablet(TabletToolEvent::Proximity(ev)) => {
+            let tool = ev.tool();
+            let serial = {
+                let reported = tool.serial();
+                if reported == 0 {
+                    tool.tool_id()
+                } else {
+                    reported
+                }
+            };
+            let kind = match tool.tool_type() {
+                Some(TabletToolType::Eraser) => 1,
+                Some(TabletToolType::Brush) => 2,
+                Some(TabletToolType::Pencil) => 3,
+                Some(TabletToolType::Airbrush) => 4,
+                Some(TabletToolType::Mouse) => 5,
+                Some(TabletToolType::Lens) => 6,
+                _ => 0,
+            };
+            let (w, h) = layout_span(&data.state);
+            let x = ev.x_transformed(w);
+            let y = ev.y_transformed(h);
+            let pos = place_absolute(&mut data.state, x, y);
+            let (lx, ly) = data
+                .state
+                .surface_under(pos)
+                .map(|(_, local)| (local.x, local.y))
+                .unwrap_or((x, y));
+            let dev = ev.device();
+            tablet_proximity(
+                &mut data.state,
+                serial,
+                kind,
+                dev.name(),
+                dev.sysname(),
+                ev.proximity_state() == ProximityState::In,
+                lx,
+                ly,
+                ev.pressure(),
+            );
+        }
+        LiEvent::Tablet(TabletToolEvent::Axis(ev)) => {
+            let tool = ev.tool();
+            let serial = {
+                let reported = tool.serial();
+                if reported == 0 {
+                    tool.tool_id()
+                } else {
+                    reported
+                }
+            };
+            let (w, h) = layout_span(&data.state);
+            let pos = place_absolute(&mut data.state, ev.x_transformed(w), ev.y_transformed(h));
+            let (lx, ly) = data
+                .state
+                .surface_under(pos)
+                .map(|(_, local)| (local.x, local.y))
+                .unwrap_or((0.0, 0.0));
+            tablet_motion(&mut data.state, serial, lx, ly, ev.pressure());
+        }
+        LiEvent::Tablet(TabletToolEvent::Tip(ev)) => {
+            let tool = ev.tool();
+            let serial = {
+                let reported = tool.serial();
+                if reported == 0 {
+                    tool.tool_id()
+                } else {
+                    reported
+                }
+            };
+            tablet_tip(&mut data.state, serial, ev.tip_state() == TipState::Down);
+        }
+        LiEvent::TabletPad(TabletPadEvent::Button(ev)) => {
+            let dev = ev.device();
+            tablet_pad_button(
+                &mut data.state,
+                dev.sysname(),
+                ev.button_number(),
+                ev.button_state() == LiButtonState::Pressed,
+                ev.time(),
+            );
+        }
+        LiEvent::TabletPad(TabletPadEvent::Ring(ev)) => {
+            let dev = ev.device();
+            let pos = ev.position();
+            let degrees = if pos < 0.0 {
+                None
+            } else {
+                Some(pos)
+            };
+            tablet_pad_ring(&mut data.state, dev.sysname(), ev.number(), degrees, ev.time());
+        }
+        _ => {}
     }
 }
 

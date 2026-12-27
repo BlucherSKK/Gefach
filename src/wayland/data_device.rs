@@ -1371,6 +1371,10 @@ impl GlobalDispatch<ZwlrDataControlManagerV1, ()> for GefachState {
     ) {
         data_init.init(resource, ());
     }
+
+    fn can_view(client: Client, _: &()) -> bool {
+        !crate::state::client_is_sandboxed(&client)
+    }
 }
 
 impl Dispatch<ZwlrDataControlManagerV1, ()> for GefachState {
@@ -1500,6 +1504,10 @@ impl GlobalDispatch<ExtDataControlManagerV1, ()> for GefachState {
         data_init: &mut DataInit<'_, Self>,
     ) {
         data_init.init(resource, ());
+    }
+
+    fn can_view(client: Client, _: &()) -> bool {
+        !crate::state::client_is_sandboxed(&client)
     }
 }
 

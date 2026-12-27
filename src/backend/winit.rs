@@ -422,6 +422,31 @@ pub fn run_winit(
                     }
                 }
 
+                let refresh_ns = data
+                    .state
+                    .outputs
+                    .first()
+                    .map(|o| u32::try_from(o.refresh_interval().as_nanos()).unwrap_or(u32::MAX))
+                    .unwrap_or(16_666_667);
+                let shown = crate::render::presented_surfaces(&items);
+                crate::protocols::feedback::present_frame(
+                    &mut data.state,
+                    &shown,
+                    refresh_ns,
+                    "WINIT-1",
+                );
+                if crate::protocols::drm_ext::export_pending(&data.state, "WINIT-1") {
+                    let (pixels, pw, ph) =
+                        renderer.read_pixels_xrgb(app.width, app.height, Transform::Normal);
+                    crate::protocols::drm_ext::finish_exports(
+                        &mut data.state,
+                        "WINIT-1",
+                        Some(&pixels),
+                        pw,
+                        ph,
+                    );
+                }
+
                 if let Err(err) = egl.swap_buffers(app.egl_surface) {
                     warn!("winit eglSwapBuffers error: {err:?}");
                 }

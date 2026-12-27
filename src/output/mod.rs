@@ -66,6 +66,12 @@ pub struct OutputState {
     pub usable_area: Rectangle<i32, Logical>,
     pub next_frame_due: Instant,
     pub pending_mode_change: Option<OutputModeInfo>,
+    /// DRM gamma LUT length. Zero until the DRM backend reports a CRTC.
+    pub gamma_size: u32,
+    /// Pending red, green, and blue ramps for `zwlr_gamma_control_v1`.
+    pub gamma_ramp: Option<(Vec<u16>, Vec<u16>, Vec<u16>)>,
+    /// The DRM backend still has to program `gamma_ramp`.
+    pub gamma_dirty: bool,
 }
 
 impl OutputState {
@@ -124,6 +130,9 @@ impl OutputState {
             usable_area,
             next_frame_due: Instant::now(),
             pending_mode_change: None,
+            gamma_size: 0,
+            gamma_ramp: None,
+            gamma_dirty: false,
         }
     }
 

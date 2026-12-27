@@ -3474,3 +3474,114 @@ fn toplevel_drag_follows_the_pointer_and_stays_on_empty_drop() {
     assert!(state.interactive_move.is_none());
     assert!(state.views.iter().any(|view| view.location == Point::from((770, 460))));
 }
+
+#[test]
+fn labwc_protocol_globals_are_advertised() {
+    use std::os::unix::net::UnixStream;
+    use std::sync::{Arc, Mutex};
+
+    use wayland_client::protocol::wl_registry;
+    use wayland_client::{Connection, Dispatch, QueueHandle};
+    use wayland_server::Display;
+
+    use gefach::output::{OutputModeInfo, OutputState};
+    use gefach::state::{GefachClientState, GefachState};
+
+    struct Names(Arc<Mutex<Vec<String>>>);
+
+    impl Dispatch<wl_registry::WlRegistry, ()> for Names {
+        fn event(
+            state: &mut Self,
+            _: &wl_registry::WlRegistry,
+            event: wl_registry::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let wl_registry::Event::Global {
+                interface,
+                ..
+            } = event
+            {
+                state.0.lock().unwrap().push(interface);
+            }
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut display: Display<GefachState> = Display::new().unwrap();
+    let mut dh = display.handle();
+    let mut state =
+        GefachState::new(dh.clone(), "proto".into(), None, Some(tmp.path().to_path_buf()), false);
+    let mode = OutputModeInfo {
+        width: 800,
+        height: 600,
+        refresh_mhz: 60_000,
+        preferred: true,
+    };
+    state.outputs.push(OutputState::new(
+        &dh,
+        "TEST-1".into(),
+        "test".into(),
+        (300, 200),
+        gefach::types::Subpixel::Unknown,
+        vec![mode],
+        mode,
+        Point::from((0, 0)),
+        Transform::Normal,
+        1.0,
+        true,
+    ));
+
+    let (server_sock, client_sock) = UnixStream::pair().unwrap();
+    dh.insert_client(server_sock, Arc::new(GefachClientState::default())).unwrap();
+    let conn = Connection::from_socket(client_sock).unwrap();
+    let mut eq = conn.new_event_queue::<Names>();
+    let qh = eq.handle();
+    let names = Arc::new(Mutex::new(Vec::new()));
+    let _reg = conn.display().get_registry(&qh, ());
+    let mut cdata = Names(names.clone());
+    for _ in 0..4 {
+        conn.flush().unwrap();
+        display.dispatch_clients(&mut state).unwrap();
+        display.flush_clients().unwrap();
+        eq.dispatch_pending(&mut cdata).unwrap();
+        if let Some(guard) = eq.prepare_read() {
+            let _ = guard.read();
+        }
+        eq.dispatch_pending(&mut cdata).unwrap();
+    }
+    let got = names.lock().unwrap().clone();
+    for iface in [
+        "wl_fixes",
+        "wp_presentation",
+        "wp_alpha_modifier_v1",
+        "wp_tearing_control_manager_v1",
+        "zwp_idle_inhibit_manager_v1",
+        "ext_idle_notifier_v1",
+        "zwp_pointer_gestures_v1",
+        "wp_color_representation_manager_v1",
+        "wp_color_manager_v1",
+        "zwlr_foreign_toplevel_manager_v1",
+        "ext_workspace_manager_v1",
+        "xdg_wm_dialog_v1",
+        "xdg_toplevel_icon_manager_v1",
+        "zxdg_exporter_v1",
+        "zxdg_importer_v1",
+        "zxdg_exporter_v2",
+        "zxdg_importer_v2",
+        "zwp_text_input_manager_v3",
+        "zwp_input_method_manager_v2",
+        "zwlr_virtual_pointer_manager_v1",
+        "zwp_virtual_keyboard_manager_v1",
+        "zwp_tablet_manager_v2",
+        "wp_security_context_manager_v1",
+        "zwlr_gamma_control_manager_v1",
+        "zwlr_export_dmabuf_manager_v1",
+        "xdg_toplevel_drag_manager_v1",
+    ] {
+        assert!(got.iter().any(|name| name == iface), "missing global {iface}");
+    }
+    assert!(!got.iter().any(|name| name == "wp_linux_drm_syncobj_manager_v1"));
+    assert!(!got.iter().any(|name| name == "wp_drm_lease_device_v1"));
+}

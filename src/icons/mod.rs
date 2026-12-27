@@ -80,7 +80,41 @@ impl AppIconCache {
         }
         None
     }
+}
 
+/// Nearest-neighbor scale of a premultiplied RGBA icon into a square pixmap.
+pub fn pixmap_from_premultiplied(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    size: u32,
+) -> Option<Pixmap> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let need = (width as usize).saturating_mul(height as usize).saturating_mul(4);
+    if rgba.len() < need {
+        return None;
+    }
+    let size = size.clamp(1, 256);
+    let mut pix = Pixmap::new(size, size)?;
+    for y in 0..size {
+        let sy = (u64::from(y) * u64::from(height) / u64::from(size)) as usize;
+        for x in 0..size {
+            let sx = (u64::from(x) * u64::from(width) / u64::from(size)) as usize;
+            let i = (sy * width as usize + sx) * 4;
+            let color =
+                PremultipliedColorU8::from_rgba(rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3])
+                    .unwrap_or_else(|| {
+                        PremultipliedColorU8::from_rgba(0, 0, 0, 0).expect("transparent")
+                    });
+            pix.pixels_mut()[(y * size + x) as usize] = color;
+        }
+    }
+    Some(pix)
+}
+
+impl AppIconCache {
     fn lookup_name(&mut self, theme_name: &str, name: &str, size: u32) -> Option<Pixmap> {
         let name = name.trim();
         if name.is_empty() || name.contains('/') || name.contains('\\') {

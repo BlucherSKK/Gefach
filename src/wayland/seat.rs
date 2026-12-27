@@ -71,6 +71,8 @@ pub struct KeyboardState {
     keymap_text: String,
     repeat_delay: i32,
     repeat_rate: i32,
+    /// When an input-method grab is active, keys stay on the grab.
+    pub forward_to_focus: bool,
     active_layout: usize,
     focus: Option<WlSurface>,
     resources: Vec<WlKeyboard>,
@@ -109,10 +111,19 @@ impl KeyboardState {
             keymap_text,
             repeat_delay: repeat_delay.max(50),
             repeat_rate: repeat_rate.max(1),
+            forward_to_focus: true,
             active_layout: 0,
             focus: None,
             resources: Vec::new(),
         }
+    }
+
+    pub fn keymap_string(&self) -> &str {
+        &self.keymap_text
+    }
+
+    pub fn repeat_pair(&self) -> (i32, i32) {
+        (self.repeat_rate, self.repeat_delay)
     }
 
     pub fn set_repeat_info(&mut self, rate: i32, delay: i32) {
@@ -259,7 +270,7 @@ impl KeyboardState {
         let new_lck = self.xkb_state.serialize_mods(xkb::STATE_MODS_LOCKED);
         let mods_changed = new_dep != prev_dep || new_lat != prev_lat || new_lck != prev_lck;
 
-        if matches!(res, KeyFilterResult::Forward) {
+        if matches!(res, KeyFilterResult::Forward) && self.forward_to_focus {
             if let Some(ref target) = self.focus {
                 if let Some(target_client) = target.client() {
                     let wl_state = if pressed {
@@ -510,6 +521,9 @@ pub struct SeatState {
     pub name: String,
     pub keyboard: KeyboardState,
     pub pointer: PointerState,
+    pub seats: Vec<WlSeat>,
+    pub touches: Vec<WlTouch>,
+    touch_announced: bool,
 }
 
 impl SeatState {
@@ -531,6 +545,69 @@ impl SeatState {
             name: name.to_string(),
             keyboard: KeyboardState::new(layout_str, repeat_delay, repeat_rate),
             pointer: PointerState::new(),
+            seats: Vec::new(),
+            touches: Vec::new(),
+            touch_announced: false,
+        }
+    }
+
+    /// A touchscreen appeared. Seat capabilities grow to include `wl_touch`.
+    pub fn announce_touch(&mut self) {
+        if self.touch_announced {
+            return;
+        }
+        self.touch_announced = true;
+        self.seats.retain(Resource::is_alive);
+        for seat in &self.seats {
+            seat.capabilities(Capability::Keyboard | Capability::Pointer | Capability::Touch);
+        }
+    }
+
+    pub fn touch_down(
+        &mut self,
+        serial: u32,
+        time: u32,
+        surface: &WlSurface,
+        id: i32,
+        x: f64,
+        y: f64,
+    ) {
+        let Some(client) = surface.client() else {
+            return;
+        };
+        self.touches.retain(Resource::is_alive);
+        for touch in &self.touches {
+            if touch.client().as_ref() == Some(&client) {
+                touch.down(serial, time, surface, id, x, y);
+            }
+        }
+    }
+
+    pub fn touch_up(&mut self, serial: u32, time: u32, id: i32) {
+        self.touches.retain(Resource::is_alive);
+        for touch in &self.touches {
+            touch.up(serial, time, id);
+        }
+    }
+
+    pub fn touch_motion(&mut self, time: u32, id: i32, x: f64, y: f64) {
+        self.touches.retain(Resource::is_alive);
+        for touch in &self.touches {
+            touch.motion(time, id, x, y);
+        }
+    }
+
+    pub fn touch_frame(&mut self) {
+        self.touches.retain(Resource::is_alive);
+        for touch in &self.touches {
+            touch.frame();
+        }
+    }
+
+    pub fn touch_cancel(&mut self) {
+        self.touches.retain(Resource::is_alive);
+        for touch in &self.touches {
+            touch.cancel();
         }
     }
 }
@@ -569,7 +646,14 @@ impl GlobalDispatch<WlSeat, ()> for GefachState {
         data_init: &mut DataInit<'_, Self>,
     ) {
         let seat = data_init.init(resource, ());
-        seat.capabilities(Capability::Keyboard | Capability::Pointer);
+        let caps = if state.seat.touch_announced {
+            Capability::Keyboard | Capability::Pointer | Capability::Touch
+        } else {
+            Capability::Keyboard | Capability::Pointer
+        };
+        seat.capabilities(caps);
+        state.seat.seats.retain(Resource::is_alive);
+        state.seat.seats.push(seat.clone());
         if seat.version() >= 2 {
             seat.name(state.seat.name.clone());
         }
@@ -611,7 +695,9 @@ impl Dispatch<WlSeat, ()> for GefachState {
             wl_seat::Request::GetTouch {
                 id,
             } => {
-                data_init.init(id, ());
+                let touch = data_init.init(id, ());
+                state.seat.touches.retain(Resource::is_alive);
+                state.seat.touches.push(touch);
             }
             wl_seat::Request::Release => {}
             _ => {}
