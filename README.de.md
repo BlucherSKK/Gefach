@@ -108,6 +108,101 @@ Das Installationsskript:
 
 Optionen: `--user-only`, `--force-config`, `--no-wizard`.
 
+## Thema
+
+Gefach liest `openbox-3/themerc` (oder `gefach/themerc`) für `<theme><name>`. Der Name `default` lädt keine Theme-Datei und kein `themerc-override`. Alle Werte bleiben die eingebauten, und nur `<overwrite>` ändert sie. Eine Zeile hat die Form `Name: Wert`. Ein Gefach-Name setzt dieses Objekt direkt. Ein Name, den es nur in Openbox gibt, füllt die Gefach-Objekte aus der Tabelle, und nur wenn dieser Gefach-Name noch nicht gesetzt ist. Der erste Openbox-Schlüssel, der einen Namen füllt, gewinnt. Eine spätere Zeile mit dem Gefach-Namen ersetzt den Wert.
+
+`<theme><overwrite>` gilt nach der Theme-Datei und nach `themerc-override`. Jedes `<item>` setzt einen Gefach-Namen und folgt den Openbox-Aliasen nicht. `name` ist das Gefach-Objekt. Der Wert ist der Elementtext oder das Attribut `value`. Ein unbekannter Name wird übergangen.
+
+```xml
+<theme>
+  <name>default</name>
+  <overwrite>
+    <item name="osd.border.color">#4b4c65</item>
+    <item name="osd.border.width" value="1" />
+  </overwrite>
+</theme>
+```
+
+Farbe: `#rgb`, `#rrggbb`, `#rrggbbaa`, `transparent` oder ein CSS-Farbname wie `red`, `blue`, `cyan`, `magenta`, `orange`, `purple`, `navy`, `teal`, `lime`, `gray`/`grey`. Großschreibung ist egal, Leerzeichen, Bindestriche und Unterstriche fallen weg (`dark cyan` und `dark-cyan` sind `darkcyan`). `green` ist `#008000` und `lime` ist `#00ff00`, wie in CSS. Eine Ganzzahl unter dem Minimum der Tabelle wird auf das Minimum angehoben. Textausrichtung: `left`, `center`, `right`. Ein Hintergrund mit `splitvertical` ist ein geteilter Verlauf, einer mit `vertical` ein senkrechter Verlauf, jeder andere Text eine feste Farbe.
+
+| Gefach-Name | Wert | Openbox-3-Quelle, wenn der Gefach-Name fehlt |
+| --- | --- | --- |
+| `border.width` | Ganzzahl ≥ 0 | `borderWidth` |
+| `window.active.border.color` | Farbe | `border.color` |
+| `window.inactive.border.color` | Farbe | `border.color` |
+| `window.active.title.bg.color` | Farbe | |
+| `window.inactive.title.bg.color` | Farbe | |
+| `window.active.title.bg` | Verlauf | |
+| `window.inactive.title.bg` | Verlauf | |
+| `window.*.title.bg` | Verlauf beider Fenster | |
+| `window.active.title.bg.colorTo` | Farbe | |
+| `window.inactive.title.bg.colorTo` | Farbe | |
+| `window.active.title.bg.color.splitTo` | Farbe | |
+| `window.inactive.title.bg.color.splitTo` | Farbe | |
+| `window.active.title.bg.colorTo.splitTo` | Farbe | |
+| `window.inactive.title.bg.colorTo.splitTo` | Farbe | |
+| `window.active.label.text.color` | Farbe | |
+| `window.inactive.label.text.color` | Farbe | |
+| `window.label.text.justify` | `left`, `center`, `right` | |
+| `window.titlebar.padding.width` | Ganzzahl ≥ 0 | `padding.width` |
+| `window.titlebar.padding.height` | Ganzzahl ≥ 0 | |
+| `window.button.width` | Ganzzahl ≥ 12 | |
+| `window.button.height` | Ganzzahl ≥ 12 | |
+| `window.button.spacing` | Ganzzahl ≥ 0 | |
+| `window.button.hover.bg.color` | Farbe | |
+| `window.button.hover.bg.corner-radius` | Ganzzahl ≥ 0 | |
+| `window.active.button.unpressed.image.color` | Farbe | |
+| `window.inactive.button.unpressed.image.color` | Farbe | |
+| `window.active.button.NAME.unpressed.image.color` | Farbe | `NAME`: `icon`/`menu`/`windowmenu`, `iconify`/`minimize`, `max`/`maximize`, `close`, `shade`, `alldesktops`/`omnipresent` |
+| `window.inactive.button.NAME.unpressed.image.color` | Farbe | dieselben `NAME` |
+| `window.active.shadow.size` | Ganzzahl ≥ 0 | |
+| `window.inactive.shadow.size` | Ganzzahl ≥ 0 | |
+| `window.active.shadow.color` | Farbe | |
+| `window.inactive.shadow.color` | Farbe | |
+| `window.active.indicator.toggled-keybind.color` | Farbe | |
+| `menu.overlap.x` | Ganzzahl | |
+| `menu.overlap.y` | Ganzzahl | |
+| `menu.width.min` | Ganzzahl ≥ 20 | |
+| `menu.width.max` | Ganzzahl ≥ Mindestbreite | |
+| `menu.border.width` | Ganzzahl ≥ 0 | |
+| `menu.border.color` | Farbe | `menu.title.bg.border.color`, danach `border.color` |
+| `menu.items.bg.color` | Farbe | |
+| `menu.items.text.color` | Farbe | |
+| `menu.items.active.bg.color` | Farbe | |
+| `menu.items.active.text.color` | Farbe | |
+| `menu.items.padding.x` | Ganzzahl ≥ 0 | |
+| `menu.items.padding.y` | Ganzzahl ≥ 0 | |
+| `menu.separator.width` | Ganzzahl ≥ 1 | |
+| `menu.separator.padding.width` | Ganzzahl ≥ 0 | |
+| `menu.separator.padding.height` | Ganzzahl ≥ 0 | |
+| `menu.separator.color` | Farbe | |
+| `menu.title.bg.color` | Farbe | |
+| `menu.title.text.color` | Farbe | |
+| `menu.title.text.justify` | `left`, `center`, `right` | |
+| `osd.bg.color` | Farbe | `window.active.title.bg.color` |
+| `osd.border.color` | Farbe | `window.active.border.color`, danach `border.color` |
+| `osd.border.width` | Ganzzahl ≥ 0 | `border.width`, `borderWidth` |
+| `osd.label.text.color` | Farbe | `window.active.label.text.color` |
+| `osd.hilight.bg.color` | Farbe | `menu.items.active.bg.color` |
+| `osd.unhilight.bg.color` | Farbe | `menu.items.bg.color` |
+| `osd.window-switcher.style-classic.width` | Ganzzahl ≥ 200 | |
+| `osd.window-switcher.style-classic.padding` | Ganzzahl ≥ 0 | |
+| `osd.window-switcher.style-classic.item.active.bg.color` | Farbe | dasselbe Feld wie `osd.hilight.bg.color` |
+| `osd.window-switcher.style-classic.item.active.border.color` | Farbe | `menu.items.active.bg.border.color` |
+| `osd.window-switcher.style-classic.item.active.border.width` | Ganzzahl ≥ 0 | |
+| `osd.workspace-switcher.boxes.width` | Ganzzahl ≥ 8 | |
+| `osd.workspace-switcher.boxes.height` | Ganzzahl ≥ 8 | |
+| `osd.workspace-switcher.boxes.border.width` | Ganzzahl ≥ 0 | |
+| `snapping.overlay.region.bg.color` | Farbe | |
+| `snapping.overlay.edge.bg.color` | Farbe | |
+| `snapping.overlay.region.border.width` | Ganzzahl ≥ 0 | |
+| `snapping.overlay.edge.border.width` | Ganzzahl ≥ 0 | |
+| `snapping.overlay.region.border.color` | Farbe | |
+| `snapping.overlay.edge.border.color` | Farbe | |
+
+`osd.hilight.bg.color` und `osd.window-switcher.style-classic.item.active.bg.color` sind eine Farbe. In Breeze-Dark kommt der Rahmen des Wechslers aus `border.color` (`#000000`), der Rahmen der gewählten Zeile aus `menu.items.active.bg.border.color` (`#4b4c65`). Hat ein Thema weder eine OSD-Farbe noch eine dieser Quellen, fällt der OSD-Rahmen weiter auf die Textfarbe des aktiven Titels zurück.
+
 ## Fensterwechsler
 
 `<windowSwitcher>` in `rc.xml` steuert `NextWindow` und `PreviousWindow`. Ein Feld ist ein Attribut von `<windowSwitcher>` oder ein Kindelement mit demselben Namen. Boolesche Werte sind `yes`/`true`/`on`/`1` und `no`/`false`/`off`/`0`.
@@ -138,7 +233,7 @@ Optionen: `--user-only`, `--force-config`, `--no-wizard`.
 
 `show="no"` auf `<windowSwitcher>` oder auf `<osd>` blendet das OSD aus. Der Zyklus läuft weiter.
 
-`style="classic"` ist eine senkrechte Liste der Titel. `style="thumbnail"` ist ein Gitter mit höchstens vier Spalten. Jede Zelle zeigt die Fensterfläche, eingepasst in ein Feld von 160×96, und darunter den Titel. `style` wird nur aus `<osd>` gelesen. Jeder Wert außer `thumbnail` ist `classic`. Jeder `order` außer `age` ist `focus`.
+`style="classic"` ist eine senkrechte Liste der Titel. Links in der Zeile steht das Anwendungssymbol. Der Name ist die App-Id des Fensters und wird im Symbolthema aus `<theme><icon>` gesucht. Fehlt das Symbol, gilt `<fallbackAppIcon>` (Vorgabe `gefach`). Fehlt auch das, bleibt die Zeile ohne Symbol. `style="thumbnail"` ist ein Gitter mit höchstens vier Spalten. Jede Zelle zeigt die Fensterfläche, eingepasst in ein Feld von 160×96, und darunter den Titel. `style` wird nur aus `<osd>` gelesen. Jeder Wert außer `thumbnail` ist `classic`. Jeder `order` außer `age` ist `focus`.
 
 `output` wählt die Monitore, auf denen das OSD erscheint:
 

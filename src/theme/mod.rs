@@ -18,7 +18,7 @@ pub mod color;
 pub mod font;
 pub mod render;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
@@ -110,6 +110,8 @@ pub struct Theme {
     /// Inactive switcher row. `None` means the OSD background shows through.
     pub osd_switcher_item_bg_color: Option<Rgba>,
     osd_set: OsdSet,
+    /// Canonical names set by their own key. An Openbox alias does not replace them.
+    set_keys: HashSet<String>,
     pub osd_workspace_box_width: i32,
     pub osd_workspace_box_height: i32,
     pub osd_workspace_box_border_width: i32,
@@ -202,6 +204,7 @@ impl Default for Theme {
             osd_switcher_item_active_bg_color: Rgba::rgb(0xbf, 0xbc, 0xba),
             osd_switcher_item_bg_color: None,
             osd_set: OsdSet::default(),
+            set_keys: HashSet::new(),
             osd_workspace_box_width: 20,
             osd_workspace_box_height: 20,
             osd_workspace_box_border_width: 2,
@@ -224,6 +227,12 @@ impl Theme {
         merge_config: bool,
     ) -> Self {
         let mut theme = Self::default();
+        // `<name>default</name>` keeps the built-in values. The user styles them with `<overwrite>`.
+        if theme_name.is_some_and(|name| name.trim().eq_ignore_ascii_case("default")) {
+            theme.titlebar_height =
+                (theme.window_button_height + 2 * theme.titlebar_padding_height).max(18);
+            return theme;
+        }
 
         if let Some(name) = theme_name {
             for base in data_dirs() {
@@ -273,7 +282,7 @@ impl Theme {
             };
             let k = key.trim().to_ascii_lowercase();
             let v = val.trim();
-            self.apply_entry(&k, v);
+            self.apply_line(&k, v);
         }
         self.titlebar_height =
             (self.window_button_height + 2 * self.titlebar_padding_height).max(18);
@@ -289,7 +298,34 @@ impl Theme {
         wt.button_colors.get(&btn).copied().unwrap_or(wt.button_unpressed_color)
     }
 
-    fn apply_entry(&mut self, k: &str, v: &str) {
+    /// Set canonical style objects from `<theme><overwrite>`. Unknown names are skipped.
+    pub fn apply_overwrite(&mut self, items: &[(String, String)]) {
+        for (name, value) in items {
+            let k = name.trim().to_ascii_lowercase();
+            if self.apply_entry(&k, value.trim()) {
+                self.set_keys.insert(k);
+            }
+        }
+        self.titlebar_height =
+            (self.window_button_height + 2 * self.titlebar_padding_height).max(18);
+        self.finish_osd();
+    }
+
+    fn apply_line(&mut self, k: &str, v: &str) {
+        if self.apply_entry(k, v) {
+            self.set_keys.insert(k.to_string());
+        }
+        for target in openbox_aliases(k) {
+            if self.set_keys.contains(*target) {
+                continue;
+            }
+            if self.apply_entry(target, v) {
+                self.set_keys.insert((*target).to_string());
+            }
+        }
+    }
+
+    fn apply_entry(&mut self, k: &str, v: &str) -> bool {
         let parse_i = || v.parse::<i32>().ok();
         let parse_c = || {
             let first = v.split(',').next().unwrap_or(v);
@@ -644,7 +680,7 @@ impl Theme {
                     } else if let Some(r) = rest.strip_prefix("inactive.button.") {
                         (false, r)
                     } else {
-                        return;
+                        return false;
                     };
                     if let Some(btn_name) = rest.strip_suffix(".unpressed.image.color") {
                         if let (Some(btn), Some(c)) =
@@ -655,11 +691,14 @@ impl Theme {
                             } else {
                                 self.inactive.button_colors.insert(btn, c);
                             }
+                            return true;
                         }
                     }
                 }
+                return false;
             }
         }
+        true
     }
 
     /// Themes that only style titlebars still color the OSD. Labwc uses the same fallbacks.
@@ -692,6 +731,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn default_theme_name_skips_theme_files() {
+        let theme = Theme::load(Some(" Default "), None, false);
+        let stock = Theme::default();
+        assert_eq!(theme.active.title_bg.color, stock.active.title_bg.color);
+        assert_eq!(theme.osd_border_color, stock.osd_border_color);
+        assert_eq!(theme.border_width, stock.border_width);
+        assert!(theme.set_keys.is_empty());
+    }
+
+    #[test]
     fn osd_inherits_active_title_when_themerc_omits_osd() {
         let mut theme = Theme::default();
         theme.apply_str(
@@ -718,6 +767,77 @@ mod tests {
         assert_eq!(theme.osd_bg_color, Rgba::rgb(0x11, 0x22, 0x33));
         assert_eq!(theme.osd_switcher_item_active_bg_color, Rgba::rgb(0x4a, 0x90, 0xd9));
         assert_eq!(theme.osd_switcher_item_bg_color, Some(Rgba::rgb(0x74, 0x74, 0x74)));
+    }
+
+    #[test]
+    fn openbox_border_colors_fill_the_switcher_instead_of_the_label() {
+        let mut theme = Theme::default();
+        theme.apply_str(
+            "window.active.title.bg.color: #2f3050\n\
+             window.active.label.text.color: #ffffff\n\
+             menu.items.bg.color: #66677b\n\
+             menu.items.active.bg.color: #1c1e2d\n\
+             menu.items.active.bg.border.color: #4b4c65\n\
+             menu.title.bg.border.color: black\n\
+             borderWidth: 1\n\
+             border.color: #000000\n",
+        );
+        assert_eq!(theme.active.border_color, Rgba::rgb(0, 0, 0));
+        assert_eq!(theme.inactive.border_color, Rgba::rgb(0, 0, 0));
+        assert_eq!(theme.menu_border_color, Rgba::rgb(0, 0, 0));
+        assert_eq!(theme.border_width, 1);
+        assert_eq!(theme.osd_bg_color, Rgba::rgb(0x2f, 0x30, 0x50));
+        assert_eq!(theme.osd_label_text_color, Rgba::rgb(255, 255, 255));
+        assert_eq!(theme.osd_border_color, Rgba::rgb(0, 0, 0));
+        assert_eq!(theme.osd_border_width, 1);
+        assert_eq!(theme.osd_switcher_item_active_bg_color, Rgba::rgb(0x1c, 0x1e, 0x2d));
+        assert_eq!(theme.osd_switcher_item_active_border_color, Rgba::rgb(0x4b, 0x4c, 0x65));
+        assert_eq!(theme.osd_switcher_item_bg_color, Some(Rgba::rgb(0x66, 0x67, 0x7b)));
+    }
+
+    #[test]
+    fn explicit_osd_border_beats_a_later_openbox_border_color() {
+        let mut theme = Theme::default();
+        theme.apply_str(
+            "osd.border.color: #112233\n\
+             border.color: #000000\n",
+        );
+        assert_eq!(theme.osd_border_color, Rgba::rgb(0x11, 0x22, 0x33));
+        assert_eq!(theme.active.border_color, Rgba::rgb(0, 0, 0));
+    }
+
+    #[test]
+    fn overwrite_sets_a_canonical_name() {
+        let mut theme = Theme::default();
+        theme.apply_str("border.color: #000000\n");
+        theme.apply_overwrite(&[("osd.border.color".to_string(), "#4b4c65".to_string())]);
+        assert_eq!(theme.osd_border_color, Rgba::rgb(0x4b, 0x4c, 0x65));
+        assert_eq!(theme.active.border_color, Rgba::rgb(0, 0, 0));
+    }
+}
+
+/// Openbox-3 keys that fill a Gefach style object when that object was not set by its own name.
+fn openbox_aliases(key: &str) -> &'static [&'static str] {
+    match key {
+        "borderwidth" => &["border.width", "osd.border.width"],
+        "border.width" => &["osd.border.width"],
+        "border.color" => &[
+            "window.active.border.color",
+            "window.inactive.border.color",
+            "osd.border.color",
+            "menu.border.color",
+        ],
+        "window.active.border.color" => &["osd.border.color"],
+        "window.active.title.bg.color" => &["osd.bg.color"],
+        "window.active.label.text.color" => &["osd.label.text.color"],
+        "menu.items.bg.color" => &["osd.unhilight.bg.color"],
+        "menu.items.active.bg.color" => &["osd.hilight.bg.color"],
+        "menu.items.active.bg.border.color" => {
+            &["osd.window-switcher.style-classic.item.active.border.color"]
+        }
+        "menu.title.bg.border.color" => &["menu.border.color"],
+        "padding.width" => &["window.titlebar.padding.width"],
+        _ => &[],
     }
 }
 

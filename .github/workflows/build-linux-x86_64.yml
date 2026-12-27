@@ -17,6 +17,11 @@ on:
         required: false
         default: true
         type: boolean
+      url:
+        description: "HTTPS URL of a Markdown file used as the release text. When set, generated commit links are not included. A github.com blob link is fetched as raw Markdown."
+        required: false
+        default: ""
+        type: string
 
 permissions:
   contents: write
@@ -192,18 +197,36 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           IS_PRERELEASE: ${{ inputs.prerelease }}
+          NOTES_URL: ${{ inputs.url }}
         run: |
           set -euo pipefail
           EXTRA_ARGS=()
           if [[ "${IS_PRERELEASE}" == "true" ]]; then
             EXTRA_ARGS+=(--prerelease)
           fi
+          NOTES_ARGS=(--generate-notes)
+          if [[ -n "${NOTES_URL}" ]]; then
+            case "${NOTES_URL}" in
+              https://github.com/*/blob/*)
+                NOTES_URL="https://raw.githubusercontent.com/${NOTES_URL#https://github.com/}"
+                NOTES_URL="${NOTES_URL/\/blob\//\/}"
+                ;;
+              https://*|http://*) ;;
+              *)
+                echo "ERROR: url must be an http(s) address of a Markdown file, got '${NOTES_URL}'" >&2
+                exit 1
+                ;;
+            esac
+            echo "Release notes: ${NOTES_URL}"
+            curl -fsSL --retry 3 -o /tmp/gefach-release-notes.md "${NOTES_URL}"
+            NOTES_ARGS=(--notes-file /tmp/gefach-release-notes.md)
+          fi
           gh release create "${TAG}" \
             "dist/gefach-${TAG}-linux-x86_64.tar.gz" \
             "dist/gefach-${TAG}-linux-x86_64.tar.gz.sha256" \
             --target "${{ github.sha }}" \
             --title "Gefach ${TAG}" \
-            --generate-notes \
+            "${NOTES_ARGS[@]}" \
             "${EXTRA_ARGS[@]}"
 
       - name: Publish to AUR (gefach & gefach-bin)

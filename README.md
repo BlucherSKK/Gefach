@@ -108,6 +108,101 @@ The installer:
 
 Options: `--user-only`, `--force-config`, `--no-wizard`.
 
+## Theme
+
+Gefach reads `openbox-3/themerc` (or `gefach/themerc`) for `<theme><name>`. The name `default` loads no theme file and no `themerc-override`. Every value stays at the built-in default, and `<overwrite>` is what changes them. Each line is `name: value`. A Gefach name sets that object directly. An Openbox-only name fills the Gefach objects in the table below, and only when that Gefach name is not already set. The first Openbox key that fills a name wins. A later line that uses the Gefach name replaces it.
+
+`<theme><overwrite>` is applied after the theme file and after `themerc-override`. Each `<item>` sets one Gefach name and does not follow the Openbox aliases. `name` is the Gefach object. The value is the element text or the `value` attribute. An unknown name is ignored.
+
+```xml
+<theme>
+  <name>default</name>
+  <overwrite>
+    <item name="osd.border.color">#4b4c65</item>
+    <item name="osd.border.width" value="1" />
+  </overwrite>
+</theme>
+```
+
+Color values are `#rgb`, `#rrggbb`, `#rrggbbaa`, `transparent`, or a CSS color name such as `red`, `blue`, `cyan`, `magenta`, `orange`, `purple`, `navy`, `teal`, `lime`, `gray`/`grey`. Letter case does not matter, and spaces, hyphens and underscores are ignored (`dark cyan` and `dark-cyan` are `darkcyan`). `green` is `#008000` and `lime` is `#00ff00`, as in CSS. Integers below the minimum in the table are raised to that minimum. `left`, `center`, and `right` are the text alignment. A background value that contains `splitvertical` is a split gradient, one that contains `vertical` is a vertical gradient, and any other text is a solid color.
+
+| Gefach name | Value | Openbox-3 source, when the Gefach name is absent |
+| --- | --- | --- |
+| `border.width` | integer ≥ 0 | `borderWidth` |
+| `window.active.border.color` | color | `border.color` |
+| `window.inactive.border.color` | color | `border.color` |
+| `window.active.title.bg.color` | color | |
+| `window.inactive.title.bg.color` | color | |
+| `window.active.title.bg` | gradient | |
+| `window.inactive.title.bg` | gradient | |
+| `window.*.title.bg` | gradient, both windows | |
+| `window.active.title.bg.colorTo` | color | |
+| `window.inactive.title.bg.colorTo` | color | |
+| `window.active.title.bg.color.splitTo` | color | |
+| `window.inactive.title.bg.color.splitTo` | color | |
+| `window.active.title.bg.colorTo.splitTo` | color | |
+| `window.inactive.title.bg.colorTo.splitTo` | color | |
+| `window.active.label.text.color` | color | |
+| `window.inactive.label.text.color` | color | |
+| `window.label.text.justify` | `left`, `center`, `right` | |
+| `window.titlebar.padding.width` | integer ≥ 0 | `padding.width` |
+| `window.titlebar.padding.height` | integer ≥ 0 | |
+| `window.button.width` | integer ≥ 12 | |
+| `window.button.height` | integer ≥ 12 | |
+| `window.button.spacing` | integer ≥ 0 | |
+| `window.button.hover.bg.color` | color | |
+| `window.button.hover.bg.corner-radius` | integer ≥ 0 | |
+| `window.active.button.unpressed.image.color` | color | |
+| `window.inactive.button.unpressed.image.color` | color | |
+| `window.active.button.NAME.unpressed.image.color` | color | `NAME` is `icon`/`menu`/`windowmenu`, `iconify`/`minimize`, `max`/`maximize`, `close`, `shade`, `alldesktops`/`omnipresent` |
+| `window.inactive.button.NAME.unpressed.image.color` | color | same `NAME` values |
+| `window.active.shadow.size` | integer ≥ 0 | |
+| `window.inactive.shadow.size` | integer ≥ 0 | |
+| `window.active.shadow.color` | color | |
+| `window.inactive.shadow.color` | color | |
+| `window.active.indicator.toggled-keybind.color` | color | |
+| `menu.overlap.x` | integer | |
+| `menu.overlap.y` | integer | |
+| `menu.width.min` | integer ≥ 20 | |
+| `menu.width.max` | integer ≥ minimum width | |
+| `menu.border.width` | integer ≥ 0 | |
+| `menu.border.color` | color | `menu.title.bg.border.color`, then `border.color` |
+| `menu.items.bg.color` | color | |
+| `menu.items.text.color` | color | |
+| `menu.items.active.bg.color` | color | |
+| `menu.items.active.text.color` | color | |
+| `menu.items.padding.x` | integer ≥ 0 | |
+| `menu.items.padding.y` | integer ≥ 0 | |
+| `menu.separator.width` | integer ≥ 1 | |
+| `menu.separator.padding.width` | integer ≥ 0 | |
+| `menu.separator.padding.height` | integer ≥ 0 | |
+| `menu.separator.color` | color | |
+| `menu.title.bg.color` | color | |
+| `menu.title.text.color` | color | |
+| `menu.title.text.justify` | `left`, `center`, `right` | |
+| `osd.bg.color` | color | `window.active.title.bg.color` |
+| `osd.border.color` | color | `window.active.border.color`, then `border.color` |
+| `osd.border.width` | integer ≥ 0 | `border.width`, `borderWidth` |
+| `osd.label.text.color` | color | `window.active.label.text.color` |
+| `osd.hilight.bg.color` | color | `menu.items.active.bg.color` |
+| `osd.unhilight.bg.color` | color | `menu.items.bg.color` |
+| `osd.window-switcher.style-classic.width` | integer ≥ 200 | |
+| `osd.window-switcher.style-classic.padding` | integer ≥ 0 | |
+| `osd.window-switcher.style-classic.item.active.bg.color` | color | same field as `osd.hilight.bg.color` |
+| `osd.window-switcher.style-classic.item.active.border.color` | color | `menu.items.active.bg.border.color` |
+| `osd.window-switcher.style-classic.item.active.border.width` | integer ≥ 0 | |
+| `osd.workspace-switcher.boxes.width` | integer ≥ 8 | |
+| `osd.workspace-switcher.boxes.height` | integer ≥ 8 | |
+| `osd.workspace-switcher.boxes.border.width` | integer ≥ 0 | |
+| `snapping.overlay.region.bg.color` | color | |
+| `snapping.overlay.edge.bg.color` | color | |
+| `snapping.overlay.region.border.width` | integer ≥ 0 | |
+| `snapping.overlay.edge.border.width` | integer ≥ 0 | |
+| `snapping.overlay.region.border.color` | color | |
+| `snapping.overlay.edge.border.color` | color | |
+
+`osd.hilight.bg.color` and `osd.window-switcher.style-classic.item.active.bg.color` are one color. On Breeze-Dark the switcher frame comes from `border.color` (`#000000`) and the selected-row frame from `menu.items.active.bg.border.color` (`#4b4c65`). When a theme has neither an OSD color nor one of these sources, the OSD frame still falls back to the active title text color.
+
 ## Window switcher
 
 `<windowSwitcher>` in `rc.xml` controls `NextWindow` and `PreviousWindow`. Each field is an attribute of `<windowSwitcher>` or a child element with the same name. Booleans accept `yes`/`true`/`on`/`1` and `no`/`false`/`off`/`0`.
@@ -138,7 +233,7 @@ Options: `--user-only`, `--force-config`, `--no-wizard`.
 
 `show="no"`, on `<windowSwitcher>` or on `<osd>`, hides the OSD. The cycle still runs.
 
-`style="classic"` is a vertical list of window titles. `style="thumbnail"` is a grid of up to four columns. Each cell shows the window's surface, scaled into a 160×96 well, with the title underneath. `style` is read only from `<osd>`. Any value other than `thumbnail` is `classic`. Any `order` other than `age` is `focus`.
+`style="classic"` is a vertical list of window titles. Each row draws the application icon on the left. The name is the window's app id, looked up in the icon theme from `<theme><icon>`. A missing icon uses `<fallbackAppIcon>` (default `gefach`). When that name is also missing, the row has no icon. `style="thumbnail"` is a grid of up to four columns. Each cell shows the window's surface, scaled into a 160×96 well, with the title underneath. `style` is read only from `<osd>`. Any value other than `thumbnail` is `classic`. Any `order` other than `age` is `focus`.
 
 `output` chooses which monitors draw the OSD:
 

@@ -400,6 +400,8 @@ pub struct RcXml {
     pub theme_name: Option<String>,
     pub icon_theme_name: Option<String>,
     pub fallback_app_icon: String,
+    /// `<theme><overwrite><item name="...">value</item>` pairs. Applied after the themerc.
+    pub theme_overwrite: Vec<(String, String)>,
     pub corner_radius: i32,
     pub show_title: bool,
     pub keep_border: bool,
@@ -500,6 +502,7 @@ impl Default for RcXml {
             theme_name: None,
             icon_theme_name: None,
             fallback_app_icon: "gefach".to_string(),
+            theme_overwrite: Vec::new(),
             corner_radius: 8,
             show_title: true,
             keep_border: true,
@@ -708,6 +711,26 @@ impl RcXml {
                 "icon" if !text.is_empty() => self.icon_theme_name = Some(text.to_string()),
                 "fallbackAppIcon" if !text.is_empty() => {
                     self.fallback_app_icon = text.to_string();
+                }
+                "overwrite" => {
+                    for item in c.children().filter(|n| n.is_element()) {
+                        if !item.tag_name().name().eq_ignore_ascii_case("item") {
+                            continue;
+                        }
+                        let name = item.attribute("name").unwrap_or("").trim();
+                        if name.is_empty() {
+                            continue;
+                        }
+                        let value = item
+                            .attribute("value")
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| item.text().unwrap_or("").trim());
+                        if value.is_empty() {
+                            continue;
+                        }
+                        self.theme_overwrite.push((name.to_string(), value.to_string()));
+                    }
                 }
                 "cornerRadius" => {
                     if let Ok(v) = text.parse::<i32>() {

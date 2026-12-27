@@ -157,6 +157,11 @@ fn themerc_and_color_parsing() {
     assert_eq!(Rgba::parse("#fff"), Some(Rgba::rgb(255, 255, 255)));
     assert_eq!(Rgba::parse("#283342"), Some(Rgba::rgb(0x28, 0x33, 0x42)));
     assert_eq!(Rgba::parse("#8080b380"), Some(Rgba::new(0x80, 0x80, 0xb3, 0x80)));
+    assert_eq!(Rgba::parse("cyan"), Some(Rgba::rgb(0, 255, 255)));
+    assert_eq!(Rgba::parse("Dark-Cyan"), Some(Rgba::rgb(0x00, 0x8b, 0x8b)));
+    assert_eq!(Rgba::parse("lime"), Some(Rgba::rgb(0, 255, 0)));
+    assert_eq!(Rgba::parse("green"), Some(Rgba::rgb(0, 128, 0)));
+    assert!(Rgba::parse("not-a-color").is_none());
 
     let mut theme = Theme::default();
     theme.apply_str(
@@ -167,6 +172,28 @@ fn themerc_and_color_parsing() {
     assert_eq!(theme.border_width, 2);
     assert_eq!(theme.active.title_bg.color, Rgba::rgb(0x11, 0x22, 0x33));
     assert_eq!(theme.titlebar_height, 28);
+    assert_eq!(theme.osd_border_width, 2);
+
+    let mut rc = RcXml::default();
+    rc.merge_xml(
+        r#"<gefach_config><theme>
+            <overwrite>
+              <item name="osd.border.color">#4b4c65</item>
+              <item name="border.width" value="3" />
+            </overwrite>
+           </theme></gefach_config>"#,
+    )
+    .unwrap();
+    assert_eq!(
+        rc.theme_overwrite,
+        vec![
+            ("osd.border.color".to_string(), "#4b4c65".to_string()),
+            ("border.width".to_string(), "3".to_string()),
+        ]
+    );
+    theme.apply_overwrite(&rc.theme_overwrite);
+    assert_eq!(theme.osd_border_color, Rgba::rgb(0x4b, 0x4c, 0x65));
+    assert_eq!(theme.border_width, 3);
 }
 
 #[test]
@@ -2534,6 +2561,42 @@ fn window_switcher_order_preview_unshade_and_thumbnail_style() {
     let order_after: Vec<u64> = state.views.iter().map(|v| v.id).collect();
     assert_eq!(order_after, order_before);
     assert_eq!(state.active_view_id, Some(a));
+}
+
+#[test]
+fn classic_osd_draws_app_icon_and_fallback() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("icons").join("TestTheme").join("16x16/apps");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(
+        root.parent().unwrap().parent().unwrap().join("index.theme"),
+        "[Icon Theme]\nDirectories=16x16/apps\n\n[16x16/apps]\nSize=16\nType=Fixed\n",
+    )
+    .unwrap();
+    let write_png = |name: &str, rgba: &[u8]| {
+        let file = std::fs::File::create(root.join(name)).unwrap();
+        let mut enc = png::Encoder::new(file, 2, 2);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.write_header().unwrap().write_image_data(rgba).unwrap();
+    };
+    write_png("foot.png", &[255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255]);
+    write_png("gefach.png", &[0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255]);
+
+    let (_display, mut state, _tmp, _ids) =
+        make_headless_state_with_views(&[("foot", "Foot", 0), ("no-such-app", "Missing", 0)]);
+    state.icons.extra_bases.push(tmp.path().join("icons"));
+    state.rc.icon_theme_name = Some("TestTheme".to_string());
+    state.rc.fallback_app_icon = "gefach".to_string();
+    state.rc.switcher_osd_style = gefach::config::rcxml::WindowSwitcherOsdStyle::Classic;
+    state.focus_view(Some(_ids[0]));
+    state.execute_action(&Action::NextWindow, None);
+    let bytes = &state.cycle.as_ref().unwrap().osd_buffer.as_ref().unwrap().0.bytes;
+    let has = |r: u8, g: u8, b: u8| {
+        bytes.chunks_exact(4).any(|px| px[2] == r && px[1] == g && px[0] == b && px[3] == 255)
+    };
+    assert!(has(255, 0, 0), "app id foot draws its icon");
+    assert!(has(0, 255, 0), "a missing app id draws fallbackAppIcon");
 }
 
 #[test]

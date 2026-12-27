@@ -108,6 +108,101 @@ sudo ./install.sh          # или: ./install.sh --user-only
 
 Флаги: `--user-only`, `--force-config`, `--no-wizard`.
 
+## Тема
+
+Gefach читает `openbox-3/themerc` (или `gefach/themerc`) для `<theme><name>`. Имя `default` не загружает файл темы и `themerc-override`. Все значения остаются встроенными, меняет их только `<overwrite>`. Строка имеет вид `имя: значение`. Имя Gefach задаёт этот объект напрямую. Имя, которое есть только в Openbox, заполняет объекты Gefach из таблицы ниже, и только если это имя Gefach ещё не задано. Побеждает первый ключ Openbox, который заполнил имя. Более поздняя строка с именем Gefach заменяет значение.
+
+`<theme><overwrite>` применяется после файла темы и после `themerc-override`. Каждый `<item>` задаёт одно имя Gefach и не идёт по алиасам Openbox. `name` — объект Gefach. Значение — текст элемента или атрибут `value`. Неизвестное имя пропускается.
+
+```xml
+<theme>
+  <name>default</name>
+  <overwrite>
+    <item name="osd.border.color">#4b4c65</item>
+    <item name="osd.border.width" value="1" />
+  </overwrite>
+</theme>
+```
+
+Цвет: `#rgb`, `#rrggbb`, `#rrggbbaa`, `transparent` или имя цвета CSS, например `red`, `blue`, `cyan`, `magenta`, `orange`, `purple`, `navy`, `teal`, `lime`, `gray`/`grey`. Регистр не важен, пробелы, дефисы и подчёркивания отбрасываются (`dark cyan` и `dark-cyan` — это `darkcyan`). `green` — `#008000`, `lime` — `#00ff00`, как в CSS. Целое меньше минимума из таблицы поднимается до минимума. Выравнивание текста: `left`, `center`, `right`. Фон со словом `splitvertical` — разрезной градиент, со словом `vertical` — вертикальный, любой другой текст — сплошной цвет.
+
+| Имя Gefach | Значение | Источник Openbox-3, если имени Gefach нет |
+| --- | --- | --- |
+| `border.width` | целое ≥ 0 | `borderWidth` |
+| `window.active.border.color` | цвет | `border.color` |
+| `window.inactive.border.color` | цвет | `border.color` |
+| `window.active.title.bg.color` | цвет | |
+| `window.inactive.title.bg.color` | цвет | |
+| `window.active.title.bg` | градиент | |
+| `window.inactive.title.bg` | градиент | |
+| `window.*.title.bg` | градиент обоих окон | |
+| `window.active.title.bg.colorTo` | цвет | |
+| `window.inactive.title.bg.colorTo` | цвет | |
+| `window.active.title.bg.color.splitTo` | цвет | |
+| `window.inactive.title.bg.color.splitTo` | цвет | |
+| `window.active.title.bg.colorTo.splitTo` | цвет | |
+| `window.inactive.title.bg.colorTo.splitTo` | цвет | |
+| `window.active.label.text.color` | цвет | |
+| `window.inactive.label.text.color` | цвет | |
+| `window.label.text.justify` | `left`, `center`, `right` | |
+| `window.titlebar.padding.width` | целое ≥ 0 | `padding.width` |
+| `window.titlebar.padding.height` | целое ≥ 0 | |
+| `window.button.width` | целое ≥ 12 | |
+| `window.button.height` | целое ≥ 12 | |
+| `window.button.spacing` | целое ≥ 0 | |
+| `window.button.hover.bg.color` | цвет | |
+| `window.button.hover.bg.corner-radius` | целое ≥ 0 | |
+| `window.active.button.unpressed.image.color` | цвет | |
+| `window.inactive.button.unpressed.image.color` | цвет | |
+| `window.active.button.NAME.unpressed.image.color` | цвет | `NAME`: `icon`/`menu`/`windowmenu`, `iconify`/`minimize`, `max`/`maximize`, `close`, `shade`, `alldesktops`/`omnipresent` |
+| `window.inactive.button.NAME.unpressed.image.color` | цвет | те же `NAME` |
+| `window.active.shadow.size` | целое ≥ 0 | |
+| `window.inactive.shadow.size` | целое ≥ 0 | |
+| `window.active.shadow.color` | цвет | |
+| `window.inactive.shadow.color` | цвет | |
+| `window.active.indicator.toggled-keybind.color` | цвет | |
+| `menu.overlap.x` | целое | |
+| `menu.overlap.y` | целое | |
+| `menu.width.min` | целое ≥ 20 | |
+| `menu.width.max` | целое ≥ минимальной ширины | |
+| `menu.border.width` | целое ≥ 0 | |
+| `menu.border.color` | цвет | `menu.title.bg.border.color`, затем `border.color` |
+| `menu.items.bg.color` | цвет | |
+| `menu.items.text.color` | цвет | |
+| `menu.items.active.bg.color` | цвет | |
+| `menu.items.active.text.color` | цвет | |
+| `menu.items.padding.x` | целое ≥ 0 | |
+| `menu.items.padding.y` | целое ≥ 0 | |
+| `menu.separator.width` | целое ≥ 1 | |
+| `menu.separator.padding.width` | целое ≥ 0 | |
+| `menu.separator.padding.height` | целое ≥ 0 | |
+| `menu.separator.color` | цвет | |
+| `menu.title.bg.color` | цвет | |
+| `menu.title.text.color` | цвет | |
+| `menu.title.text.justify` | `left`, `center`, `right` | |
+| `osd.bg.color` | цвет | `window.active.title.bg.color` |
+| `osd.border.color` | цвет | `window.active.border.color`, затем `border.color` |
+| `osd.border.width` | целое ≥ 0 | `border.width`, `borderWidth` |
+| `osd.label.text.color` | цвет | `window.active.label.text.color` |
+| `osd.hilight.bg.color` | цвет | `menu.items.active.bg.color` |
+| `osd.unhilight.bg.color` | цвет | `menu.items.bg.color` |
+| `osd.window-switcher.style-classic.width` | целое ≥ 200 | |
+| `osd.window-switcher.style-classic.padding` | целое ≥ 0 | |
+| `osd.window-switcher.style-classic.item.active.bg.color` | цвет | то же поле, что `osd.hilight.bg.color` |
+| `osd.window-switcher.style-classic.item.active.border.color` | цвет | `menu.items.active.bg.border.color` |
+| `osd.window-switcher.style-classic.item.active.border.width` | целое ≥ 0 | |
+| `osd.workspace-switcher.boxes.width` | целое ≥ 8 | |
+| `osd.workspace-switcher.boxes.height` | целое ≥ 8 | |
+| `osd.workspace-switcher.boxes.border.width` | целое ≥ 0 | |
+| `snapping.overlay.region.bg.color` | цвет | |
+| `snapping.overlay.edge.bg.color` | цвет | |
+| `snapping.overlay.region.border.width` | целое ≥ 0 | |
+| `snapping.overlay.edge.border.width` | целое ≥ 0 | |
+| `snapping.overlay.region.border.color` | цвет | |
+| `snapping.overlay.edge.border.color` | цвет | |
+
+`osd.hilight.bg.color` и `osd.window-switcher.style-classic.item.active.bg.color` — один цвет. В Breeze-Dark рамка переключателя берётся из `border.color` (`#000000`), рамка выбранной строки — из `menu.items.active.bg.border.color` (`#4b4c65`). Если в теме нет ни цвета OSD, ни этих источников, рамка OSD по-прежнему берётся из цвета текста активного заголовка.
+
 ## Переключатель окон
 
 `<windowSwitcher>` в `rc.xml` управляет `NextWindow` и `PreviousWindow`. Поле задаётся атрибутом `<windowSwitcher>` или дочерним элементом с тем же именем. Логические значения: `yes`/`true`/`on`/`1` и `no`/`false`/`off`/`0`.
@@ -138,7 +233,7 @@ sudo ./install.sh          # или: ./install.sh --user-only
 
 `show="no"` на `<windowSwitcher>` или на `<osd>` прячет OSD. Цикл при этом работает.
 
-`style="classic"` — вертикальный список заголовков. `style="thumbnail"` — сетка до четырёх колонок. В ячейке поверхность окна, вписанная в поле 160×96, и под ней заголовок. `style` читается только из `<osd>`. Любое значение кроме `thumbnail` — это `classic`. Любой `order` кроме `age` — это `focus`.
+`style="classic"` — вертикальный список заголовков. Слева у строки иконка приложения. Имя берётся из app id окна и ищется в теме иконок из `<theme><icon>`. Если иконки нет, берётся `<fallbackAppIcon>` (по умолчанию `gefach`). Если нет и её, строка без иконки. `style="thumbnail"` — сетка до четырёх колонок. В ячейке поверхность окна, вписанная в поле 160×96, и под ней заголовок. `style` читается только из `<osd>`. Любое значение кроме `thumbnail` — это `classic`. Любой `order` кроме `age` — это `focus`.
 
 `output` выбирает мониторы, на которых рисуется OSD:
 

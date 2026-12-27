@@ -17,16 +17,23 @@
 use crate::config::keybind::Modifiers;
 use crate::config::rcxml::WindowSwitcherOsdStyle;
 use crate::types::{Fourcc, Logical, PixelBuffer, Point, Rectangle, Size, Transform};
-use tiny_skia::Pixmap;
+use tiny_skia::{Pixmap, PixmapPaint, Transform as SkiaTransform};
 
 use crate::theme::Theme;
 use crate::theme::font::{FontRenderer, Justification};
 use crate::theme::render::{fill_rect, pixmap_to_argb8888, stroke_rect};
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct CycleEntry {
     pub view_id: u64,
     pub label: String,
+    /// Application icon for `style="classic"`. `None` leaves the title unindented.
+    pub icon: Option<Pixmap>,
+}
+
+/// Pixel size of the icon drawn at the left of a classic switcher row.
+pub fn classic_icon_px(font: &FontRenderer, font_size: f32) -> u32 {
+    (font.line_height(font_size).ceil() as u32).clamp(16, 64)
 }
 
 /// Window state to put back when the highlight moves or the switcher is cancelled.
@@ -150,6 +157,18 @@ impl CycleState {
             );
         }
 
+        let icon_slot = self
+            .entries
+            .iter()
+            .filter_map(|e| e.icon.as_ref())
+            .map(|icon| icon.width() as i32)
+            .max()
+            .unwrap_or(0);
+        let icon_gap = if icon_slot > 0 {
+            6
+        } else {
+            0
+        };
         let inner_w = (w as i32 - bw * 2 - pad * 2) as f32;
         for (i, entry) in self.entries.iter().enumerate() {
             let iy = (bw + pad + i as i32 * item_h) as f32;
@@ -179,12 +198,27 @@ impl CycleState {
                     );
                 }
             }
+            if let Some(icon) = &entry.icon {
+                let ix = bw + pad;
+                let iy_icon = iy as i32 + (item_h - icon.height() as i32).max(0) / 2;
+                pixmap.draw_pixmap(
+                    ix,
+                    iy_icon,
+                    icon.as_ref(),
+                    &PixmapPaint::default(),
+                    SkiaTransform::identity(),
+                    None,
+                );
+            }
+            let text_x = (bw + pad + icon_slot + icon_gap + item_px) as f32;
+            let text_w =
+                (inner_w - (icon_slot + icon_gap + item_px) as f32 - item_px as f32).max(10.0);
             font.draw_text(
                 &mut pixmap,
                 &entry.label,
-                (bw + pad + item_px) as f32,
+                text_x,
                 iy,
-                (inner_w - item_px as f32 * 2.0).max(10.0),
+                text_w,
                 item_h as f32,
                 font_size,
                 theme.osd_label_text_color,

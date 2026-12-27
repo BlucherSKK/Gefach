@@ -45,7 +45,8 @@ use crate::config::rcxml::{
 };
 use crate::config::session::{apply_environment, spawn_async};
 use crate::config::{ensure_user_config_initialized, find_config_file};
-use crate::cycle::{CycleEntry, CycleState, SwitcherRestore};
+use crate::cycle::{CycleEntry, CycleState, SwitcherRestore, classic_icon_px};
+use crate::icons::AppIconCache;
 use crate::input::cursor::CursorManager;
 use crate::ipc::{LayoutIpcServer, LayoutSnapshot};
 use crate::menu::{MenuConfig, OpenMenu};
@@ -123,6 +124,7 @@ pub struct GefachState {
     pub theme: Theme,
     pub menu_config: MenuConfig,
     pub font: FontRenderer,
+    pub icons: AppIconCache,
 
     // Desktop state
     pub outputs: Vec<OutputState>,
@@ -207,7 +209,8 @@ impl GefachState {
         let rc = rc_path.as_deref().map(RcXml::load_from_path).unwrap_or_default();
         apply_environment(&rc.environment);
 
-        let theme = Theme::load(rc.theme_name.as_deref(), config_dir.as_deref(), merge_config);
+        let mut theme = Theme::load(rc.theme_name.as_deref(), config_dir.as_deref(), merge_config);
+        theme.apply_overwrite(&rc.theme_overwrite);
         let menu_path = find_config_file("menu.xml", config_dir.as_deref(), merge_config);
         let menu_config = MenuConfig::load_from_path(menu_path.as_deref());
         let font = FontRenderer::load(Some(&rc.font_active_window.family));
@@ -244,6 +247,7 @@ impl GefachState {
             theme,
             menu_config,
             font,
+            icons: AppIconCache::default(),
             outputs: Vec::new(),
             views: Vec::new(),
             next_view_id: 1,
@@ -498,6 +502,7 @@ impl GefachState {
             self.config_dir.as_deref(),
             self.merge_config,
         );
+        self.theme.apply_overwrite(&self.rc.theme_overwrite);
         let menu_path = find_config_file("menu.xml", self.config_dir.as_deref(), self.merge_config);
         self.menu_config = MenuConfig::load_from_path(menu_path.as_deref());
         self.font = FontRenderer::load(Some(&self.rc.font_active_window.family));
@@ -773,16 +778,26 @@ impl GefachState {
         }
         let active_index =
             self.active_view_id.and_then(|id| ordered_ids.iter().position(|x| *x == id));
-        let entries = ordered_ids
-            .into_iter()
+        let specs: Vec<(u64, String, String)> = ordered_ids
+            .iter()
             .filter_map(|id| {
-                let v = self.views.iter().find(|v| v.id == id)?;
-                Some(CycleEntry {
-                    view_id: v.id,
-                    label: v.display_label(),
-                })
+                let v = self.views.iter().find(|v| v.id == *id)?;
+                Some((v.id, v.display_label(), v.app_id()))
             })
             .collect();
+        let font_sz = self.rc.font_osd.size + 2.0;
+        let icon_px = classic_icon_px(&self.font, font_sz);
+        let theme_name = self.rc.icon_theme_name.clone();
+        let fallback = self.rc.fallback_app_icon.clone();
+        let mut entries = Vec::with_capacity(specs.len());
+        for (id, label, app_id) in specs {
+            let icon = self.icons.icon_for_app(theme_name.as_deref(), &app_id, &fallback, icon_px);
+            entries.push(CycleEntry {
+                view_id: id,
+                label,
+                icon,
+            });
+        }
         (entries, active_index)
     }
 
