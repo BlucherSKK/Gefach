@@ -3836,3 +3836,610 @@ fn font_ellipsize_linear_pass_ascii_and_cyrillic() {
     assert!(cut.ends_with("..."), "expected ellipsis, got {cut:?}");
     assert!(font.ellipsize("Привет", 10.0, 10.0).is_empty());
 }
+
+#[test]
+fn layer_shell_keyboard_interactivity_focus_and_restore() {
+    use std::os::fd::AsFd;
+    use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
+
+    use wayland_client::protocol::{
+        wl_buffer, wl_compositor, wl_keyboard, wl_registry, wl_seat, wl_shm, wl_shm_pool,
+        wl_surface,
+    };
+    use wayland_client::{Connection, Dispatch, QueueHandle, WEnum};
+    use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+    use wayland_protocols_wlr::layer_shell::v1::client::{
+        zwlr_layer_shell_v1::{Layer, ZwlrLayerShellV1},
+        zwlr_layer_surface_v1::{self, Anchor, KeyboardInteractivity, ZwlrLayerSurfaceV1},
+    };
+    use wayland_server::Display;
+
+    use gefach::input::{ButtonState, InputEvent, KeyState, handle_input_event};
+    use gefach::output::{OutputModeInfo, OutputState};
+    use gefach::state::{GefachClientState, GefachState};
+    use gefach::types::{Point, Subpixel, Transform};
+
+    #[derive(Default)]
+    struct TestClient {
+        compositor: Option<wl_compositor::WlCompositor>,
+        shm: Option<wl_shm::WlShm>,
+        seat: Option<wl_seat::WlSeat>,
+        keyboard: Option<wl_keyboard::WlKeyboard>,
+        xdg_wm_base: Option<xdg_wm_base::XdgWmBase>,
+        layer_shell: Option<ZwlrLayerShellV1>,
+        surface: Option<wl_surface::WlSurface>,
+        xdg_surface: Option<xdg_surface::XdgSurface>,
+        toplevel: Option<xdg_toplevel::XdgToplevel>,
+        layer_surface: Option<ZwlrLayerSurfaceV1>,
+        buffer: Option<wl_buffer::WlBuffer>,
+        configured_serial: Option<u32>,
+        kb_events: Vec<String>,
+        keys: Vec<(u32, bool)>,
+    }
+
+    impl Dispatch<wl_registry::WlRegistry, ()> for TestClient {
+        fn event(
+            state: &mut Self,
+            reg: &wl_registry::WlRegistry,
+            ev: wl_registry::Event,
+            _: &(),
+            _: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            if let wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } = ev
+            {
+                match interface.as_str() {
+                    "wl_compositor" => {
+                        state.compositor = Some(reg.bind(name, version.min(6), qh, ()));
+                    }
+                    "wl_shm" => state.shm = Some(reg.bind(name, version.min(1), qh, ())),
+                    "wl_seat" => state.seat = Some(reg.bind(name, version.min(8), qh, ())),
+                    "xdg_wm_base" => {
+                        state.xdg_wm_base = Some(reg.bind(name, version.min(5), qh, ()));
+                    }
+                    "zwlr_layer_shell_v1" => {
+                        state.layer_shell = Some(reg.bind(name, version.min(4), qh, ()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    impl Dispatch<wl_compositor::WlCompositor, ()> for TestClient {
+        fn event(
+            _: &mut Self,
+            _: &wl_compositor::WlCompositor,
+            _: wl_compositor::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<wl_surface::WlSurface, ()> for TestClient {
+        fn event(
+            _: &mut Self,
+            _: &wl_surface::WlSurface,
+            _: wl_surface::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<wl_shm::WlShm, ()> for TestClient {
+        fn event(
+            _: &mut Self,
+            _: &wl_shm::WlShm,
+            _: wl_shm::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<wl_shm_pool::WlShmPool, ()> for TestClient {
+        fn event(
+            _: &mut Self,
+            _: &wl_shm_pool::WlShmPool,
+            _: wl_shm_pool::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<wl_buffer::WlBuffer, ()> for TestClient {
+        fn event(
+            _: &mut Self,
+            _: &wl_buffer::WlBuffer,
+            _: wl_buffer::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<wl_seat::WlSeat, ()> for TestClient {
+        fn event(
+            state: &mut Self,
+            seat: &wl_seat::WlSeat,
+            ev: wl_seat::Event,
+            _: &(),
+            _: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            if let wl_seat::Event::Capabilities {
+                capabilities: WEnum::Value(caps),
+            } = ev
+            {
+                if caps.contains(wl_seat::Capability::Keyboard) && state.keyboard.is_none() {
+                    state.keyboard = Some(seat.get_keyboard(qh, ()));
+                }
+            }
+        }
+    }
+    impl Dispatch<wl_keyboard::WlKeyboard, ()> for TestClient {
+        fn event(
+            state: &mut Self,
+            _: &wl_keyboard::WlKeyboard,
+            ev: wl_keyboard::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            match ev {
+                wl_keyboard::Event::Enter {
+                    ..
+                } => state.kb_events.push("enter".into()),
+                wl_keyboard::Event::Leave {
+                    ..
+                } => state.kb_events.push("leave".into()),
+                wl_keyboard::Event::Key {
+                    key,
+                    state: WEnum::Value(st),
+                    ..
+                } => state.keys.push((key, st == wl_keyboard::KeyState::Pressed)),
+                _ => {}
+            }
+        }
+    }
+    impl Dispatch<xdg_wm_base::XdgWmBase, ()> for TestClient {
+        fn event(
+            _: &mut Self,
+            wm: &xdg_wm_base::XdgWmBase,
+            ev: xdg_wm_base::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let xdg_wm_base::Event::Ping {
+                serial,
+            } = ev
+            {
+                wm.pong(serial);
+            }
+        }
+    }
+    impl Dispatch<xdg_surface::XdgSurface, ()> for TestClient {
+        fn event(
+            state: &mut Self,
+            xs: &xdg_surface::XdgSurface,
+            ev: xdg_surface::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let xdg_surface::Event::Configure {
+                serial,
+            } = ev
+            {
+                xs.ack_configure(serial);
+                state.configured_serial = Some(serial);
+            }
+        }
+    }
+    impl Dispatch<xdg_toplevel::XdgToplevel, ()> for TestClient {
+        fn event(
+            _: &mut Self,
+            _: &xdg_toplevel::XdgToplevel,
+            _: xdg_toplevel::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<ZwlrLayerShellV1, ()> for TestClient {
+        fn event(
+            _: &mut Self,
+            _: &ZwlrLayerShellV1,
+            _: wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_shell_v1::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<ZwlrLayerSurfaceV1, ()> for TestClient {
+        fn event(
+            state: &mut Self,
+            ls: &ZwlrLayerSurfaceV1,
+            ev: zwlr_layer_surface_v1::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let zwlr_layer_surface_v1::Event::Configure {
+                serial,
+                ..
+            } = ev
+            {
+                ls.ack_configure(serial);
+                state.configured_serial = Some(serial);
+            }
+        }
+    }
+
+    fn make_buffer(
+        c: &mut TestClient,
+        qh: &QueueHandle<TestClient>,
+        w: i32,
+        h: i32,
+    ) -> wl_buffer::WlBuffer {
+        let shm = c.shm.as_ref().unwrap();
+        let stride = w * 4;
+        let size = stride * h;
+        let f = tempfile::tempfile().unwrap();
+        f.set_len(size as u64).unwrap();
+        let pool = shm.create_pool(f.as_fd(), size, qh, ());
+        let buf = pool.create_buffer(0, w, h, stride, wl_shm::Format::Argb8888, qh, ());
+        pool.destroy();
+        buf
+    }
+
+    fn pump(
+        display: &mut Display<GefachState>,
+        state: &mut GefachState,
+        clients: &mut [(
+            &Connection,
+            &mut wayland_client::EventQueue<TestClient>,
+            &mut TestClient,
+        )],
+    ) {
+        for _ in 0..4 {
+            for (conn, _, _) in clients.iter() {
+                let _ = conn.flush();
+            }
+            display.dispatch_clients(state).unwrap();
+            display.flush_clients().unwrap();
+            for (_, eq, data) in clients.iter_mut() {
+                eq.dispatch_pending(*data).unwrap();
+                if let Some(guard) = eq.prepare_read() {
+                    let _ = guard.read();
+                }
+                eq.dispatch_pending(*data).unwrap();
+            }
+        }
+    }
+
+    fn spawn_client(
+        display: &mut Display<GefachState>,
+    ) -> (Connection, wayland_client::EventQueue<TestClient>, TestClient) {
+        let (srv, cli) = UnixStream::pair().unwrap();
+        display.handle().insert_client(srv, Arc::new(GefachClientState::default())).unwrap();
+        let conn = Connection::from_socket(cli).unwrap();
+        let eq = conn.new_event_queue::<TestClient>();
+        let qh = eq.handle();
+        let _reg = conn.display().get_registry(&qh, ());
+        (conn, eq, TestClient::default())
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut display: Display<GefachState> = Display::new().unwrap();
+    let dh = display.handle();
+    let mut state = GefachState::new(
+        dh.clone(),
+        "layer-kb".into(),
+        None,
+        Some(tmp.path().to_path_buf()),
+        false,
+    );
+    let mode = OutputModeInfo {
+        width: 800,
+        height: 600,
+        refresh_mhz: 60_000,
+        preferred: true,
+    };
+    state.outputs.push(OutputState::new(
+        &dh,
+        "TEST-0".into(),
+        "test0".into(),
+        (200, 150),
+        Subpixel::Unknown,
+        vec![mode],
+        mode,
+        Point::new(0, 0),
+        Transform::Normal,
+        1.0,
+        true,
+    ));
+
+    let (conn_a, mut eq_a, mut a) = spawn_client(&mut display);
+    let (conn_b, mut eq_b, mut b) = spawn_client(&mut display);
+    let qh_a = eq_a.handle();
+    let qh_b = eq_b.handle();
+    pump(
+        &mut display,
+        &mut state,
+        &mut [(&conn_a, &mut eq_a, &mut a), (&conn_b, &mut eq_b, &mut b)],
+    );
+
+    // Client A maps a normal xdg_toplevel and receives keyboard focus.
+    let surf_a = a.compositor.as_ref().unwrap().create_surface(&qh_a, ());
+    let xs_a = a.xdg_wm_base.as_ref().unwrap().get_xdg_surface(&surf_a, &qh_a, ());
+    let tl_a = xs_a.get_toplevel(&qh_a, ());
+    surf_a.commit();
+    let buf_a = make_buffer(&mut a, &qh_a, 200, 150);
+    a.surface = Some(surf_a.clone());
+    a.xdg_surface = Some(xs_a);
+    a.toplevel = Some(tl_a);
+    a.buffer = Some(buf_a.clone());
+    pump(
+        &mut display,
+        &mut state,
+        &mut [(&conn_a, &mut eq_a, &mut a), (&conn_b, &mut eq_b, &mut b)],
+    );
+    surf_a.attach(Some(&buf_a), 0, 0);
+    surf_a.commit();
+    pump(
+        &mut display,
+        &mut state,
+        &mut [(&conn_a, &mut eq_a, &mut a), (&conn_b, &mut eq_b, &mut b)],
+    );
+    let view_a = state.active_view_id.expect("client A view should be active");
+    assert_eq!(a.kb_events.last().map(String::as_str), Some("enter"));
+
+    // Exclusive layer surface commits without buffer first: configure sent, focus NOT stolen.
+    let surf_b = b.compositor.as_ref().unwrap().create_surface(&qh_b, ());
+    let ls_b = b.layer_shell.as_ref().unwrap().get_layer_surface(
+        &surf_b,
+        None,
+        Layer::Overlay,
+        "rofi".into(),
+        &qh_b,
+        (),
+    );
+    ls_b.set_anchor(Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right);
+    ls_b.set_size(0, 0);
+    ls_b.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
+    surf_b.commit();
+    let buf_b = make_buffer(&mut b, &qh_b, 800, 600);
+    b.surface = Some(surf_b.clone());
+    b.layer_surface = Some(ls_b.clone());
+    b.buffer = Some(buf_b.clone());
+    pump(
+        &mut display,
+        &mut state,
+        &mut [(&conn_a, &mut eq_a, &mut a), (&conn_b, &mut eq_b, &mut b)],
+    );
+    assert!(b.configured_serial.is_some());
+    assert!(b.kb_events.is_empty(), "unmapped layer surface must not steal focus");
+    assert_eq!(a.kb_events.last().map(String::as_str), Some("enter"));
+
+    // Attaching a buffer maps the exclusive layer surface and transfers keyboard focus to B.
+    surf_b.attach(Some(&buf_b), 0, 0);
+    surf_b.commit();
+    pump(
+        &mut display,
+        &mut state,
+        &mut [(&conn_a, &mut eq_a, &mut a), (&conn_b, &mut eq_b, &mut b)],
+    );
+    assert_eq!(a.kb_events.last().map(String::as_str), Some("leave"));
+    assert_eq!(b.kb_events.last().map(String::as_str), Some("enter"));
+
+    handle_input_event(
+        &mut state,
+        InputEvent::Keyboard {
+            keycode: 30,
+            state: KeyState::Pressed,
+            time_msec: 1,
+        },
+    );
+    handle_input_event(
+        &mut state,
+        InputEvent::Keyboard {
+            keycode: 30,
+            state: KeyState::Released,
+            time_msec: 2,
+        },
+    );
+    pump(
+        &mut display,
+        &mut state,
+        &mut [(&conn_a, &mut eq_a, &mut a), (&conn_b, &mut eq_b, &mut b)],
+    );
+    assert!(a.keys.is_empty(), "client A must not receive keys while B is exclusive");
+    assert_eq!(b.keys, vec![(30, true), (30, false)]);
+
+    // focus_view must not steal focus from an exclusive overlay.
+    state.focus_view(Some(view_a));
+    pump(
+        &mut display,
+        &mut state,
+        &mut [(&conn_a, &mut eq_a, &mut a), (&conn_b, &mut eq_b, &mut b)],
+    );
+    assert_eq!(b.kb_events.last().map(String::as_str), Some("enter"));
+
+    // Unmapping with a None buffer restores focus to client A.
+    surf_b.attach(None, 0, 0);
+    surf_b.commit();
+    pump(
+        &mut display,
+        &mut state,
+        &mut [(&conn_a, &mut eq_a, &mut a), (&conn_b, &mut eq_b, &mut b)],
+    );
+    assert_eq!(b.kb_events.last().map(String::as_str), Some("leave"));
+    assert_eq!(a.kb_events.last().map(String::as_str), Some("enter"));
+
+    // Re-mapping exclusive and destroying the layer surface restores focus to A.
+    surf_b.attach(Some(&buf_b), 0, 0);
+    surf_b.commit();
+    pump(
+        &mut display,
+        &mut state,
+        &mut [(&conn_a, &mut eq_a, &mut a), (&conn_b, &mut eq_b, &mut b)],
+    );
+    assert_eq!(b.kb_events.last().map(String::as_str), Some("enter"));
+    ls_b.destroy();
+    pump(
+        &mut display,
+        &mut state,
+        &mut [(&conn_a, &mut eq_a, &mut a), (&conn_b, &mut eq_b, &mut b)],
+    );
+    assert_eq!(a.kb_events.last().map(String::as_str), Some("enter"));
+
+    // OnDemand: does not steal on map, acquires on click, returns to already-active view A.
+    let ls_od = b.layer_shell.as_ref().unwrap().get_layer_surface(
+        &surf_b,
+        None,
+        Layer::Overlay,
+        "od".into(),
+        &qh_b,
+        (),
+    );
+    ls_od.set_anchor(Anchor::Top | Anchor::Left);
+    ls_od.set_size(200, 100);
+    ls_od.set_keyboard_interactivity(KeyboardInteractivity::OnDemand);
+    surf_b.attach(Some(&buf_b), 0, 0);
+    surf_b.commit();
+    pump(
+        &mut display,
+        &mut state,
+        &mut [(&conn_a, &mut eq_a, &mut a), (&conn_b, &mut eq_b, &mut b)],
+    );
+    assert_eq!(a.kb_events.last().map(String::as_str), Some("enter"));
+    handle_input_event(
+        &mut state,
+        InputEvent::PointerMotionAbsolute {
+            norm_x: 0.05,
+            norm_y: 0.05,
+            time_msec: 3,
+        },
+    );
+    handle_input_event(
+        &mut state,
+        InputEvent::PointerButton {
+            button_code: 0x110,
+            state: ButtonState::Pressed,
+            time_msec: 4,
+        },
+    );
+    handle_input_event(
+        &mut state,
+        InputEvent::PointerButton {
+            button_code: 0x110,
+            state: ButtonState::Released,
+            time_msec: 5,
+        },
+    );
+    pump(
+        &mut display,
+        &mut state,
+        &mut [(&conn_a, &mut eq_a, &mut a), (&conn_b, &mut eq_b, &mut b)],
+    );
+    assert_eq!(b.kb_events.last().map(String::as_str), Some("enter"));
+    state.focus_view(Some(view_a));
+    pump(
+        &mut display,
+        &mut state,
+        &mut [(&conn_a, &mut eq_a, &mut a), (&conn_b, &mut eq_b, &mut b)],
+    );
+    assert_eq!(a.kb_events.last().map(String::as_str), Some("enter"));
+
+    // KeyboardInteractivity::None: never takes focus on map or click.
+    ls_od.set_keyboard_interactivity(KeyboardInteractivity::None);
+    surf_b.commit();
+    pump(
+        &mut display,
+        &mut state,
+        &mut [(&conn_a, &mut eq_a, &mut a), (&conn_b, &mut eq_b, &mut b)],
+    );
+    handle_input_event(
+        &mut state,
+        InputEvent::PointerButton {
+            button_code: 0x110,
+            state: ButtonState::Pressed,
+            time_msec: 6,
+        },
+    );
+    handle_input_event(
+        &mut state,
+        InputEvent::PointerButton {
+            button_code: 0x110,
+            state: ButtonState::Released,
+            time_msec: 7,
+        },
+    );
+    pump(
+        &mut display,
+        &mut state,
+        &mut [(&conn_a, &mut eq_a, &mut a), (&conn_b, &mut eq_b, &mut b)],
+    );
+    assert_eq!(a.kb_events.last().map(String::as_str), Some("enter"));
+
+    // Abrupt client disconnect (kill -9 rofi) on an exclusive surface restores focus to A.
+    let (conn_c, mut eq_c, mut c) = spawn_client(&mut display);
+    let qh_c = eq_c.handle();
+    pump(
+        &mut display,
+        &mut state,
+        &mut [(&conn_a, &mut eq_a, &mut a), (&conn_c, &mut eq_c, &mut c)],
+    );
+    let surf_c = c.compositor.as_ref().unwrap().create_surface(&qh_c, ());
+    let ls_c = c.layer_shell.as_ref().unwrap().get_layer_surface(
+        &surf_c,
+        None,
+        Layer::Overlay,
+        "rofi-crash".into(),
+        &qh_c,
+        (),
+    );
+    ls_c.set_anchor(Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right);
+    ls_c.set_size(0, 0);
+    ls_c.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
+    let buf_c = make_buffer(&mut c, &qh_c, 800, 600);
+    surf_c.attach(Some(&buf_c), 0, 0);
+    surf_c.commit();
+    pump(
+        &mut display,
+        &mut state,
+        &mut [(&conn_a, &mut eq_a, &mut a), (&conn_c, &mut eq_c, &mut c)],
+    );
+    assert_eq!(c.kb_events.last().map(String::as_str), Some("enter"));
+    assert_eq!(a.kb_events.last().map(String::as_str), Some("leave"));
+    drop(ls_c);
+    drop(surf_c);
+    drop(buf_c);
+    drop(c);
+    drop(eq_c);
+    drop(conn_c);
+    pump(&mut display, &mut state, &mut [(&conn_a, &mut eq_a, &mut a)]);
+    assert_eq!(a.kb_events.last().map(String::as_str), Some("enter"));
+    handle_input_event(
+        &mut state,
+        InputEvent::Keyboard {
+            keycode: 31,
+            state: KeyState::Pressed,
+            time_msec: 8,
+        },
+    );
+    pump(&mut display, &mut state, &mut [(&conn_a, &mut eq_a, &mut a)]);
+    assert_eq!(a.keys.last().copied(), Some((31, true)));
+}

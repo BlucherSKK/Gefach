@@ -225,20 +225,24 @@ impl KeyboardState {
         }
         self.resources.retain(Resource::is_alive);
         if let Some(prev) = self.focus.take() {
-            if let Some(prev_client) = prev.client() {
-                for kb in &self.resources {
-                    if kb.client().as_ref() == Some(&prev_client) {
-                        kb.leave(serial, &prev);
+            if prev.is_alive() {
+                if let Some(prev_client) = prev.client() {
+                    for kb in &self.resources {
+                        if kb.client().as_ref() == Some(&prev_client) {
+                            kb.leave(serial, &prev);
+                        }
                     }
                 }
             }
         }
         if let Some(ref target) = next {
-            if let Some(target_client) = target.client() {
-                for kb in &self.resources {
-                    if kb.client().as_ref() == Some(&target_client) {
-                        kb.enter(serial, target, Vec::new());
-                        self.send_modifiers_to(kb, serial);
+            if target.is_alive() {
+                if let Some(target_client) = target.client() {
+                    for kb in &self.resources {
+                        if kb.client().as_ref() == Some(&target_client) {
+                            kb.enter(serial, target, Vec::new());
+                            self.send_modifiers_to(kb, serial);
+                        }
                     }
                 }
             }
@@ -361,6 +365,21 @@ impl KeyboardState {
     }
 }
 
+/// Cursor the focused client asked for with `wl_pointer.set_cursor` or `wp_cursor_shape_v1`.
+#[derive(Clone)]
+pub enum ClientCursor {
+    /// No request since the last enter. The theme default is used.
+    Default,
+    /// `set_cursor` with a null surface hides the pointer.
+    Hidden,
+    Icon(CursorIcon),
+    Surface {
+        surface: WlSurface,
+        hotspot_x: i32,
+        hotspot_y: i32,
+    },
+}
+
 pub struct PointerState {
     focus: Option<WlSurface>,
     resources: Vec<WlPointer>,
@@ -369,6 +388,10 @@ pub struct PointerState {
     pub buttons_down: u32,
     /// Serial of the `wl_pointer.button` press that began the current implicit grab.
     pub grab_serial: Option<u32>,
+    /// Serial of the last `wl_pointer.enter`. Cursor requests must name this or a button serial.
+    pub enter_serial: u32,
+    button_serial: u32,
+    pub client_cursor: ClientCursor,
 }
 
 impl PointerState {
@@ -379,7 +402,18 @@ impl PointerState {
             relative_resources: Vec::new(),
             buttons_down: 0,
             grab_serial: None,
+            enter_serial: 0,
+            button_serial: 0,
+            client_cursor: ClientCursor::Default,
         }
+    }
+
+    /// `set_cursor` / `set_shape` are ignored unless `serial` is the current enter or a button.
+    pub fn cursor_serial_is_current(&self, serial: u32) -> bool {
+        serial != 0
+            && (serial == self.enter_serial
+                || serial == self.button_serial
+                || self.grab_serial == Some(serial))
     }
 
     pub fn focused_surface(&self) -> Option<&WlSurface> {
@@ -395,6 +429,8 @@ impl PointerState {
         self.resources.retain(Resource::is_alive);
         let next_surface = target.as_ref().map(|(s, _)| s);
         if self.focus.as_ref() != next_surface {
+            self.enter_serial = serial;
+            self.client_cursor = ClientCursor::Default;
             let next_client = target.as_ref().and_then(|(s, _)| s.client());
             if let Some(prev) = self.focus.take() {
                 if prev.is_alive() {
@@ -450,6 +486,7 @@ impl PointerState {
     }
 
     pub fn button(&mut self, button: u32, pressed: bool, serial: u32, time: u32) {
+        self.button_serial = serial;
         if pressed {
             if self.buttons_down == 0 {
                 self.grab_serial = Some(serial);
@@ -707,6 +744,13 @@ impl Dispatch<WlSeat, ()> for GefachState {
                         state.seat.keyboard.repeat_delay,
                     );
                 }
+                if let Some(focused) = state.seat.keyboard.focused_surface().cloned() {
+                    if focused.is_alive() && focused.client().as_ref() == Some(_client) {
+                        let serial = crate::types::next_serial();
+                        kb.enter(serial, &focused, Vec::new());
+                        state.seat.keyboard.send_modifiers_to(&kb, serial);
+                    }
+                }
                 state.seat.keyboard.resources.retain(Resource::is_alive);
                 state.seat.keyboard.resources.push(kb);
             }
@@ -758,11 +802,21 @@ impl Dispatch<WlPointer, ()> for GefachState {
     ) {
         match request {
             wl_pointer::Request::SetCursor {
+                serial,
                 surface,
-                ..
+                hotspot_x,
+                hotspot_y,
             } => {
-                if surface.is_none() {
-                    state.cursor_icon = CursorIcon::Default;
+                if state.seat.pointer.cursor_serial_is_current(serial) {
+                    state.seat.pointer.client_cursor = match surface {
+                        None => ClientCursor::Hidden,
+                        Some(surface) => ClientCursor::Surface {
+                            surface,
+                            hotspot_x,
+                            hotspot_y,
+                        },
+                    };
+                    state.note_client_cursor();
                 }
             }
             wl_pointer::Request::Release => {
@@ -836,12 +890,15 @@ impl Dispatch<WpCursorShapeDeviceV1, ()> for GefachState {
         _data_init: &mut DataInit<'_, Self>,
     ) {
         if let wp_cursor_shape_device_v1::Request::SetShape {
+            serial,
             shape,
-            ..
         } = request
         {
-            if let WEnum::Value(s) = shape {
-                state.cursor_icon = shape_to_cursor_icon(s);
+            if state.seat.pointer.cursor_serial_is_current(serial) {
+                if let WEnum::Value(s) = shape {
+                    state.seat.pointer.client_cursor = ClientCursor::Icon(shape_to_cursor_icon(s));
+                    state.note_client_cursor();
+                }
             }
         }
     }

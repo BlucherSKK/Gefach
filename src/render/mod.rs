@@ -580,7 +580,45 @@ fn push_cursor(
     viewport: Rectangle<i32, Logical>,
 ) {
     let cursor_pos = state.cursor_pos;
-    let icon = state.cursor_icon;
+    if state.cursor_from_client {
+        match state.seat.pointer.client_cursor.clone() {
+            crate::wayland::seat::ClientCursor::Hidden => return,
+            crate::wayland::seat::ClientCursor::Surface {
+                surface,
+                hotspot_x,
+                hotspot_y,
+            } if surface.is_alive() => {
+                let size = SurfaceData::logical_size(&surface);
+                if size.w > 0 && size.h > 0 {
+                    let pos = Point::new(
+                        (cursor_pos.x - hotspot_x as f64).round() as i32 - out_loc.x,
+                        (cursor_pos.y - hotspot_y as f64).round() as i32 - out_loc.y,
+                    );
+                    push_surface_tree_culled(items, &surface, pos, Some(viewport));
+                }
+                return;
+            }
+            crate::wayland::seat::ClientCursor::Icon(icon) => {
+                push_theme_cursor(items, state, out_loc, viewport, cursor_pos, icon);
+                return;
+            }
+            crate::wayland::seat::ClientCursor::Default
+            | crate::wayland::seat::ClientCursor::Surface {
+                ..
+            } => {}
+        }
+    }
+    push_theme_cursor(items, state, out_loc, viewport, cursor_pos, state.cursor_icon);
+}
+
+fn push_theme_cursor(
+    items: &mut Vec<RenderItem>,
+    state: &mut GefachState,
+    out_loc: Point<i32, Logical>,
+    viewport: Rectangle<i32, Logical>,
+    cursor_pos: Point<f64, Logical>,
+    icon: crate::types::CursorIcon,
+) {
     let img = state.cursor_manager.get(icon);
     let draw_pt = Point::new(
         (cursor_pos.x - img.hotspot.x as f64).round() as i32 - out_loc.x,

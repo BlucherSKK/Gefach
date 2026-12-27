@@ -489,6 +489,7 @@ fn reap_children(state: &mut GefachState) {
         if pid <= 0 {
             break;
         }
+        gefach::xwayland::note_child_reaped(state, pid as u32);
         if Some(pid as u32) == state.primary_client_pid {
             info!("Primary session client exited; terminating gefach");
             state.running = false;
@@ -609,6 +610,7 @@ fn main() -> Result<()> {
     let run_startup = move |state: &mut GefachState| {
         let ipc_path = state.layout_ipc.as_ref().map(|s| s.path().to_path_buf());
         export_session_env(&state.socket_name, ipc_path.as_deref());
+        gefach::xwayland::start(state);
         if is_drm_session {
             sync_activation_environment();
         }

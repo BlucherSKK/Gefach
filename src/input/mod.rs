@@ -18,6 +18,7 @@ pub mod cursor;
 
 use std::time::Instant;
 
+use wayland_protocols_wlr::layer_shell::v1::server::zwlr_layer_shell_v1::Layer;
 use wayland_server::protocol::wl_pointer::AxisSource as WlAxisSource;
 use xkbcommon::xkb::{Keysym, keysyms};
 
@@ -25,7 +26,7 @@ use crate::config::keybind::{KeybindTrigger, Modifiers, modifier_bit_for_keysym}
 use crate::config::mousebind::{MouseAction, MouseButton, MouseContext};
 use crate::menu::MenuItem;
 use crate::state::{GefachState, PendingButtonPress};
-use crate::types::{Logical, Point, next_serial};
+use crate::types::{CursorIcon, Logical, Point, next_serial};
 use crate::view::ssd::{ResizeEdge, SsdPart};
 use crate::wayland::seat::KeyFilterResult;
 
@@ -537,6 +538,8 @@ fn handle_pointer_motion(state: &mut GefachState, pos: Point<f64, Logical>, time
     if let Some(ref mut menu) = state.open_menu {
         let font_sz = state.rc.font_menu_item.size + 2.0;
         menu.update_hover(pos, &state.theme, &state.font, font_sz);
+        state.cursor_from_client = false;
+        state.cursor_icon = CursorIcon::Default;
         return;
     }
 
@@ -731,7 +734,10 @@ fn handle_pointer_button(
     }
 
     // Forward clicks on Overlay/Top layer-shell surfaces (e.g. Waybar, gefnag) directly.
-    if state.has_top_layer_under(pos) {
+    if let Some(layer) = state.layer_surface_under(pos, &[Layer::Overlay, Layer::Top]) {
+        if layer.accepts_keyboard_on_demand() {
+            state.focus_layer_surface_on_demand(layer.wl_surface());
+        }
         let under = state.surface_under(pos);
         state.seat.pointer.motion(under, serial, time);
         state.seat.pointer.button(button_code, true, serial, time);
@@ -810,6 +816,14 @@ fn handle_pointer_button(
     }
 
     if is_client || target_view_id.is_none() {
+        if target_view_id.is_none() {
+            if let Some(layer) = state.layer_surface_under(pos, &[Layer::Bottom, Layer::Background])
+            {
+                if layer.accepts_keyboard_on_demand() {
+                    state.focus_layer_surface_on_demand(layer.wl_surface());
+                }
+            }
+        }
         let under = state.surface_under(pos);
         let current_focus = state.seat.pointer.focused_surface().cloned();
         if current_focus.as_ref() != under.as_ref().map(|(s, _)| s) {

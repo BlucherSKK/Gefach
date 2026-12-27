@@ -503,6 +503,7 @@ impl Dispatch<WlSurface, SurfaceData> for GefachState {
                     }
                 }
                 crate::xwayland::on_destroy(state, resource);
+                state.on_layer_surface_removed(resource);
                 state.mark_all_outputs_dirty();
             }
             _ => {}

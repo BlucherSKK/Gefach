@@ -5,17 +5,17 @@
 //! The binary is the X server. Gefach does not link Xorg. The WM end of the `-wm` socketpair
 //! is handed to the worker thread in `wm.rs`.
 
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::linux::net::SocketAddrExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::{SocketAddr, UnixListener, UnixStream};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
 
-use tracing::{info, warn};
+use tracing::info;
 
 /// Listen sockets reserved for one display. Lazy mode holds this before any process exists.
 pub struct HeldDisplay {
@@ -82,17 +82,25 @@ fn bind_display(number: u32) -> Option<(Vec<OwnedFd>, Option<PathBuf>)> {
     }
 }
 
-/// Bind a free display and keep the listen fds in this process.
+/// Bind a free display, write its Xauthority cookie, and keep the listen fds in this process.
 pub fn hold_display() -> Result<HeldDisplay, String> {
     let (number, listen, socket_path) =
         claim_display().ok_or_else(|| "no free X display".to_string())?;
     let runtime = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/tmp"));
+    let auth_path = runtime.join(format!("gefach-xauth-{number}"));
+    let cookie = random_cookie();
+    if let Err(err) = write_authority(&auth_path, &number.to_string(), &cookie) {
+        if let Some(ref path) = socket_path {
+            let _ = fs::remove_file(path);
+        }
+        return Err(err.to_string());
+    }
     Ok(HeldDisplay {
         number,
         display_name: format!(":{number}"),
-        auth_path: runtime.join(format!("gefach-xauth-{number}")),
+        auth_path,
         socket_path,
         listen,
     })
@@ -121,7 +129,8 @@ fn write_authority(path: &Path, display: &str, cookie: &[u8; 16]) -> std::io::Re
     } else {
         host.as_str()
     };
-    let mut file = File::create(path)?;
+    let mut file =
+        OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(path)?;
     write_entry(&mut file, 256, host.as_bytes(), display.as_bytes(), cookie)?;
     write_entry(&mut file, 65535, b"", display.as_bytes(), cookie)?;
     Ok(())
@@ -157,32 +166,23 @@ fn random_cookie() -> [u8; 16] {
     cookie
 }
 
-/// Start `Xwayland` on a newly reserved display.
-pub fn spawn(wayland_client: UnixStream) -> Result<Spawned, String> {
-    let held = hold_display()?;
-    spawn_held(wayland_client, held).map_err(|(held, err)| {
-        if let Some(path) = &held.socket_path {
-            let _ = fs::remove_file(path);
-        }
-        let _ = fs::remove_file(&held.auth_path);
-        err
-    })
-}
-
 /// Start `Xwayland` on sockets this process already holds.
 ///
 /// On failure the sockets come back so lazy mode can try again on the same display.
 pub fn spawn_held(
     wayland_client: UnixStream,
     held: HeldDisplay,
+    terminate: bool,
 ) -> Result<Spawned, (HeldDisplay, String)> {
     let fail = |held: HeldDisplay, err: String| Err((held, err));
     let Some(binary) = find_xwayland() else {
         return fail(held, "Xwayland binary was not found on PATH".to_string());
     };
-    let cookie = random_cookie();
-    if let Err(err) = write_authority(&held.auth_path, &held.number.to_string(), &cookie) {
-        return fail(held, err.to_string());
+    if !held.auth_path.exists() {
+        let cookie = random_cookie();
+        if let Err(err) = write_authority(&held.auth_path, &held.number.to_string(), &cookie) {
+            return fail(held, err.to_string());
+        }
     }
     let (wm_ours, wm_theirs) = match UnixStream::pair() {
         Ok(pair) => pair,
@@ -192,6 +192,7 @@ pub fn spawn_held(
         Ok(pair) => pair,
         Err(err) => return fail(held, err.to_string()),
     };
+    let _ = display_read.set_nonblocking(true);
     // CLOEXEC stays set in the parent so autostart clients do not inherit the X sockets.
     // The child clears it for the fds named on the command line.
     let listen_fds: Vec<i32> = held.listen.iter().map(|fd| fd.as_raw_fd()).collect();
@@ -199,7 +200,11 @@ pub fn spawn_held(
     let disp_fd = display_write.as_raw_fd();
     let wl_fd = wayland_client.as_raw_fd();
     let mut cmd = Command::new(&binary);
-    cmd.arg(&held.display_name).arg("-rootless").arg("-terminate").arg("-nolisten").arg("tcp");
+    cmd.arg(&held.display_name).arg("-rootless");
+    if terminate {
+        cmd.arg("-terminate");
+    }
+    cmd.arg("-nolisten").arg("tcp");
     for fd in &listen_fds {
         cmd.arg("-listenfd").arg(fd.to_string());
     }
@@ -245,43 +250,7 @@ pub fn spawn_held(
     })
 }
 
-/// Block until `Xwayland` writes the display number, or the timeout elapses.
-pub fn wait_ready(fd: &mut UnixStream, timeout: Duration) -> bool {
-    let _ = fd.set_nonblocking(true);
-    let start = Instant::now();
-    let mut acc = Vec::new();
-    let mut buf = [0u8; 32];
-    while start.elapsed() < timeout {
-        match fd.read(&mut buf) {
-            Ok(0) => return acc.contains(&b'\n'),
-            Ok(n) => {
-                acc.extend_from_slice(&buf[..n]);
-                if acc.contains(&b'\n') {
-                    return true;
-                }
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                let mut pfd = libc::pollfd {
-                    fd: fd.as_raw_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
-                let left = timeout.saturating_sub(start.elapsed()).as_millis().min(i32::MAX as u128)
-                    as i32;
-                unsafe {
-                    libc::poll(&mut pfd, 1, left.max(1));
-                }
-            }
-            Err(err) => {
-                warn!("Xwayland displayfd: {err}");
-                return false;
-            }
-        }
-    }
-    false
-}
-
-/// Duplicate a listen fd for a thread that only polls it.
+/// Duplicate a listen fd for a thread or event loop source that only polls it.
 pub fn dup_raw(fd: &OwnedFd) -> Option<OwnedFd> {
     let raw = unsafe { libc::dup(fd.as_raw_fd()) };
     if raw < 0 {
@@ -295,4 +264,22 @@ pub fn dup_raw(fd: &OwnedFd) -> Option<OwnedFd> {
         }
     }
     Some(owned)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn hold_display_writes_private_xauthority_cookie() {
+        let held = hold_display().expect("hold_display should reserve a free display");
+        let meta = fs::metadata(&held.auth_path).expect("auth file should exist immediately");
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        assert!(meta.len() > 0);
+        if let Some(ref path) = held.socket_path {
+            let _ = fs::remove_file(path);
+        }
+        let _ = fs::remove_file(&held.auth_path);
+    }
 }

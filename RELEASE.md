@@ -1,41 +1,23 @@
-# Gefach 0.1.4
+# Gefach 0.1.5
 
-0.1.4 is a performance, memory, and binary-size release. It stops idle redraw loops, fixes server-side decoration re-rasterization on every client commit, releases textures and DMA-BUF images promptly when surfaces disappear, removes hot-path clones and allocations, and trims dependencies and release ELF sizes.
+0.1.5 fixes input that reached the right window and then went nowhere: the pointer shape over client content, the keyboard for a layer-shell launcher, and X11 clients left hanging on a dead display socket.
 
-## Event-Driven Redraw & Idle Power
+## Pointer
 
-- Rendering is now driven by per-output damage flags (`needs_redraw`) and dirty bits for taskbar/workspace and Xwayland synchronization instead of redrawing every 1–16 ms on a static desktop.
-- When all outputs are clean and no page flip or capture request is pending, the DRM event loop sleeps until real input, Wayland traffic, or the next active timer (cursor auto-hide or workspace OSD expiration).
-- DRM framebuffer handles are cached per GBM buffer object in `CrtcSurface::fb_cache` and destroyed only on modeset or shutdown, removing per-frame `add_framebuffer` / `destroy_framebuffer` ioctl churn.
-- `wl_surface.frame` callbacks are sent only to surfaces actually presented on the rendered output (no longer waking minimized or off-workspace clients across every monitor).
-- `xwayland` lazy mode now watches its listen socket directly inside `calloop` instead of spawning a polling thread (`gefach-xlisten`).
+- Hovering a button in a browser updated the widget and left the cursor as the default arrow. Pointer motion replaced whatever the client had set with the compositor's `left_ptr`.
+- `wp_cursor_shape_v1.set_shape` and `wl_pointer.set_cursor` are kept while the pointer is over client content, including a cursor surface and its hotspot. A null `set_cursor` surface hides the pointer.
+- Window borders, titlebar buttons, the root menu, and an interactive move still use the compositor cursor. A cursor request is applied only when its serial matches the current `wl_pointer.enter` or a button serial.
 
-## SSD, GLES2, VRAM & Zero-Copy Buffers
+## Keyboard
 
-- Removed unconditional `mark_ssd_dirty()` on every `wl_surface.commit`; the SSD titlebar cache now uses a `Copy` key driven by `title_serial` (incremented only when a window title actually changes), width, active/maximized/shaded state, hovered button, and decoration metrics.
-- Side and bottom window borders are emitted as textureless `RenderItem::Solid` quads instead of three separate `Pixmap` uploads and GPU textures per window.
-- `tiny-skia` surfaces (SSD titlebars, menus, workspace OSD, and window-switcher OSD) transfer ownership via `PixelBuffer::from_pixmap` (`Fourcc::ABGR8888`) with zero copies and zero byte-swapping; `SoftwareRenderer` supports `ABGR8888`/`XBGR8888` directly.
-- `GlesRenderer` now caches attribute locations (`a_pos` on slot `0`, `a_uv`/`a_color` on slot `1`), batches contiguous `RenderItem::Solid` quads of any color into a single dynamic VBO draw call, uploads tightly packed `wl_shm` buffers via zero-copy `Cow::Borrowed`, and updates matching `wl_shm` textures in place with `glTexSubImage2D`.
-- Texture and `EGLImageKHR` eviction now drops entries when a `PixelBuffer` owner is released (`Weak`) or a `WlSurface` is destroyed/idle instead of holding up to 256 stale entries and wiping the whole cache; explicit `cleanup()` runs on GPU and Winit shutdown.
-- Output viewport culling skips off-screen items, and opaque fullscreen windows skip occluded background/bottom layers and covered views underneath.
+- Rofi opened from Super on release and typed into the previously focused window. An overlay or top layer surface with `keyboard_interactivity=exclusive` now takes the keyboard once it has a buffer, and focus returns to the previous window when that surface closes.
+- Clicking a panel or other layer surface with on-demand keyboard interactivity focuses it. An Xwayland keyboard grab no longer steals the keyboard from an exclusive layer surface.
 
-## Hot Paths, Fonts, Icons & xkbcommon
+## Xwayland
 
-- Eliminated per-frame `RcXml`, `Theme`, and `FontRenderer` clones in scene collection, per-frame `RcXml` clone in `refresh_outputs_and_notify`, per-key `keybinds` cloning in `handle_keyboard`, and unconditional `xwayland::sync_views` on pointer hover.
-- Pointer motion now runs `view_under` once per event, avoids heap allocations in `output_index_at_point`, `clamp_cursor`, `layout_buttons` (fixed stack array), and `surface_hit_test` (no `RegionState` clone), and interactive resize only sends `xdg_toplevel.configure` when the rounded size actually changes.
-- Removed `fontdb`: `FontRenderer` discovers a single system TTF/OTF file directly (filename match plus lightweight SFNT `name` table check), truncates labels with single-pass $O(N)$ `ellipsize_cow`, and caches rasterized glyph alpha masks (capped at 512 entries).
-- `AppIconCache` shares parsed `ThemeIndex` values via `Arc` and decodes/scales/premultiplies PNG icons in a single pass.
-- `crates/xkbcommon` now packs its 2,402 keysym names into zero-relocation static tables (`KEYSYM_STR_BLOB`, `KEYSYM_ENTRIES`, `KEYSYM_LOWER_ORDER`, `KEYSYM_VALUE_ORDER`), removing the heap-allocated `LOWER_KEYSYM_MAP` and avoiding `xkeysym` name-table lookups; `KeyboardState` caches a single sealed `memfd` for the active XKB keymap and shares it across clients.
-- `gefnag` now renders directly into a `memfd_create` + `mmap` SHM buffer instead of creating a temporary file and copying via `write_all`.
-
-## Dependencies & Binary Size
-
-- Made `winit` optional behind the `winit-backend` feature (enabled by default, without `wayland-csd-adwaita`), disabled unused default features on `resvg`, replaced `clap` and regex-backed `tracing-subscriber/env-filter` with lightweight built-in CLI and `RUST_LOG` parsers, and unified event-loop setup in `src/main.rs`.
-- Release profile now uses `opt-level = 3`, `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`, and `strip = "symbols"`.
-- Measured release binary sizes on `x86_64-unknown-linux-gnu`:
-  - `gefach` (default, with `winit-backend`): **9.2 MiB → 6.5 MiB** (`6,720,560` bytes)
-  - `gefach` (`--no-default-features`, pure DRM + headless): **9.2 MiB → 4.9 MiB** (`5,096,608` bytes)
-  - `gefnag`: **2.4 MiB → 1.1 MiB** (`1,055,920` bytes)
+- Startup blocked the compositor loop for up to 3 seconds waiting for the display number. Xwayland could not finish connecting, the window-manager handshake reset, and `:1` stayed bound with nobody accepting.
+- `xdg-mime` does not recognize `XDG_CURRENT_DESKTOP=gefach:wlroots` and runs `xprop`. That call waited forever on the dead socket, so Kate never mapped a window.
+- The display number is read from the event loop. Always-on mode no longer passes `-terminate`. A dead Xwayland is started again, and after five failures the listen socket is removed so new X clients fail immediately instead of hanging.
 
 ## Install
 

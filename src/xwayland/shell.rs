@@ -18,7 +18,6 @@ use wayland_server::protocol::wl_surface::WlSurface;
 use wayland_server::{Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource};
 
 use crate::state::{GefachState, client_is_xwayland};
-use crate::types::next_serial;
 use crate::wayland::compositor::{SurfaceData, SurfaceRole};
 
 use super::XwaylandState;
@@ -170,9 +169,11 @@ impl Dispatch<ZwpXwaylandKeyboardGrabManagerV1, ()> for GefachState {
                 ..
             } => {
                 let grab = data_init.init(id, surface.clone());
-                state.xwayland.grab = Some(surface.clone());
+                state.xwayland.grab = Some(surface);
                 state.xwayland.grabs.push(grab);
-                state.seat.keyboard.set_focus(Some(surface), next_serial());
+                if state.focused_layer_surface.is_none() {
+                    super::note_keyboard_focus(state);
+                }
             }
             _ => {}
         }

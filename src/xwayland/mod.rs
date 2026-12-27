@@ -21,11 +21,11 @@ use std::process::Child;
 use std::sync::Arc;
 use std::sync::mpsc;
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use calloop::channel::{Channel, Sender as HostSender};
 use calloop::generic::Generic;
-use calloop::{Interest, LoopHandle, Mode as PollMode, PostAction};
+use calloop::{Interest, LoopHandle, Mode as PollMode, PostAction, RegistrationToken};
 use tracing::{info, warn};
 use wayland_protocols::xwayland::shell::v1::server::xwayland_surface_v1::XwaylandSurfaceV1;
 use wayland_server::backend::{GlobalId, ObjectId};
@@ -104,7 +104,15 @@ pub struct XwaylandState {
     child: Option<Child>,
     sockets: Option<HeldDisplay>,
     xwm: Option<JoinHandle<()>>,
-    lazy_arm_cb: Option<Box<dyn FnMut(OwnedFd) -> anyhow::Result<()>>>,
+    watch_listen_cb: Option<Box<dyn FnMut(OwnedFd) -> anyhow::Result<RegistrationToken>>>,
+    watch_display_cb: Option<Box<dyn FnMut(UnixStream, String) -> anyhow::Result<RegistrationToken>>>,
+    remove_source_cb: Option<Box<dyn FnMut(RegistrationToken)>>,
+    listen_tokens: Vec<RegistrationToken>,
+    display_token: Option<RegistrationToken>,
+    pending_wm: Option<UnixStream>,
+    last_spawn_at: Option<Instant>,
+    ready_seen: bool,
+    consecutive_failures: u32,
     armed: bool,
     focused_x: Option<u32>,
     display_exported: bool,
@@ -137,7 +145,15 @@ impl XwaylandState {
             child: None,
             sockets: None,
             xwm: None,
-            lazy_arm_cb: None,
+            watch_listen_cb: None,
+            watch_display_cb: None,
+            remove_source_cb: None,
+            listen_tokens: Vec::new(),
+            display_token: None,
+            pending_wm: None,
+            last_spawn_at: None,
+            ready_seen: false,
+            consecutive_failures: 0,
             armed: false,
             focused_x: None,
             display_exported: false,
@@ -163,10 +179,21 @@ impl XwaylandState {
 
 impl Drop for XwaylandState {
     fn drop(&mut self) {
+        if let Some(ref mut remove_cb) = self.remove_source_cb {
+            for token in self.listen_tokens.drain(..) {
+                remove_cb(token);
+            }
+            if let Some(token) = self.display_token.take() {
+                remove_cb(token);
+            }
+        }
+        self.pending_wm = None;
         if let Some(bridge) = &self.bridge {
             bridge.send(WmCommand::Shutdown);
         }
-        self.lazy_arm_cb = None;
+        self.watch_listen_cb = None;
+        self.watch_display_cb = None;
+        self.remove_source_cb = None;
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
             let _ = child.wait();
@@ -183,7 +210,7 @@ impl Drop for XwaylandState {
     }
 }
 
-/// Insert the XWM channel and, for `always`, spawn `Xwayland` before autostart.
+/// Insert the XWM channel and reserve the X11 display sockets before autostart.
 pub fn register<T: 'static>(
     handle: &LoopHandle<'static, T>,
     state: &mut GefachState,
@@ -202,30 +229,126 @@ pub fn register<T: 'static>(
     let Some(tx) = state.xwayland.host_tx.clone() else {
         return Ok(());
     };
-    let loop_handle = handle.clone();
-    state.xwayland.lazy_arm_cb = Some(Box::new(move |fd: OwnedFd| {
-        let tx = tx.clone();
-        loop_handle
+    let listen_loop = handle.clone();
+    let listen_tx = tx.clone();
+    state.xwayland.watch_listen_cb = Some(Box::new(move |fd: OwnedFd| {
+        let tx = listen_tx.clone();
+        listen_loop
             .insert_source(Generic::new(fd, Interest::READ, PollMode::Level), move |_, _, _| {
                 let _ = tx.send(HostEvent::ListenerReady);
                 Ok(PostAction::Remove)
             })
-            .map(|_| ())
             .map_err(|err| anyhow::anyhow!("xwayland listen source: {err}"))
     }));
-    arm(state);
+    let display_loop = handle.clone();
+    state.xwayland.watch_display_cb =
+        Some(Box::new(move |stream: UnixStream, display_name: String| {
+            let tx = tx.clone();
+            let mut acc = Vec::new();
+            let mut finished = false;
+            display_loop
+                .insert_source(
+                    Generic::new(stream, Interest::READ, PollMode::Level),
+                    move |_, stream, _| {
+                        if finished {
+                            return Ok(PostAction::Remove);
+                        }
+                        let mut buf = [0u8; 32];
+                        let mut reader = &**stream;
+                        loop {
+                            match reader.read(&mut buf) {
+                                Ok(0) => {
+                                    finished = true;
+                                    if acc.contains(&b'\n') {
+                                        let _ = tx.send(HostEvent::Ready {
+                                            display: display_name.clone(),
+                                        });
+                                    } else {
+                                        let _ = tx.send(HostEvent::Failed(
+                                            "Xwayland closed displayfd before reporting ready"
+                                                .to_string(),
+                                        ));
+                                    }
+                                    return Ok(PostAction::Remove);
+                                }
+                                Ok(n) => {
+                                    acc.extend_from_slice(&buf[..n]);
+                                    if acc.contains(&b'\n') {
+                                        finished = true;
+                                        let _ = tx.send(HostEvent::Ready {
+                                            display: display_name.clone(),
+                                        });
+                                        return Ok(PostAction::Remove);
+                                    }
+                                }
+                                Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                                    return Ok(PostAction::Continue);
+                                }
+                                Err(err) => {
+                                    finished = true;
+                                    let _ = tx.send(HostEvent::Failed(format!(
+                                        "Xwayland displayfd: {err}"
+                                    )));
+                                    return Ok(PostAction::Remove);
+                                }
+                            }
+                        }
+                    },
+                )
+                .map_err(|err| anyhow::anyhow!("xwayland displayfd source: {err}"))
+        }));
+    let remove_loop = handle.clone();
+    state.xwayland.remove_source_cb = Some(Box::new(move |token: RegistrationToken| {
+        remove_loop.remove(token);
+    }));
+    prepare(state);
     Ok(())
 }
 
-fn arm(state: &mut GefachState) {
+fn prepare(state: &mut GefachState) {
+    if state.xwayland.mode == XwaylandMode::Off {
+        return;
+    }
+    if server::find_xwayland().is_none() {
+        warn!("Xwayland was not found on PATH; X11 clients will not run");
+        return;
+    }
+    if state.xwayland.sockets.is_none() {
+        match server::hold_display() {
+            Ok(held) => state.xwayland.sockets = Some(held),
+            Err(err) => {
+                warn!("Xwayland display setup failed: {err}");
+                return;
+            }
+        }
+    }
+    export_display_env(state);
+}
+
+/// Start `Xwayland` (always mode) or watch its listen sockets (lazy mode) once the compositor
+/// outputs and main loop are ready.
+pub fn start(state: &mut GefachState) {
     if state.xwayland.armed || state.xwayland.mode == XwaylandMode::Off {
+        return;
+    }
+    if state.xwayland.sockets.is_none() {
+        prepare(state);
+    }
+    if state.xwayland.sockets.is_none() {
         return;
     }
     state.xwayland.armed = true;
     match state.xwayland.mode {
-        XwaylandMode::Always => spawn_now(state, true),
+        XwaylandMode::Always => spawn_now(state),
         XwaylandMode::Lazy => arm_lazy(state),
         XwaylandMode::Off => {}
+    }
+}
+
+/// Clear the tracked `Xwayland` child handle after `waitpid` already reaped it.
+pub fn note_child_reaped(state: &mut GefachState, pid: u32) {
+    if state.xwayland.child.as_ref().is_some_and(|c| c.id() == pid) {
+        state.xwayland.child = None;
     }
 }
 
@@ -233,6 +356,7 @@ fn arm_lazy(state: &mut GefachState) {
     if state.xwayland.child.is_some() {
         return;
     }
+    stop_watcher(state);
     if state.xwayland.sockets.is_none() {
         match server::hold_display() {
             Ok(held) => state.xwayland.sockets = Some(held),
@@ -241,48 +365,120 @@ fn arm_lazy(state: &mut GefachState) {
                 return;
             }
         }
+        export_display_env(state);
     }
-    let Some(fd) = state.xwayland.sockets.as_ref().and_then(|held| held.listen.first()) else {
+    let dups: Vec<OwnedFd> = state
+        .xwayland
+        .sockets
+        .as_ref()
+        .map(|held| held.listen.iter().filter_map(server::dup_raw).collect())
+        .unwrap_or_default();
+    if dups.is_empty() {
         warn!("Xwayland lazy mode has no listen socket");
         return;
-    };
-    let Some(dup) = server::dup_raw(fd) else {
-        warn!("Xwayland lazy mode could not watch the listen socket");
+    }
+    let Some(watch_cb) = state.xwayland.watch_listen_cb.as_mut() else {
         return;
     };
-    let Some(arm_cb) = state.xwayland.lazy_arm_cb.as_mut() else {
-        return;
-    };
-    if let Err(err) = arm_cb(dup) {
-        warn!("{err}");
+    let mut tokens = Vec::with_capacity(dups.len());
+    for dup in dups {
+        match watch_cb(dup) {
+            Ok(token) => tokens.push(token),
+            Err(err) => warn!("{err}"),
+        }
+    }
+    state.xwayland.listen_tokens = tokens;
+    state.xwayland.armed = !state.xwayland.listen_tokens.is_empty();
+}
+
+fn stop_watcher(state: &mut GefachState) {
+    if let Some(ref mut remove_cb) = state.xwayland.remove_source_cb {
+        for token in state.xwayland.listen_tokens.drain(..) {
+            remove_cb(token);
+        }
     } else {
-        state.xwayland.armed = true;
+        state.xwayland.listen_tokens.clear();
     }
 }
 
-fn stop_watcher(_state: &mut GefachState) {}
+fn release_sockets(state: &mut GefachState) {
+    stop_watcher(state);
+    if let Some(sockets) = state.xwayland.sockets.take() {
+        if let Some(path) = &sockets.socket_path {
+            let _ = std::fs::remove_file(path);
+        }
+        let _ = std::fs::remove_file(&sockets.auth_path);
+    }
+    if state.xwayland.display_exported {
+        state.xwayland.display_exported = false;
+        unsafe {
+            std::env::remove_var("DISPLAY");
+            std::env::remove_var("XAUTHORITY");
+        }
+    }
+}
+
+fn recover_after_exit(state: &mut GefachState, failed: bool) {
+    let healthy = !failed
+        && state.xwayland.ready_seen
+        && (state.xwayland.mode == XwaylandMode::Lazy
+            || state
+                .xwayland
+                .last_spawn_at
+                .is_some_and(|at| at.elapsed() >= Duration::from_secs(5)));
+    if healthy {
+        state.xwayland.consecutive_failures = 0;
+    } else {
+        state.xwayland.consecutive_failures = state.xwayland.consecutive_failures.saturating_add(1);
+    }
+    state.xwayland.ready_seen = false;
+    state.xwayland.armed = false;
+    if state.xwayland.consecutive_failures >= 5 {
+        warn!(
+            "Xwayland failed {} times in a row; releasing X11 sockets so clients do not hang",
+            state.xwayland.consecutive_failures
+        );
+        release_sockets(state);
+        return;
+    }
+    match state.xwayland.mode {
+        XwaylandMode::Lazy => arm_lazy(state),
+        XwaylandMode::Always => {
+            state.xwayland.armed = true;
+            spawn_now(state);
+        }
+        XwaylandMode::Off => {}
+    }
+}
 
 pub fn dispatch(state: &mut GefachState, event: HostEvent) {
     match event {
         HostEvent::Ready {
-            display,
-        } => export_display(state, &display),
+            display: display_name,
+        } => {
+            state.xwayland.display_token = None;
+            state.xwayland.ready_seen = true;
+            export_display_env(state);
+            if let Some(wm) = state.xwayland.pending_wm.take() {
+                start_xwm_thread(state, wm);
+            }
+            info!("Xwayland ready on {display_name}");
+        }
         HostEvent::Failed(err) => {
             warn!("Xwayland failed: {err}");
+            drop_all_windows(state);
             reap(state);
+            recover_after_exit(state, true);
         }
         HostEvent::Died => {
             info!("Xwayland exited");
             drop_all_windows(state);
             reap(state);
-            if state.xwayland.mode == XwaylandMode::Lazy {
-                state.xwayland.armed = false;
-                arm_lazy(state);
-            }
+            recover_after_exit(state, false);
         }
         HostEvent::ListenerReady => {
             if state.xwayland.child.is_none() {
-                spawn_now(state, false);
+                spawn_now(state);
             }
         }
         HostEvent::Created {
@@ -836,6 +1032,18 @@ pub fn sync_views(state: &mut GefachState) {
 }
 
 pub fn note_keyboard_focus(state: &mut GefachState) {
+    if state.focused_layer_surface.is_some() {
+        if state.xwayland.focused_x.take().is_some() {
+            command(
+                state,
+                WmCommand::Focus {
+                    id: None,
+                    take_focus: false,
+                },
+            );
+        }
+        return;
+    }
     if let Some(grab) = state.xwayland.grab.clone() {
         if grab.is_alive() {
             state.seat.keyboard.set_focus(Some(grab), next_serial());
@@ -860,16 +1068,8 @@ pub fn note_keyboard_focus(state: &mut GefachState) {
 }
 
 pub fn restore_keyboard_focus(state: &mut GefachState) {
-    let surface = state.active_view_id.and_then(|id| {
-        state
-            .views
-            .iter()
-            .find(|view| view.id == id)
-            .and_then(|view| view.toplevel.try_wl_surface())
-    });
-    state.seat.keyboard.set_focus(surface, next_serial());
     state.xwayland.focused_x = None;
-    note_keyboard_focus(state);
+    state.sync_keyboard_focus();
 }
 
 pub fn close_x11(state: &mut GefachState, window: u32, kill: bool) {
@@ -1025,37 +1225,66 @@ fn command(state: &mut GefachState, cmd: WmCommand) {
     }
 }
 
-fn export_display(state: &mut GefachState, name: &str) {
-    if state.xwayland.display_exported {
+fn export_display_env(state: &mut GefachState) {
+    let Some(held) = state.xwayland.sockets.as_ref() else {
         return;
-    }
+    };
+    let name = held.display_name.clone();
+    let auth = held.auth_path.clone();
     state.xwayland.display_exported = true;
-    let auth = state.xwayland.sockets.as_ref().map(|held| held.auth_path.clone());
     unsafe {
         std::env::set_var("DISPLAY", name);
-        if let Some(auth) = auth {
-            std::env::set_var("XAUTHORITY", auth);
-        }
+        std::env::set_var("XAUTHORITY", auth);
     }
-    crate::config::session::sync_activation_environment();
-    info!("Xwayland ready on {name}");
 }
 
 fn reap(state: &mut GefachState) {
+    if let Some(token) = state.xwayland.display_token.take() {
+        if let Some(ref mut remove_cb) = state.xwayland.remove_source_cb {
+            remove_cb(token);
+        }
+    }
+    state.xwayland.pending_wm = None;
+    if let Some(bridge) = &state.xwayland.bridge {
+        bridge.send(WmCommand::Shutdown);
+    }
     if let Some(mut child) = state.xwayland.child.take() {
+        let _ = child.kill();
         let _ = child.wait();
     }
+    if let Some(handle) = state.xwayland.xwm.take() {
+        let _ = handle.join();
+    }
     state.xwayland.bridge = None;
-    state.xwayland.display_exported = false;
 }
 
-fn rearm_lazy(state: &mut GefachState) {
-    if state.xwayland.mode == XwaylandMode::Lazy && state.xwayland.child.is_none() {
-        arm_lazy(state);
+fn start_xwm_thread(state: &mut GefachState, wm: UnixStream) {
+    let (cmd_tx, cmd_rx) = mpsc::channel();
+    let (wake_read, wake_write) = match UnixStream::pair() {
+        Ok(pair) => pair,
+        Err(err) => {
+            warn!("Xwayland wake pipe: {err}");
+            return;
+        }
+    };
+    let _ = wake_read.set_nonblocking(true);
+    let _ = wake_write.set_nonblocking(true);
+    let Some(host) = state.xwayland.host_tx.clone() else {
+        return;
+    };
+    state.xwayland.bridge = Some(X11Bridge::new(cmd_tx, wake_write));
+    match std::thread::Builder::new().name("gefach-xwm".into()).spawn(move || {
+        wm::run(wm, host, cmd_rx, wake_read);
+    }) {
+        Ok(handle) => state.xwayland.xwm = Some(handle),
+        Err(err) => {
+            warn!("Xwayland worker thread: {err}");
+            state.xwayland.bridge = None;
+        }
     }
 }
 
-fn spawn_now(state: &mut GefachState, wait: bool) {
+fn spawn_now(state: &mut GefachState) {
     if state.xwayland.child.is_some() {
         return;
     }
@@ -1064,11 +1293,16 @@ fn spawn_now(state: &mut GefachState, wait: bool) {
         return;
     }
     stop_watcher(state);
+    if let Some(token) = state.xwayland.display_token.take() {
+        if let Some(ref mut remove_cb) = state.xwayland.remove_source_cb {
+            remove_cb(token);
+        }
+    }
     let (ours, theirs) = match UnixStream::pair() {
         Ok(pair) => pair,
         Err(err) => {
             warn!("Xwayland wayland socket: {err}");
-            rearm_lazy(state);
+            recover_after_exit(state, true);
             return;
         }
     };
@@ -1077,68 +1311,49 @@ fn spawn_now(state: &mut GefachState, wait: bool) {
         .insert_client(ours, Arc::new(crate::state::GefachClientState::xwayland()))
     {
         warn!("Xwayland wayland client: {err}");
-        rearm_lazy(state);
+        recover_after_exit(state, true);
         return;
     }
-    let spawned = if let Some(held) = state.xwayland.sockets.take() {
-        match server::spawn_held(theirs, held) {
-            Ok(spawned) => spawned,
-            Err((held, err)) => {
-                warn!("Xwayland: {err}");
-                state.xwayland.sockets = Some(held);
-                rearm_lazy(state);
-                return;
-            }
-        }
-    } else {
-        match server::spawn(theirs) {
-            Ok(spawned) => spawned,
-            Err(err) => {
-                warn!("Xwayland: {err}");
-                rearm_lazy(state);
-                return;
-            }
-        }
+    let Some(held) = state.xwayland.sockets.take() else {
+        prepare(state);
+        let Some(held) = state.xwayland.sockets.take() else {
+            return;
+        };
+        spawn_with_held(state, theirs, held);
+        return;
     };
-    let (cmd_tx, cmd_rx) = mpsc::channel();
-    let (wake_read, wake_write) = match UnixStream::pair() {
-        Ok(pair) => pair,
-        Err(err) => {
-            warn!("Xwayland wake pipe: {err}");
-            let mut child = spawned.child;
-            let _ = child.kill();
-            let _ = child.wait();
-            state.xwayland.sockets = Some(spawned.held);
-            rearm_lazy(state);
+    spawn_with_held(state, theirs, held);
+}
+
+fn spawn_with_held(state: &mut GefachState, theirs: UnixStream, held: HeldDisplay) {
+    let terminate = state.xwayland.mode == XwaylandMode::Lazy;
+    let spawned = match server::spawn_held(theirs, held, terminate) {
+        Ok(spawned) => spawned,
+        Err((held, err)) => {
+            warn!("Xwayland: {err}");
+            state.xwayland.sockets = Some(held);
+            recover_after_exit(state, true);
             return;
         }
     };
-    let _ = wake_read.set_nonblocking(true);
-    let _ = wake_write.set_nonblocking(true);
-    let Some(host) = state.xwayland.host_tx.clone() else {
-        let mut child = spawned.child;
-        let _ = child.kill();
-        let _ = child.wait();
-        state.xwayland.sockets = Some(spawned.held);
-        rearm_lazy(state);
-        return;
-    };
     let display_name = spawned.held.display_name.clone();
-    let mut display_fd = spawned.display_fd;
-    let wm = spawned.wm;
-    state.xwayland.bridge = Some(X11Bridge::new(cmd_tx, wake_write));
+    let display_fd = spawned.display_fd;
+    state.xwayland.pending_wm = Some(spawned.wm);
     state.xwayland.child = Some(spawned.child);
     state.xwayland.sockets = Some(spawned.held);
-    match std::thread::Builder::new().name("gefach-xwm".into()).spawn(move || {
-        wm::run(wm, host, cmd_rx, wake_read);
-    }) {
-        Ok(handle) => state.xwayland.xwm = Some(handle),
-        Err(err) => warn!("Xwayland worker thread: {err}"),
+    state.xwayland.last_spawn_at = Some(Instant::now());
+    state.xwayland.ready_seen = false;
+    export_display_env(state);
+    if let Some(ref mut watch_display_cb) = state.xwayland.watch_display_cb {
+        match watch_display_cb(display_fd, display_name) {
+            Ok(token) => state.xwayland.display_token = Some(token),
+            Err(err) => {
+                warn!("{err}");
+                reap(state);
+                recover_after_exit(state, true);
+            }
+        }
     }
-    if wait && !server::wait_ready(&mut display_fd, Duration::from_secs(3)) {
-        warn!("Xwayland did not report its display within 3s");
-    }
-    export_display(state, &display_name);
 }
 
 /// Hit-test override-redirect X windows. Coordinates are global logical pixels.

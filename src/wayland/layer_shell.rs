@@ -45,6 +45,7 @@ pub struct LayerSurfaceInner {
     pub exclusive_zone: i32,
     pub margin: (i32, i32, i32, i32), // top, right, bottom, left
     pub keyboard_interactivity: KeyboardInteractivity,
+    pub pending_keyboard_interactivity: KeyboardInteractivity,
     pub initial_configure_sent: bool,
     pub configured_size: (u32, u32),
 }
@@ -61,6 +62,46 @@ impl LayerSurfaceHandle {
 
     pub fn layer(&self) -> Layer {
         self.inner.lock().unwrap().layer
+    }
+
+    pub fn keyboard_interactivity(&self) -> KeyboardInteractivity {
+        self.inner.lock().unwrap().keyboard_interactivity
+    }
+
+    pub fn apply_pending(&self) {
+        let mut st = self.inner.lock().unwrap();
+        st.keyboard_interactivity = st.pending_keyboard_interactivity;
+    }
+
+    pub fn is_alive(&self) -> bool {
+        let st = self.inner.lock().unwrap();
+        st.wl_surface.is_alive() && st.layer_surface.as_ref().is_some_and(Resource::is_alive)
+    }
+
+    pub fn is_mapped(&self) -> bool {
+        let wl = {
+            let st = self.inner.lock().unwrap();
+            if !st.wl_surface.is_alive()
+                || !st.layer_surface.as_ref().is_some_and(Resource::is_alive)
+            {
+                return false;
+            }
+            st.wl_surface.clone()
+        };
+        SurfaceData::of(&wl).is_some_and(|sd| sd.inner.lock().unwrap().buffer.is_some())
+    }
+
+    pub fn has_exclusive_keyboard(&self) -> bool {
+        matches!(self.layer(), Layer::Overlay | Layer::Top)
+            && self.keyboard_interactivity() == KeyboardInteractivity::Exclusive
+            && self.is_mapped()
+    }
+
+    pub fn accepts_keyboard_on_demand(&self) -> bool {
+        self.is_mapped()
+            && (self.keyboard_interactivity() == KeyboardInteractivity::OnDemand
+                || (self.keyboard_interactivity() == KeyboardInteractivity::Exclusive
+                    && matches!(self.layer(), Layer::Bottom | Layer::Background)))
     }
 
     pub fn send_configure(&self, width: u32, height: u32) {
@@ -114,6 +155,12 @@ impl LayerMap {
     pub fn unmap_by_surface(&mut self, wl: &WlSurface) -> bool {
         let before = self.layers.len();
         self.layers.retain(|(h, _)| !h.same_surface(wl));
+        self.layers.len() != before
+    }
+
+    pub fn prune_dead(&mut self) -> bool {
+        let before = self.layers.len();
+        self.layers.retain(|(h, _)| h.is_alive());
         self.layers.len() != before
     }
 
@@ -317,6 +364,7 @@ impl Dispatch<ZwlrLayerShellV1, ()> for GefachState {
                     exclusive_zone: 0,
                     margin: (0, 0, 0, 0),
                     keyboard_interactivity: KeyboardInteractivity::None,
+                    pending_keyboard_interactivity: KeyboardInteractivity::None,
                     initial_configure_sent: false,
                     configured_size: (0, 0),
                 })),
@@ -370,7 +418,7 @@ impl Dispatch<ZwlrLayerSurfaceV1, LayerSurfaceHandle> for GefachState {
                 keyboard_interactivity,
             } => {
                 if let WEnum::Value(ki) = keyboard_interactivity {
-                    data.inner.lock().unwrap().keyboard_interactivity = ki;
+                    data.inner.lock().unwrap().pending_keyboard_interactivity = ki;
                 }
             }
             zwlr_layer_surface_v1::Request::SetLayer {
@@ -385,14 +433,20 @@ impl Dispatch<ZwlrLayerSurfaceV1, LayerSurfaceHandle> for GefachState {
             } => {}
             zwlr_layer_surface_v1::Request::Destroy => {
                 let wl = data.wl_surface();
-                for out in &mut state.outputs {
-                    out.layer_map.unmap_by_surface(&wl);
-                    out.layer_map.arrange(out.logical_geometry().size);
-                }
-                state.refresh_outputs_and_notify();
+                state.on_layer_surface_removed(&wl);
             }
             _ => {}
         }
+    }
+
+    fn destroyed(
+        state: &mut Self,
+        _client: wayland_server::backend::ClientId,
+        _resource: &ZwlrLayerSurfaceV1,
+        data: &LayerSurfaceHandle,
+    ) {
+        let wl = data.wl_surface();
+        state.on_layer_surface_removed(&wl);
     }
 }
 

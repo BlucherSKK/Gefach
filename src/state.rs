@@ -181,6 +181,7 @@ pub struct GefachState {
     pub views: Vec<View>,
     pub next_view_id: u64,
     pub active_view_id: Option<u64>,
+    pub focused_layer_surface: Option<WlSurface>,
     /// Most recently focused view ids, front is newest. `order="focus"` reads this.
     pub focus_history: Vec<u64>,
     pub workspaces: WorkspaceManager,
@@ -201,6 +202,8 @@ pub struct GefachState {
     // Interactive grabs & pointer state
     pub cursor_pos: Point<f64, Logical>,
     pub cursor_icon: CursorIcon,
+    /// The pointer is over client content, so the client's cursor request is drawn.
+    pub cursor_from_client: bool,
     pub cursor_hidden: bool,
     pub cursor_last_activity: Instant,
     pub cursor_manager: CursorManager,
@@ -320,6 +323,7 @@ impl GefachState {
             views: Vec::new(),
             next_view_id: 1,
             active_view_id: None,
+            focused_layer_surface: None,
             focus_history: Vec::new(),
             workspaces,
             open_menu: None,
@@ -333,6 +337,7 @@ impl GefachState {
             layout_ipc: None,
             cursor_pos: Point::from((640.0, 360.0)),
             cursor_icon: CursorIcon::Default,
+            cursor_from_client: false,
             cursor_hidden: false,
             cursor_last_activity: Instant::now(),
             cursor_manager: CursorManager::new(),
@@ -479,6 +484,7 @@ impl GefachState {
         for (oi, out) in self.outputs.iter_mut().enumerate() {
             let out_sz = out.logical_geometry().size;
             if let Some((ls, geo)) = out.layer_map.find_by_surface(surface) {
+                ls.apply_pending();
                 out.layer_map.arrange(out_sz);
                 let sz =
                     out.layer_map.find_by_surface(surface).map(|(_, g)| g.size).unwrap_or(geo.size);
@@ -490,6 +496,7 @@ impl GefachState {
             if !ls.initial_configure_sent() {
                 ls.send_configure(sz.w.max(0) as u32, sz.h.max(0) as u32);
             }
+            self.sync_keyboard_focus();
             self.mark_output_dirty(oi);
             self.refresh_outputs_and_notify();
             return;
@@ -960,6 +967,98 @@ impl GefachState {
         self.user_serials.iter().any(|(stored, _)| *stored == serial)
     }
 
+    pub fn exclusive_layer_surface(&self) -> Option<WlSurface> {
+        for layer in [Layer::Overlay, Layer::Top] {
+            for out in &self.outputs {
+                if !out.enabled {
+                    continue;
+                }
+                let layers = out.layer_map.layers_on(layer);
+                if let Some((ls, _)) =
+                    layers.into_iter().rev().find(|(h, _)| h.has_exclusive_keyboard())
+                {
+                    return Some(ls.wl_surface());
+                }
+            }
+        }
+        None
+    }
+
+    fn layer_surface_accepts_on_demand(&self, wl: &WlSurface) -> bool {
+        self.outputs
+            .iter()
+            .find_map(|out| out.layer_map.find_by_surface(wl))
+            .is_some_and(|(ls, _)| ls.accepts_keyboard_on_demand())
+    }
+
+    fn apply_keyboard_surface(&mut self, focus_surface: Option<WlSurface>) {
+        let focus_client = focus_surface.as_ref().and_then(|surface| surface.client());
+        self.seat.keyboard.set_focus(focus_surface.clone(), next_serial());
+        crate::xwayland::note_keyboard_focus(self);
+        let primary = self.rc.primary_selection;
+        let dh = self.display_handle.clone();
+        self.data_device_state.on_keyboard_focus(&dh, focus_client.as_ref(), primary);
+        crate::protocols::input_ext::ime_surface_focus(self, focus_surface);
+    }
+
+    pub fn sync_keyboard_focus(&mut self) {
+        if self.session_locked {
+            return;
+        }
+        let desired = if let Some(excl) = self.exclusive_layer_surface() {
+            self.focused_layer_surface = Some(excl.clone());
+            Some(excl)
+        } else if self
+            .focused_layer_surface
+            .as_ref()
+            .is_some_and(|wl| self.layer_surface_accepts_on_demand(wl))
+        {
+            self.focused_layer_surface.clone()
+        } else {
+            self.focused_layer_surface = None;
+            self.active_view_id.and_then(|tid| {
+                let idx = self.view_index_by_id(tid)?;
+                self.views[idx].toplevel.try_wl_surface()
+            })
+        };
+        if self.seat.keyboard.focused_surface() != desired.as_ref() {
+            self.apply_keyboard_surface(desired);
+        } else {
+            crate::xwayland::note_keyboard_focus(self);
+        }
+    }
+
+    pub fn focus_layer_surface_on_demand(&mut self, surface: WlSurface) {
+        if self.session_locked {
+            return;
+        }
+        if self.exclusive_layer_surface().is_some() {
+            return;
+        }
+        if self.layer_surface_accepts_on_demand(&surface) {
+            self.focused_layer_surface = Some(surface);
+            self.sync_keyboard_focus();
+        }
+    }
+
+    pub fn on_layer_surface_removed(&mut self, wl: &WlSurface) {
+        let mut removed = false;
+        for out in &mut self.outputs {
+            if out.layer_map.unmap_by_surface(wl) {
+                removed = true;
+                out.layer_map.arrange(out.logical_geometry().size);
+            }
+        }
+        if self.focused_layer_surface.as_ref() == Some(wl) {
+            self.focused_layer_surface = None;
+        }
+        self.sync_keyboard_focus();
+        if removed {
+            self.mark_all_outputs_dirty();
+            self.refresh_outputs_and_notify();
+        }
+    }
+
     pub fn focus_view(&mut self, target_id: Option<u64>) {
         let target_id = target_id.map(|tid| self.modal_focus_target(tid));
         if let Some(tid) = target_id {
@@ -977,6 +1076,10 @@ impl GefachState {
             if let Some(id) = target_id {
                 self.note_focus(id);
             }
+            if self.focused_layer_surface.is_some() && self.exclusive_layer_surface().is_none() {
+                self.focused_layer_surface = None;
+                self.sync_keyboard_focus();
+            }
             return;
         }
         let prev = self.active_view_id;
@@ -992,21 +1095,18 @@ impl GefachState {
             }
         }
 
-        let focus_surface = target_id.and_then(|tid| {
-            let idx = self.view_index_by_id(tid)?;
-            self.views[idx].minimized = false;
-            self.views[idx].mark_ssd_dirty();
-            self.views[idx].send_configure(true, None);
-            self.views[idx].toplevel.try_wl_surface()
-        });
+        if let Some(tid) = target_id {
+            if let Some(idx) = self.view_index_by_id(tid) {
+                self.views[idx].minimized = false;
+                self.views[idx].mark_ssd_dirty();
+                self.views[idx].send_configure(true, None);
+            }
+        }
 
-        let focus_client = focus_surface.as_ref().and_then(|surface| surface.client());
-        self.seat.keyboard.set_focus(focus_surface.clone(), next_serial());
-        crate::xwayland::note_keyboard_focus(self);
-        let primary = self.rc.primary_selection;
-        let dh = self.display_handle.clone();
-        self.data_device_state.on_keyboard_focus(&dh, focus_client.as_ref(), primary);
-        crate::protocols::input_ext::ime_surface_focus(self, focus_surface);
+        if self.exclusive_layer_surface().is_none() {
+            self.focused_layer_surface = None;
+        }
+        self.sync_keyboard_focus();
         self.mark_desktop_dirty();
     }
 
@@ -1218,18 +1318,14 @@ impl GefachState {
                 self.views[idx].send_configure(false, None);
             }
         }
-        let focus_surface = self.view_index_by_id(id).and_then(|idx| {
+        if let Some(idx) = self.view_index_by_id(id) {
             self.views[idx].mark_ssd_dirty();
             self.views[idx].send_configure(true, None);
-            self.views[idx].toplevel.try_wl_surface()
-        });
-        let focus_client = focus_surface.as_ref().and_then(|surface| surface.client());
-        self.seat.keyboard.set_focus(focus_surface.clone(), next_serial());
-        crate::xwayland::note_keyboard_focus(self);
-        let primary = self.rc.primary_selection;
-        let dh = self.display_handle.clone();
-        self.data_device_state.on_keyboard_focus(&dh, focus_client.as_ref(), primary);
-        crate::protocols::input_ext::ime_surface_focus(self, focus_surface);
+        }
+        if self.exclusive_layer_surface().is_none() {
+            self.focused_layer_surface = None;
+        }
+        self.sync_keyboard_focus();
     }
 
     pub fn dismiss_switcher(&mut self, restore_focus: bool) {
@@ -1321,23 +1417,29 @@ impl GefachState {
         None
     }
 
-    pub fn has_top_layer_under(&self, pt: Point<f64, Logical>) -> bool {
-        let Some(oi) = self.output_index_at_point(pt) else {
-            return false;
-        };
+    pub fn layer_surface_under(
+        &self,
+        pt: Point<f64, Logical>,
+        layers: &[Layer],
+    ) -> Option<LayerSurfaceHandle> {
+        let oi = self.output_index_at_point(pt)?;
         let out_state = &self.outputs[oi];
         let out_loc = out_state.position;
         let local_pt = Point::from((pt.x - out_loc.x as f64, pt.y - out_loc.y as f64));
-        for layer in [Layer::Overlay, Layer::Top] {
+        for &layer in layers {
             if let Some((ls, geo)) = out_state.layer_map.layer_under(layer, local_pt) {
                 let surf_pt =
                     Point::from((local_pt.x - geo.loc.x as f64, local_pt.y - geo.loc.y as f64));
                 if ls.surface_under(surf_pt).is_some() {
-                    return true;
+                    return Some(ls);
                 }
             }
         }
-        false
+        None
+    }
+
+    pub fn has_top_layer_under(&self, pt: Point<f64, Logical>) -> bool {
+        self.layer_surface_under(pt, &[Layer::Overlay, Layer::Top]).is_some()
     }
 
     pub fn popup_window_origin(
@@ -1569,6 +1671,7 @@ impl GefachState {
                 };
                 mv.pending_snap = snap_edge;
                 self.snap_preview = snap_edge.map(|e| snap_outer_geometry(e, usable, self.rc.gap));
+                self.cursor_from_client = false;
                 self.cursor_icon = CursorIcon::Grabbing;
                 self.mark_desktop_dirty();
             }
@@ -1639,11 +1742,12 @@ impl GefachState {
             if menu.selected != prev_sel {
                 self.mark_all_outputs_dirty();
             }
-            self.cursor_icon = CursorIcon::Default;
+            self.assign_compositor_cursor(CursorIcon::Default);
             return;
         }
 
         let mut new_icon = CursorIcon::Default;
+        let mut from_client = false;
         let mut new_hover_view = None;
         let mut new_hover_btn = None;
 
@@ -1667,6 +1771,7 @@ impl GefachState {
                     new_icon = CursorIcon::Default;
                 }
                 SsdPart::Client => {
+                    from_client = true;
                     // Focus-follows-mouse if enabled
                     if self.rc.focus_follow_mouse && self.active_view_id != Some(vid) {
                         self.focus_view(Some(vid));
@@ -1676,9 +1781,15 @@ impl GefachState {
                     }
                 }
             }
+        } else if self.surface_under_with_hit(cursor, None).is_some() {
+            from_client = true;
         }
 
-        let mut redraw = self.cursor_icon != new_icon;
+        let mut redraw = if from_client {
+            self.cursor_from_client != from_client
+        } else {
+            self.cursor_from_client || self.cursor_icon != new_icon
+        };
         if let Some(prev_vid) = self.last_hover_view {
             if prev_vid != new_hover_view.unwrap_or(0) {
                 if let Some(idx) = self.view_index_by_id(prev_vid) {
@@ -1699,10 +1810,30 @@ impl GefachState {
             }
         }
         self.last_hover_view = new_hover_view;
-        self.cursor_icon = new_icon;
+        if from_client {
+            self.cursor_from_client = true;
+        } else {
+            self.assign_compositor_cursor(new_icon);
+        }
         if redraw {
             self.mark_all_outputs_dirty();
         }
+    }
+
+    /// A client cursor request arrived. Redraw when that request is what the pointer shows.
+    pub fn note_client_cursor(&mut self) {
+        if self.cursor_from_client
+            && self.interactive_move.is_none()
+            && self.interactive_resize.is_none()
+            && self.open_menu.is_none()
+        {
+            self.mark_all_outputs_dirty();
+        }
+    }
+
+    fn assign_compositor_cursor(&mut self, icon: CursorIcon) {
+        self.cursor_from_client = false;
+        self.cursor_icon = icon;
     }
 
     pub fn finish_interactive_grab(&mut self) {
@@ -1711,11 +1842,11 @@ impl GefachState {
                 self.snap_view_to_edge(mv.view_id, edge);
             }
             self.snap_preview = None;
-            self.cursor_icon = CursorIcon::Default;
+            self.assign_compositor_cursor(CursorIcon::Default);
             self.mark_desktop_dirty();
         }
         if self.interactive_resize.take().is_some() {
-            self.cursor_icon = CursorIcon::Default;
+            self.assign_compositor_cursor(CursorIcon::Default);
             self.mark_desktop_dirty();
         }
     }
@@ -1797,6 +1928,7 @@ impl GefachState {
                 start_location: self.views[idx].location,
                 pending_snap: None,
             });
+            self.cursor_from_client = false;
             self.cursor_icon = CursorIcon::Grabbing;
         }
     }
@@ -2880,6 +3012,18 @@ impl GefachState {
     pub fn tick_timers(&mut self) -> bool {
         let mut redraw = self.workspaces.clear_expired_osd();
         redraw |= self.prune_dead_views();
+        let mut any_layer_pruned = false;
+        for out in &mut self.outputs {
+            if out.layer_map.prune_dead() {
+                any_layer_pruned = true;
+                out.layer_map.arrange(out.logical_geometry().size);
+            }
+        }
+        if any_layer_pruned {
+            self.sync_keyboard_focus();
+            self.refresh_outputs_and_notify();
+            redraw = true;
+        }
         if self.rc.hide_cursor
             && !self.cursor_hidden
             && self.cursor_last_activity.elapsed()
