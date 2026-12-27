@@ -3584,4 +3584,87 @@ fn labwc_protocol_globals_are_advertised() {
     }
     assert!(!got.iter().any(|name| name == "wp_linux_drm_syncobj_manager_v1"));
     assert!(!got.iter().any(|name| name == "wp_drm_lease_device_v1"));
+    assert!(!got.iter().any(|name| name == "xwayland_shell_v1"));
+    assert!(!got.iter().any(|name| name == "zwp_xwayland_keyboard_grab_manager_v1"));
+}
+
+#[test]
+fn xwayland_shell_is_visible_only_to_its_client() {
+    use std::os::unix::net::UnixStream;
+    use std::sync::{Arc, Mutex};
+
+    use wayland_client::protocol::wl_registry;
+    use wayland_client::{Connection, Dispatch, QueueHandle};
+    use wayland_server::Display;
+
+    use gefach::state::{GefachClientState, GefachState};
+
+    struct Names(Arc<Mutex<Vec<String>>>);
+
+    impl Dispatch<wl_registry::WlRegistry, ()> for Names {
+        fn event(
+            state: &mut Self,
+            _: &wl_registry::WlRegistry,
+            event: wl_registry::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let wl_registry::Event::Global {
+                interface,
+                ..
+            } = event
+            {
+                state.0.lock().unwrap().push(interface);
+            }
+        }
+    }
+
+    fn seen(
+        display: &mut Display<GefachState>,
+        state: &mut GefachState,
+        client: GefachClientState,
+    ) -> Vec<String> {
+        let (server_sock, client_sock) = UnixStream::pair().unwrap();
+        display.handle().insert_client(server_sock, Arc::new(client)).unwrap();
+        let conn = Connection::from_socket(client_sock).unwrap();
+        let mut eq = conn.new_event_queue::<Names>();
+        let qh = eq.handle();
+        let names = Arc::new(Mutex::new(Vec::new()));
+        let _reg = conn.display().get_registry(&qh, ());
+        let mut cdata = Names(names.clone());
+        for _ in 0..4 {
+            conn.flush().unwrap();
+            display.dispatch_clients(state).unwrap();
+            display.flush_clients().unwrap();
+            eq.dispatch_pending(&mut cdata).unwrap();
+            if let Some(guard) = eq.prepare_read() {
+                let _ = guard.read();
+            }
+            eq.dispatch_pending(&mut cdata).unwrap();
+        }
+        names.lock().unwrap().clone()
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut display: Display<GefachState> = Display::new().unwrap();
+    let dh = display.handle();
+    let mut state = GefachState::new(dh, "xwl".into(), None, Some(tmp.path().to_path_buf()), false);
+    let xwl = seen(&mut display, &mut state, GefachClientState::xwayland());
+    assert!(xwl.iter().any(|name| name == "xwayland_shell_v1"));
+    assert!(xwl.iter().any(|name| name == "zwp_xwayland_keyboard_grab_manager_v1"));
+
+    let off_dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        off_dir.path().join("rc.xml"),
+        "<openbox_config><core><xwayland>no</xwayland></core></openbox_config>",
+    )
+    .unwrap();
+    let mut off_display: Display<GefachState> = Display::new().unwrap();
+    let off_dh = off_display.handle();
+    let mut off =
+        GefachState::new(off_dh, "xwl-off".into(), None, Some(off_dir.path().to_path_buf()), false);
+    let hidden = seen(&mut off_display, &mut off, GefachClientState::xwayland());
+    assert!(!hidden.iter().any(|name| name == "xwayland_shell_v1"));
+    assert!(!hidden.iter().any(|name| name == "zwp_xwayland_keyboard_grab_manager_v1"));
 }

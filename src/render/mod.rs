@@ -45,7 +45,7 @@ pub enum RenderItem {
     },
 }
 
-fn push_surface_tree(
+pub(crate) fn push_surface_tree(
     items: &mut Vec<RenderItem>,
     surface: &WlSurface,
     origin: Point<i32, Logical>,
@@ -99,6 +99,7 @@ pub fn collect_output_render_items(
     show_cursor: bool,
 ) -> Vec<RenderItem> {
     crate::protocols::shell::publish_desktop(state);
+    crate::xwayland::sync_views(state);
     let mut items = Vec::new();
     let Some(out_idx) = state.outputs.iter().position(|o| o.name == output_name) else {
         return items;
@@ -207,6 +208,9 @@ pub fn collect_output_render_items(
 
     // 6. Top layer-shell surfaces (e.g. Waybar)
     push_layers(&mut items, Layer::Top);
+
+    // Override-redirect X windows (menus, tooltips) sit above panels.
+    crate::xwayland::push_unmanaged(&mut items, state, out_loc);
 
     // 7. Snap preview overlay (above windows if configured)
     if state.rc.snap_overlay_on_top {

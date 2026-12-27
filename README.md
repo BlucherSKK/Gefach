@@ -61,6 +61,7 @@ Gefach is inspired by **Openbox** — lightweight, fast, and configured with cle
     "on-click": "printf 'next\\n' | socat - UNIX-CONNECT:$GEFACH_LAYOUT_SOCKET"
   }
   ```
+- **Xwayland.** Gefach starts the `Xwayland` process and is its window manager. `<core><xwayland>yes|lazy|no</xwayland>` chooses when it runs (`yes` by default, same as `always`). `lazy` binds the X socket and starts the server when the first X client connects. Managed X windows are ordinary views with server-side decorations. Keyboard focus, the clipboard, the primary selection, and override-redirect windows (menus, tooltips, docks) are handled with the rest of the desktop.
 - **Multi-monitor DRM/KMS, Winit & Headless backends**, server-side decorations, window snapping/rules, Openbox-compatible menus, `gefnag` notification/prompt tool, and `zwlr_output_manager_v1` / `zwlr_screencopy_manager_v1` / `zwlr_layer_shell_v1`.
 
 ## Running Gefach

@@ -80,17 +80,31 @@ pub struct SandboxMeta {
 #[derive(Default)]
 pub struct GefachClientState {
     pub security: std::sync::Mutex<Option<SandboxMeta>>,
+    xwayland: bool,
 }
 
 impl GefachClientState {
     pub fn sandboxed(meta: SandboxMeta) -> Self {
         Self {
             security: std::sync::Mutex::new(Some(meta)),
+            xwayland: false,
+        }
+    }
+
+    /// The Wayland client inserted for the `Xwayland` process.
+    pub fn xwayland() -> Self {
+        Self {
+            security: std::sync::Mutex::new(None),
+            xwayland: true,
         }
     }
 
     pub fn is_sandboxed(&self) -> bool {
         self.security.lock().ok().is_some_and(|g| g.is_some())
+    }
+
+    pub fn is_xwayland(&self) -> bool {
+        self.xwayland
     }
 }
 
@@ -107,6 +121,11 @@ impl ClientData for GefachClientState {
 /// Privileged globals stay hidden from a client that carries a security context.
 pub fn client_is_sandboxed(client: &wayland_server::Client) -> bool {
     client.get_data::<GefachClientState>().is_some_and(GefachClientState::is_sandboxed)
+}
+
+/// `xwayland_shell_v1` and the keyboard grab are visible only to this client.
+pub fn client_is_xwayland(client: &wayland_server::Client) -> bool {
+    client.get_data::<GefachClientState>().is_some_and(GefachClientState::is_xwayland)
 }
 
 #[derive(Debug, Clone)]
@@ -228,6 +247,7 @@ pub struct GefachState {
     pub screencopy: ScreencopyState,
     pub image_copy: ImageCopyCaptureState,
     pub labwc: LabwcExt,
+    pub xwayland: crate::xwayland::XwaylandState,
 
     pub clock_start: Instant,
 }
@@ -275,6 +295,7 @@ impl GefachState {
         let screencopy = ScreencopyState::new(&display_handle);
         let image_copy = ImageCopyCaptureState::new(&display_handle);
         let labwc = LabwcExt::new(&display_handle);
+        let xwayland = crate::xwayland::XwaylandState::new(&display_handle, rc.xwayland);
 
         Self {
             display_handle,
@@ -337,11 +358,13 @@ impl GefachState {
             screencopy,
             image_copy,
             labwc,
+            xwayland,
             clock_start: Instant::now(),
         }
     }
 
     pub fn on_surface_commit(&mut self, surface: &WlSurface) {
+        crate::xwayland::on_commit(self, surface);
         let scale = self.primary_output_index().map(|i| self.outputs[i].scale).unwrap_or(1.0);
         SurfaceData::set_preferred_scale(surface, scale);
 
@@ -646,6 +669,7 @@ impl GefachState {
             }
         }
         self.views.push(view);
+        crate::xwayland::finish_pending_view(self);
         self.place_view_if_needed(id);
         announce_foreign_toplevel(self, id);
         self.focus_view(Some(id));
@@ -806,10 +830,26 @@ impl GefachState {
 
         let focus_client = focus_surface.as_ref().and_then(|surface| surface.client());
         self.seat.keyboard.set_focus(focus_surface.clone(), next_serial());
+        crate::xwayland::note_keyboard_focus(self);
         let primary = self.rc.primary_selection;
         let dh = self.display_handle.clone();
         self.data_device_state.on_keyboard_focus(&dh, focus_client.as_ref(), primary);
         crate::protocols::input_ext::ime_surface_focus(self, focus_surface);
+        crate::xwayland::sync_views(self);
+    }
+
+    /// Ask the client to close. An X11 window gets `WM_DELETE_WINDOW`, or `KillClient` when
+    /// `kill` is set. A Wayland toplevel gets `xdg_toplevel.close`.
+    pub fn request_close(&mut self, id: u64, kill: bool) {
+        let window = self.view_index_by_id(id).and_then(|idx| self.views[idx].x11_window);
+        if let Some(idx) = self.view_index_by_id(id) {
+            if window.is_none() || !kill {
+                self.views[idx].toplevel.send_close();
+            }
+        }
+        if let Some(window) = window {
+            crate::xwayland::close_x11(self, window, kill);
+        }
     }
 
     /// A modal child of `id` takes keyboard focus while it is mapped.
@@ -1013,6 +1053,7 @@ impl GefachState {
         });
         let focus_client = focus_surface.as_ref().and_then(|surface| surface.client());
         self.seat.keyboard.set_focus(focus_surface.clone(), next_serial());
+        crate::xwayland::note_keyboard_focus(self);
         let primary = self.rc.primary_selection;
         let dh = self.display_handle.clone();
         self.data_device_state.on_keyboard_focus(&dh, focus_client.as_ref(), primary);
@@ -1213,7 +1254,24 @@ impl GefachState {
             let out_state = &self.outputs[oi];
             let out_loc = out_state.position;
             let local_pt = Point::from((pt.x - out_loc.x as f64, pt.y - out_loc.y as f64));
-            for layer in [Layer::Overlay, Layer::Top] {
+            for layer in [Layer::Overlay] {
+                if let Some((ls, geo)) = out_state.layer_map.layer_under(layer, local_pt) {
+                    let surf_pt =
+                        Point::from((local_pt.x - geo.loc.x as f64, local_pt.y - geo.loc.y as f64));
+                    if let Some((surf, offset)) = ls.surface_under(surf_pt) {
+                        return Some((surf, offset));
+                    }
+                }
+            }
+        }
+        if let Some(hit) = crate::xwayland::unmanaged_under(self, pt) {
+            return Some(hit);
+        }
+        if let Some(oi) = out_idx {
+            let out_state = &self.outputs[oi];
+            let out_loc = out_state.position;
+            let local_pt = Point::from((pt.x - out_loc.x as f64, pt.y - out_loc.y as f64));
+            for layer in [Layer::Top] {
                 if let Some((ls, geo)) = out_state.layer_map.layer_under(layer, local_pt) {
                     let surf_pt =
                         Point::from((local_pt.x - geo.loc.x as f64, local_pt.y - geo.loc.y as f64));
@@ -1435,6 +1493,7 @@ impl GefachState {
         }
         self.last_hover_view = new_hover_view;
         self.cursor_icon = new_icon;
+        crate::xwayland::sync_views(self);
     }
 
     pub fn finish_interactive_grab(&mut self) {
@@ -1448,6 +1507,7 @@ impl GefachState {
         if self.interactive_resize.take().is_some() {
             self.cursor_icon = CursorIcon::Default;
         }
+        crate::xwayland::sync_views(self);
     }
 
     /// Position the toplevel attached to the running drag and start moving it.
@@ -1787,16 +1847,12 @@ impl GefachState {
             }
             Action::Close => {
                 if let Some(id) = vid {
-                    if let Some(v) = self.views.iter().find(|v| v.id == id) {
-                        v.toplevel.send_close();
-                    }
+                    self.request_close(id, false);
                 }
             }
             Action::Kill => {
                 if let Some(id) = vid {
-                    if let Some(v) = self.views.iter().find(|v| v.id == id) {
-                        v.toplevel.send_close();
-                    }
+                    self.request_close(id, true);
                 }
             }
             Action::Focus => {

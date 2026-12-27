@@ -82,6 +82,7 @@ fn register_labwc_runtime<T: 'static>(
             })
             .map_err(|e| anyhow::anyhow!("sandbox channel: {e}"))?;
     }
+    gefach::xwayland::register(handle, state, state_of)?;
     Ok(())
 }
 

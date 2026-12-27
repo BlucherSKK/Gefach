@@ -468,9 +468,7 @@ impl Dispatch<ZwlrForeignToplevelHandleV1, u64> for GefachState {
                 ..
             } => state.activate_view(id),
             zwlr_foreign_toplevel_handle_v1::Request::Close => {
-                if let Some(idx) = state.view_index_by_id(id) {
-                    state.views[idx].toplevel.send_close();
-                }
+                state.request_close(id, false);
             }
             zwlr_foreign_toplevel_handle_v1::Request::SetFullscreen {
                 ..

@@ -347,6 +347,28 @@ impl Default for FontConfig {
     }
 }
 
+/// When the `Xwayland` process runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum XwaylandMode {
+    /// Spawn `Xwayland` during startup and keep the XWM connection open.
+    #[default]
+    Always,
+    /// Bind the X socket now and spawn `Xwayland` when a client connects.
+    Lazy,
+    /// Do not listen, and do not advertise `xwayland_shell_v1`.
+    Off,
+}
+
+impl XwaylandMode {
+    pub fn parse(text: &str) -> Self {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "lazy" => Self::Lazy,
+            "no" | "false" | "off" | "0" | "disabled" | "never" => Self::Off,
+            _ => Self::Always,
+        }
+    }
+}
+
 /// How window titlebars are handled.
 ///
 /// `None` draws nothing and still tells the client to use server decorations,
@@ -384,6 +406,8 @@ pub struct RcXml {
     pub auto_enable_outputs: bool,
     pub reuse_output_mode: bool,
     pub primary_selection: bool,
+    /// `yes` keeps `Xwayland` running, `lazy` starts it on the first X client, `no` disables it.
+    pub xwayland: XwaylandMode,
 
     // placement
     pub placement_policy: PlacementPolicy,
@@ -489,6 +513,7 @@ impl Default for RcXml {
             auto_enable_outputs: true,
             reuse_output_mode: false,
             primary_selection: true,
+            xwayland: XwaylandMode::Always,
 
             placement_policy: PlacementPolicy::Cascade,
             cascade_offset_x: 40,
@@ -654,6 +679,7 @@ impl RcXml {
                 "autoEnableOutputs" => self.auto_enable_outputs = parse_bool(text, true),
                 "reuseOutputMode" => self.reuse_output_mode = parse_bool(text, false),
                 "primarySelection" => self.primary_selection = parse_bool(text, true),
+                "xwayland" => self.xwayland = XwaylandMode::parse(text),
                 _ => {}
             }
         }

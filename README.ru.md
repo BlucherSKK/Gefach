@@ -61,6 +61,7 @@ Gefach вдохновлялся **Openbox** — лёгкий, быстрый и 
     "on-click": "printf 'next\\n' | socat - UNIX-CONNECT:$GEFACH_LAYOUT_SOCKET"
   }
   ```
+- **Xwayland.** Gefach запускает процесс `Xwayland` и работает как его оконный менеджер. `<core><xwayland>yes|lazy|no</xwayland>` задаёт, когда он работает (по умолчанию `yes`, то же самое, что `always`). `lazy` заранее занимает X-сокет и стартует сервер, когда подключается первый X-клиент. Обычные X-окна становятся View с серверными рамками. Фокус клавиатуры, буфер обмена, первичное выделение и override-redirect окна (меню, подсказки, панели) живут вместе с остальным рабочим столом.
 - **Бэкенды DRM/KMS, Winit и Headless**, серверные рамки (SSD), прилипание и правила окон, меню в стиле Openbox, утилита уведомлений `gefnag` и протоколы `zwlr_output_manager_v1` / `zwlr_screencopy_manager_v1` / `zwlr_layer_shell_v1`.
 
 ## Запуск Gefach

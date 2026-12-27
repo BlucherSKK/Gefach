@@ -61,6 +61,7 @@ Gefach ist inspiriert von **Openbox** — schlank, schnell und über klares XML 
     "on-click": "printf 'next\\n' | socat - UNIX-CONNECT:$GEFACH_LAYOUT_SOCKET"
   }
   ```
+- **Xwayland.** Gefach startet den Prozess `Xwayland` und ist dessen Fenstermanager. `<core><xwayland>yes|lazy|no</xwayland>` legt fest, wann er läuft (Vorgabe `yes`, gleichbedeutend mit `always`). `lazy` bindet den X-Socket und startet den Server beim ersten X-Client. Normale X-Fenster werden Views mit serverseitiger Dekoration. Tastaturfokus, Zwischenablage, Primary-Selection und Override-Redirect-Fenster (Menüs, Tooltips, Leisten) gehören zum restlichen Desktop.
 - **DRM/KMS-, Winit- und Headless-Backends**, serverseitige Fensterdekoration (SSD), Snapping und Fensterregeln, Openbox-kompatible Menüs, Benachrichtigungstool `gefnag` sowie `zwlr_output_manager_v1` / `zwlr_screencopy_manager_v1` / `zwlr_layer_shell_v1`.
 
 ## Gefach starten

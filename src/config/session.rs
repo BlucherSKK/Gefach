@@ -151,6 +151,7 @@ pub fn sync_activation_environment() {
         "GEFACH_PID",
         "GEFACH_LAYOUT_SOCKET",
         "DISPLAY",
+        "XAUTHORITY",
         "XCURSOR_THEME",
         "XCURSOR_SIZE",
         "GTK_THEME",

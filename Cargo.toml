@@ -53,6 +53,7 @@ thiserror = "2"
 anyhow = "1"
 tempfile = "3"
 rustix = { version = "1", features = ["event", "fs", "mm", "process", "shm", "time"] }
+x11rb = { version = "0.14", features = ["xfixes"] }
 
 [dev-dependencies]
 tempfile = "3"

@@ -51,6 +51,8 @@ pub enum SurfaceRole {
     Cursor,
     /// `wl_data_device.start_drag` icon. The role stays for the lifetime of the surface.
     DragIcon,
+    /// `xwayland_shell_v1` surface owned by the Xwayland process.
+    Xwayland,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -499,6 +501,7 @@ impl Dispatch<WlSurface, SurfaceData> for GefachState {
                         pd.inner.lock().unwrap().subsurfaces.retain(|s| s != resource);
                     }
                 }
+                crate::xwayland::on_destroy(state, resource);
             }
             _ => {}
         }

@@ -33,3 +33,4 @@ pub mod types;
 pub mod view;
 pub mod wayland;
 pub mod workspace;
+pub mod xwayland;

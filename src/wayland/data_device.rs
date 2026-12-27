@@ -23,6 +23,8 @@
 use std::os::unix::io::AsFd;
 use std::sync::{Arc, Mutex};
 
+use crate::xwayland::X11Bridge;
+
 use wayland_server::WEnum;
 
 use wayland_protocols::ext::data_control::v1::server::{
@@ -122,6 +124,12 @@ pub enum ActiveSelection {
     WlrSource(ZwlrDataControlSourceV1, Arc<Mutex<Vec<String>>>),
     ExtSource(ExtDataControlSourceV1, Arc<Mutex<Vec<String>>>),
     PrimarySource(ZwpPrimarySelectionSourceV1, Arc<Mutex<Vec<String>>>),
+    /// Selection owned by an X11 client. `receive` asks the XWM to convert it.
+    X11 {
+        primary: bool,
+        mimes: Arc<Mutex<Vec<String>>>,
+        bridge: X11Bridge,
+    },
 }
 
 impl ActiveSelection {
@@ -130,12 +138,38 @@ impl ActiveSelection {
             Self::DataSource(_, m)
             | Self::WlrSource(_, m)
             | Self::ExtSource(_, m)
-            | Self::PrimarySource(_, m) => m,
+            | Self::PrimarySource(_, m)
+            | Self::X11 {
+                mimes: m,
+                ..
+            } => m,
         };
         m.lock().unwrap().clone()
     }
 
-    fn send(&self, mime: String, fd: std::os::unix::io::OwnedFd) {
+    pub(crate) fn x11(primary: bool, mimes: Vec<String>, bridge: X11Bridge) -> Self {
+        Self::X11 {
+            primary,
+            mimes: Arc::new(Mutex::new(mimes)),
+            bridge,
+        }
+    }
+
+    pub(crate) fn is_x11(&self) -> bool {
+        matches!(self, Self::X11 { .. })
+    }
+
+    /// Mime list to advertise on X11. An X11 selection is not copied back to X11.
+    pub(crate) fn export_mimes(&self) -> Option<Vec<String>> {
+        match self {
+            Self::X11 {
+                ..
+            } => None,
+            other => Some(other.mime_types()),
+        }
+    }
+
+    pub(crate) fn send(&self, mime: String, fd: std::os::unix::io::OwnedFd) {
         match self {
             Self::DataSource(s, _) if s.is_alive() => {
                 s.target(Some(mime.clone()));
@@ -144,6 +178,11 @@ impl ActiveSelection {
             Self::WlrSource(s, _) if s.is_alive() => s.send(mime, fd.as_fd()),
             Self::ExtSource(s, _) if s.is_alive() => s.send(mime, fd.as_fd()),
             Self::PrimarySource(s, _) if s.is_alive() => s.send(mime, fd.as_fd()),
+            Self::X11 {
+                bridge,
+                primary,
+                ..
+            } => bridge.transfer(*primary, mime, fd),
             _ => {}
         }
     }
@@ -154,6 +193,9 @@ impl ActiveSelection {
             Self::WlrSource(s, _) if s.is_alive() => s.cancelled(),
             Self::ExtSource(s, _) if s.is_alive() => s.cancelled(),
             Self::PrimarySource(s, _) if s.is_alive() => s.cancelled(),
+            Self::X11 {
+                ..
+            } => {}
             _ => {}
         }
     }
@@ -1079,6 +1121,7 @@ impl Dispatch<WlDataDevice, ()> for GefachState {
                 let focus = keyboard_focus_client(state);
                 let dh = state.display_handle.clone();
                 state.data_device_state.set_clipboard(&dh, next, focus.as_ref());
+                crate::xwayland::push_wayland_selection(state, false);
             }
             wl_data_device::Request::StartDrag {
                 source,
@@ -1334,6 +1377,7 @@ impl Dispatch<ZwpPrimarySelectionDeviceV1, ()> for GefachState {
             let dh = state.display_handle.clone();
             let enabled = state.rc.primary_selection;
             state.data_device_state.set_primary(&dh, next, focus.as_ref(), enabled);
+            crate::xwayland::push_wayland_selection(state, true);
         }
     }
 }
@@ -1454,6 +1498,7 @@ impl Dispatch<ZwlrDataControlDeviceV1, ()> for GefachState {
                 let focus = keyboard_focus_client(state);
                 let dh = state.display_handle.clone();
                 state.data_device_state.set_clipboard(&dh, next, focus.as_ref());
+                crate::xwayland::push_wayland_selection(state, false);
             }
             zwlr_data_control_device_v1::Request::SetPrimarySelection {
                 source,
@@ -1466,6 +1511,7 @@ impl Dispatch<ZwlrDataControlDeviceV1, ()> for GefachState {
                 let dh = state.display_handle.clone();
                 let enabled = state.rc.primary_selection;
                 state.data_device_state.set_primary(&dh, next, focus.as_ref(), enabled);
+                crate::xwayland::push_wayland_selection(state, true);
             }
             _ => {}
         }
@@ -1588,6 +1634,7 @@ impl Dispatch<ExtDataControlDeviceV1, ()> for GefachState {
                 let focus = keyboard_focus_client(state);
                 let dh = state.display_handle.clone();
                 state.data_device_state.set_clipboard(&dh, next, focus.as_ref());
+                crate::xwayland::push_wayland_selection(state, false);
             }
             ext_data_control_device_v1::Request::SetPrimarySelection {
                 source,
@@ -1600,6 +1647,7 @@ impl Dispatch<ExtDataControlDeviceV1, ()> for GefachState {
                 let dh = state.display_handle.clone();
                 let enabled = state.rc.primary_selection;
                 state.data_device_state.set_primary(&dh, next, focus.as_ref(), enabled);
+                crate::xwayland::push_wayland_selection(state, true);
             }
             _ => {}
         }

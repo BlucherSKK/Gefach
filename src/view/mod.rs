@@ -75,6 +75,8 @@ pub struct View {
     /// Icon supplied by `xdg_toplevel_icon_v1`: theme name, or RGBA pixels.
     pub client_icon_name: Option<String>,
     pub client_icon_rgba: Option<(u32, u32, Vec<u8>)>,
+    /// X11 window id when this view was created for an `Xwayland` client.
+    pub x11_window: Option<u32>,
 
     // Cached rendered SSD
     pub cached_ssd: Option<CachedSsd>,
@@ -107,6 +109,7 @@ impl View {
             modal: false,
             client_icon_name: None,
             client_icon_rgba: None,
+            x11_window: None,
             cached_ssd: None,
             ssd_dirty: true,
             last_ssd_key: None,
