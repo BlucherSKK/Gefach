@@ -210,7 +210,7 @@ Farbe: `#rgb`, `#rrggbb`, `#rrggbbaa`, `transparent` oder ein CSS-Farbname wie `
 
 ```xml
 <windowSwitcher preview="yes" outlines="yes" unshade="yes" order="focus">
-  <osd show="yes" style="classic" output="all" />
+  <osd show="yes" style="classic" output="all" fontSize="18" />
 </windowSwitcher>
 ```
 
@@ -223,6 +223,7 @@ Farbe: `#rgb`, `#rrggbb`, `#rrggbbaa`, `transparent` oder ein CSS-Farbname wie `
 | `show` | `yes` | `yes`, `no` |
 | `osd style` | `classic` | `classic`, `thumbnail` |
 | `osd output` | `all` | `all`, `cursor`, `focused`, `primary` oder ein Output-Name |
+| `osd fontSize` | OSD-Schrift | Zahl ≥ 6, Größe in Pixeln |
 
 `preview="yes"` hebt das markierte Fenster an, holt es aus dem minimierten Zustand und gibt ihm den Tastaturfokus, solange der Zyklus offen ist. Abbrechen stellt Fokus, Stapelreihenfolge, Shade und Minimize wieder her. `preview="no"` bewegt nur die Markierung im OSD.
 
@@ -234,7 +235,11 @@ Farbe: `#rgb`, `#rrggbb`, `#rrggbbaa`, `transparent` oder ein CSS-Farbname wie `
 
 `show="no"` auf `<windowSwitcher>` oder auf `<osd>` blendet das OSD aus. Der Zyklus läuft weiter.
 
-`style="classic"` ist eine senkrechte Liste der Titel. Links in der Zeile steht das Anwendungssymbol. Der Name ist die App-Id des Fensters und wird im Symbolthema aus `<theme><icon>` gesucht. Fehlt das Symbol, gilt `<fallbackAppIcon>` (Vorgabe `gefach`). Fehlt auch das, bleibt die Zeile ohne Symbol. `style="thumbnail"` ist ein Gitter mit höchstens vier Spalten. Jede Zelle zeigt die Fensterfläche, eingepasst in ein Feld von 160×96, und darunter den Titel. `style` wird nur aus `<osd>` gelesen. Jeder Wert außer `thumbnail` ist `classic`. Jeder `order` außer `age` ist `focus`.
+`style="classic"` ist eine senkrechte Liste der Titel. Links in der Zeile steht das Anwendungssymbol. Der Name kommt vom Fenstersymbol, von der App-Id und vom Feld `Icon=` der `.desktop`-Datei. Gesucht wird in `<theme><icon>`. Ohne Thema gilt das GTK-Symbolthema, danach hicolor. `org.mozilla.firefox` sucht auch `firefox`. Ein leeres Client-Bild belegt den Symbolplatz nicht. Fehlt das Symbol, gilt `<fallbackAppIcon>` (Vorgabe `gefach`). Fehlt auch das, bleibt die Zeile ohne Symbol. Der Abstand zwischen Symbol und Titel ist die halbe Symbolgröße. Die Symbolgröße ist die Zeilenhöhe der OSD-Schrift.
+
+`fontSize` auf `<osd>` oder auf `<windowSwitcher>` setzt diese Schrift in Pixeln und gilt vor einem allgemeinen `<font>` und vor `<font place="osd">`. Ein Kind `<fontSize>` gilt ebenfalls. Ohne `fontSize` bleibt die OSD-Schriftgröße plus 2.
+
+`style="thumbnail"` ist ein Gitter mit höchstens vier Spalten. Jede Zelle zeigt die Fensterfläche, eingepasst in ein Feld von 160×96, und darunter den Titel. `style` wird nur aus `<osd>` gelesen. Jeder Wert außer `thumbnail` ist `classic`. Jeder `order` außer `age` ist `focus`.
 
 `output` wählt die Monitore, auf denen das OSD erscheint:
 

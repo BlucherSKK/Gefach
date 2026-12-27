@@ -489,6 +489,8 @@ pub struct RcXml {
     pub switcher_osd_show: bool,
     pub switcher_osd_style: WindowSwitcherOsdStyle,
     pub switcher_output_filter: WindowSwitcherOutputFilter,
+    /// Pixel size of the window-switcher OSD. `None` keeps `font_osd` plus the usual two pixels.
+    pub switcher_osd_font_size: Option<f32>,
 
     // libinput & window rules
     pub libinput_categories: Vec<LibinputCategory>,
@@ -592,6 +594,7 @@ impl Default for RcXml {
             switcher_osd_show: true,
             switcher_osd_style: WindowSwitcherOsdStyle::Classic,
             switcher_output_filter: WindowSwitcherOutputFilter::All,
+            switcher_osd_font_size: None,
 
             libinput_categories: Vec::new(),
             window_rules: Vec::new(),
@@ -603,6 +606,11 @@ impl Default for RcXml {
 }
 
 impl RcXml {
+    /// Pixel size of the window-switcher OSD text and of the icon tied to that text.
+    pub fn switcher_osd_font_px(&self) -> f32 {
+        self.switcher_osd_font_size.unwrap_or(self.font_osd.size + 2.0).max(6.0)
+    }
+
     /// Load and parse `rc.xml` from disk, returning defaults if missing or invalid.
     pub fn load_from_path(path: &Path) -> Self {
         let mut rc = Self::default();
@@ -1014,6 +1022,9 @@ impl RcXml {
     }
 
     fn parse_window_switcher(&mut self, node: Node) {
+        if let Some(sz) = node.attribute("fontSize").and_then(parse_osd_font_size) {
+            self.switcher_osd_font_size = Some(sz);
+        }
         if let Some(v) = node.attribute("preview") {
             self.switcher_preview = parse_bool(v, true);
         }
@@ -1061,7 +1072,15 @@ impl RcXml {
                 "output" if !text.is_empty() => {
                     self.switcher_output_filter = parse_switcher_output_filter(text);
                 }
+                "fontsize" if !text.is_empty() => {
+                    if let Some(sz) = parse_osd_font_size(text) {
+                        self.switcher_osd_font_size = Some(sz);
+                    }
+                }
                 "osd" => {
+                    if let Some(sz) = c.attribute("fontSize").and_then(parse_osd_font_size) {
+                        self.switcher_osd_font_size = Some(sz);
+                    }
                     if let Some(show) = c.attribute("show") {
                         self.switcher_osd_show = parse_bool(show, true);
                     }
@@ -1094,6 +1113,11 @@ impl RcXml {
                             }
                             "output" => {
                                 self.switcher_output_filter = parse_switcher_output_filter(otext);
+                            }
+                            "fontsize" => {
+                                if let Some(sz) = parse_osd_font_size(otext) {
+                                    self.switcher_osd_font_size = Some(sz);
+                                }
                             }
                             _ => {}
                         }
@@ -1441,6 +1465,11 @@ impl RcXml {
             });
         }
     }
+}
+
+fn parse_osd_font_size(raw: &str) -> Option<f32> {
+    let size: f32 = raw.trim().parse().ok()?;
+    (size >= 6.0).then_some(size)
 }
 
 fn parse_switcher_output_filter(raw: &str) -> WindowSwitcherOutputFilter {

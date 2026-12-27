@@ -210,7 +210,7 @@ Color values are `#rgb`, `#rrggbb`, `#rrggbbaa`, `transparent`, or a CSS color n
 
 ```xml
 <windowSwitcher preview="yes" outlines="yes" unshade="yes" order="focus">
-  <osd show="yes" style="classic" output="all" />
+  <osd show="yes" style="classic" output="all" fontSize="18" />
 </windowSwitcher>
 ```
 
@@ -223,6 +223,7 @@ Color values are `#rgb`, `#rrggbb`, `#rrggbbaa`, `transparent`, or a CSS color n
 | `show` | `yes` | `yes`, `no` |
 | `osd style` | `classic` | `classic`, `thumbnail` |
 | `osd output` | `all` | `all`, `cursor`, `focused`, `primary`, or an output name |
+| `osd fontSize` | the OSD font | number ≥ 6, size in pixels |
 
 `preview="yes"` raises the highlighted window, unminimizes it, and gives it keyboard focus while the cycle is open. Releasing the cycle without choosing restores focus, stacking, shade, and minimize. `preview="no"` only moves the highlight in the OSD.
 
@@ -234,7 +235,11 @@ Color values are `#rgb`, `#rrggbb`, `#rrggbbaa`, `transparent`, or a CSS color n
 
 `show="no"`, on `<windowSwitcher>` or on `<osd>`, hides the OSD. The cycle still runs.
 
-`style="classic"` is a vertical list of window titles. Each row draws the application icon on the left. The name is the window's app id, looked up in the icon theme from `<theme><icon>`. A missing icon uses `<fallbackAppIcon>` (default `gefach`). When that name is also missing, the row has no icon. `style="thumbnail"` is a grid of up to four columns. Each cell shows the window's surface, scaled into a 160×96 well, with the title underneath. `style` is read only from `<osd>`. Any value other than `thumbnail` is `classic`. Any `order` other than `age` is `focus`.
+`style="classic"` is a vertical list of window titles. Each row draws the application icon on the left. The name comes from the window icon, the app id, and the `Icon=` field of the `.desktop` file. It is looked up in `<theme><icon>`. With no theme set, the GTK icon theme is used, then hicolor. `org.mozilla.firefox` also tries `firefox`. A blank client image does not take the icon slot. A missing icon uses `<fallbackAppIcon>` (default `gefach`). When that name is also missing, the row has no icon. The gap between the icon and the title is half the icon size. The icon size is the line height of the OSD font.
+
+`fontSize` on `<osd>` or on `<windowSwitcher>` sets that font in pixels and wins over a plain `<font>` and over `<font place="osd">`. A child `<fontSize>` element is also accepted. Without `fontSize`, the OSD font size plus 2 is used.
+
+`style="thumbnail"` is a grid of up to four columns. Each cell shows the window's surface, scaled into a 160×96 well, with the title underneath. `style` is read only from `<osd>`. Any value other than `thumbnail` is `classic`. Any `order` other than `age` is `focus`.
 
 `output` chooses which monitors draw the OSD:
 

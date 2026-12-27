@@ -32,8 +32,15 @@ pub struct CycleEntry {
 }
 
 /// Pixel size of the icon drawn at the left of a classic switcher row.
+///
+/// The icon is the line height of the OSD font, so `fontSize` scales the icon with the text.
 pub fn classic_icon_px(font: &FontRenderer, font_size: f32) -> u32 {
-    (font.line_height(font_size).ceil() as u32).clamp(16, 64)
+    (font.line_height(font_size).round() as u32).clamp(8, 256)
+}
+
+/// Space between the icon and the title. At most half the icon.
+pub fn classic_icon_gap(icon_px: i32) -> i32 {
+    (icon_px / 2).max(0)
 }
 
 /// Window state to put back when the highlight moves or the switcher is cancelled.
@@ -164,8 +171,9 @@ impl CycleState {
             .map(|icon| icon.width() as i32)
             .max()
             .unwrap_or(0);
+        let icon_px = classic_icon_px(font, font_size) as i32;
         let icon_gap = if icon_slot > 0 {
-            6
+            classic_icon_gap(icon_px)
         } else {
             0
         };
@@ -210,9 +218,12 @@ impl CycleState {
                     None,
                 );
             }
-            let text_x = (bw + pad + icon_slot + icon_gap + item_px) as f32;
-            let text_w =
-                (inner_w - (icon_slot + icon_gap + item_px) as f32 - item_px as f32).max(10.0);
+            let text_x = if icon_slot > 0 {
+                (bw + pad + icon_slot + icon_gap) as f32
+            } else {
+                (bw + pad + item_px) as f32
+            };
+            let text_w = (inner_w - (text_x - (bw + pad) as f32) - item_px as f32).max(10.0);
             font.draw_text(
                 &mut pixmap,
                 &entry.label,
@@ -317,5 +328,17 @@ impl CycleState {
 
         let buf = PixelBuffer::from_pixmap(pixmap);
         self.osd_buffer = Some((buf, Size::from((w as i32, h as i32))));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::classic_icon_gap;
+
+    #[test]
+    fn icon_title_gap_is_at_most_half_the_icon() {
+        assert_eq!(classic_icon_gap(30), 15);
+        assert_eq!(classic_icon_gap(31), 15);
+        assert_eq!(classic_icon_gap(0), 0);
     }
 }

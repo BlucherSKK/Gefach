@@ -253,7 +253,7 @@ impl ToplevelHandle {
         &self,
         pt: Point<f64, Logical>,
     ) -> Option<(WlSurface, Point<f64, Logical>)> {
-        let wl = self.wl_surface();
+        let wl = self.try_wl_surface()?;
         surface_hit_test(&wl, pt)
     }
 

@@ -429,7 +429,7 @@ fn handle_keyboard(state: &mut GefachState, keycode: u32, key_state: KeyState, t
         return;
     }
     if let Some(fwd) = step_cycle {
-        let font_sz = state.rc.font_osd.size + 2.0;
+        let font_sz = state.rc.switcher_osd_font_px();
         let theme = state.theme.clone();
         let font = state.font.clone();
         if let Some(ref mut c) = state.cycle {
@@ -850,6 +850,7 @@ fn handle_pointer_axis(
     };
     chord.on_pointer_activity();
     state.mod_chord_dirty = chord.dirty;
+    state.sync_pointer_focus();
 
     let mods = Modifiers::from_state(&state.seat.keyboard.modifier_state());
     let (target_vid, ctx) = if let Some((vid, part)) = state.view_under(state.cursor_pos) {

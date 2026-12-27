@@ -1016,16 +1016,26 @@ impl GefachState {
             self.focused_layer_surface.clone()
         } else {
             self.focused_layer_surface = None;
-            self.active_view_id.and_then(|tid| {
-                let idx = self.view_index_by_id(tid)?;
-                self.views[idx].toplevel.try_wl_surface()
-            })
+            self.active_view_id.and_then(|tid| self.keyboard_target_for_view(tid))
         };
         if self.seat.keyboard.focused_surface() != desired.as_ref() {
             self.apply_keyboard_surface(desired);
         } else {
             crate::xwayland::note_keyboard_focus(self);
         }
+    }
+
+    /// Seat target for `id`. An X11 window with a live keyboard grab is the grab
+    /// surface; every other view is its toplevel.
+    fn keyboard_target_for_view(&self, id: u64) -> Option<WlSurface> {
+        let idx = self.view_index_by_id(id)?;
+        let view = &self.views[idx];
+        if view.x11_window.is_some() {
+            if let Some(grab) = crate::xwayland::keyboard_grab_surface(self) {
+                return Some(grab);
+            }
+        }
+        view.toplevel.try_wl_surface()
     }
 
     pub fn focus_layer_surface_on_demand(&mut self, surface: WlSurface) {
@@ -1080,6 +1090,7 @@ impl GefachState {
                 self.focused_layer_surface = None;
                 self.sync_keyboard_focus();
             }
+            self.sync_pointer_focus();
             return;
         }
         let prev = self.active_view_id;
@@ -1107,7 +1118,31 @@ impl GefachState {
             self.focused_layer_surface = None;
         }
         self.sync_keyboard_focus();
+        self.sync_pointer_focus();
         self.mark_desktop_dirty();
+    }
+
+    /// Send `wl_pointer.enter`/`leave` when the surface under a still cursor changed.
+    /// A raise or Alt-Tab does not move the pointer, so without this the wheel keeps
+    /// hitting the window that used to be on top.
+    pub fn sync_pointer_focus(&mut self) {
+        if self.session_locked
+            || self.interactive_move.is_some()
+            || self.interactive_resize.is_some()
+            || self.open_menu.is_some()
+            || self.data_device_state.drag_grabbing()
+            || self.seat.pointer.buttons_down > 0
+        {
+            return;
+        }
+        let under = self.surface_under(self.cursor_pos);
+        let next = under.as_ref().map(|(surface, _)| surface);
+        if self.seat.pointer.focused_surface() == next {
+            return;
+        }
+        let time = self.now_msec();
+        self.seat.pointer.motion(under, next_serial(), time);
+        self.seat.pointer.frame();
     }
 
     /// Ask the client to close. An X11 window gets `WM_DELETE_WINDOW`, or `KillClient` when
@@ -1215,24 +1250,27 @@ impl GefachState {
                     ))
                 })
                 .collect();
-        let font_sz = self.rc.font_osd.size + 2.0;
+        let font_sz = self.rc.switcher_osd_font_px();
         let icon_px = classic_icon_px(&self.font, font_sz);
         let theme_name = self.rc.icon_theme_name.clone();
         let fallback = self.rc.fallback_app_icon.clone();
         let mut entries = Vec::with_capacity(specs.len());
         for (id, label, app_id, client_name, client_rgba) in specs {
-            let named = client_name
-                .as_deref()
-                .filter(|name| !name.is_empty())
-                .and_then(|name| self.icons.icon_for_app(theme_name.as_deref(), name, "", icon_px));
+            let mut names = Vec::new();
+            if let Some(name) = client_name.as_deref().filter(|name| !name.is_empty()) {
+                names.push(name.to_string());
+            }
+            if !app_id.is_empty() {
+                names.push(app_id);
+            }
+            let named = self.icons.icon_for_names(theme_name.as_deref(), &names, icon_px);
             let painted = named.or_else(|| {
                 client_rgba.as_ref().and_then(|(w, h, bytes)| {
                     crate::icons::pixmap_from_premultiplied(*w, *h, bytes, icon_px)
                 })
             });
-            let icon = painted.or_else(|| {
-                self.icons.icon_for_app(theme_name.as_deref(), &app_id, &fallback, icon_px)
-            });
+            let icon = painted
+                .or_else(|| self.icons.icon_for_app(theme_name.as_deref(), "", &fallback, icon_px));
             entries.push(CycleEntry {
                 view_id: id,
                 label,
@@ -1283,6 +1321,7 @@ impl GefachState {
         };
         self.restore_switcher_baseline(&restore);
         let Some(id) = selected else {
+            self.sync_pointer_focus();
             return;
         };
         if unshade {
@@ -1294,6 +1333,7 @@ impl GefachState {
             }
         }
         if !preview {
+            self.sync_pointer_focus();
             return;
         }
         if let Some(view) = self.views.iter_mut().find(|v| v.id == id) {
@@ -1304,6 +1344,7 @@ impl GefachState {
         }
         self.raise_view(id);
         self.focus_for_switcher_preview(id);
+        self.sync_pointer_focus();
     }
 
     fn focus_for_switcher_preview(&mut self, id: u64) {
@@ -1339,6 +1380,7 @@ impl GefachState {
             // focus_view unminimizes its target. Put shade and minimize back.
             self.restore_switcher_baseline(&restore);
         }
+        self.sync_pointer_focus();
     }
 
     pub fn commit_switcher(&mut self) {
@@ -1384,6 +1426,7 @@ impl GefachState {
             }
         }
         self.mark_all_outputs_dirty();
+        self.sync_pointer_focus();
     }
 
     pub fn lower_view(&mut self, id: u64) {
@@ -1391,6 +1434,7 @@ impl GefachState {
             let v = self.views.remove(idx);
             self.views.insert(0, v);
             self.mark_all_outputs_dirty();
+            self.sync_pointer_focus();
         }
     }
 
@@ -2639,7 +2683,7 @@ impl GefachState {
             }
             Action::NextWindow | Action::PreviousWindow => {
                 let forward = matches!(action, Action::NextWindow);
-                let font_sz = self.rc.font_osd.size + 2.0;
+                let font_sz = self.rc.switcher_osd_font_px();
                 if self.cycle.is_some() {
                     let theme = self.theme.clone();
                     let font = self.font.clone();

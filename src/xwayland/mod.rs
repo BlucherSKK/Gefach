@@ -1031,6 +1031,11 @@ pub fn sync_views(state: &mut GefachState) {
     note_keyboard_focus(state);
 }
 
+/// Live `zwp_xwayland_keyboard_grab_v1` surface, if Xwayland still holds one.
+pub fn keyboard_grab_surface(state: &GefachState) -> Option<WlSurface> {
+    state.xwayland.grab.clone().filter(|surface| surface.is_alive())
+}
+
 pub fn note_keyboard_focus(state: &mut GefachState) {
     if state.focused_layer_surface.is_some() {
         if state.xwayland.focused_x.take().is_some() {
@@ -1044,15 +1049,17 @@ pub fn note_keyboard_focus(state: &mut GefachState) {
         }
         return;
     }
-    if let Some(grab) = state.xwayland.grab.clone() {
-        if grab.is_alive() {
-            state.seat.keyboard.set_focus(Some(grab), next_serial());
-            return;
-        }
-    }
     let want = state.active_view_id.and_then(|id| {
         state.views.iter().find(|view| view.id == id).and_then(|view| view.x11_window)
     });
+    // The grab receives keys only while an X11 window is focused. A Wayland
+    // window keeps the seat focus just applied, and Xwayland is told that no
+    // X11 window has focus so it stops forwarding keys to the previous client.
+    if want.is_some() {
+        if let Some(grab) = keyboard_grab_surface(state) {
+            state.seat.keyboard.set_focus(Some(grab), next_serial());
+        }
+    }
     let take_focus = want
         .is_some_and(|id| state.xwayland.windows.get(&id).is_some_and(|win| win.info.take_focus));
     if state.xwayland.focused_x != want {

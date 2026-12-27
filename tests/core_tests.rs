@@ -2213,6 +2213,16 @@ fn window_switcher_osd_config_parsing_and_output_filtering() {
     rc.merge_xml(r#"<gefach_config><windowSwitcher show="no" /></gefach_config>"#).unwrap();
     assert!(!rc.switcher_osd_show);
 
+    let mut rc = RcXml::default();
+    rc.merge_xml(
+        r#"<gefach_config><theme><font name="Iosevka" size="24" /></theme>
+           <windowSwitcher><osd fontSize="18" /></windowSwitcher></gefach_config>"#,
+    )
+    .unwrap();
+    assert_eq!(rc.switcher_osd_font_size, Some(18.0));
+    assert_eq!(rc.switcher_osd_font_px(), 18.0);
+    assert!((rc.font_osd.size - 24.0).abs() < 0.1);
+
     // 2. Multi-monitor render filtering
     let (_display, mut state, _tmp, ids) =
         make_headless_state_with_views(&[("app-a", "Window A", 0), ("app-b", "Window B", 0)]);
@@ -2588,6 +2598,11 @@ fn classic_osd_draws_app_icon_and_fallback() {
     state.icons.extra_bases.push(tmp.path().join("icons"));
     state.rc.icon_theme_name = Some("TestTheme".to_string());
     state.rc.fallback_app_icon = "gefach".to_string();
+    {
+        let missing = state.views.iter_mut().find(|v| v.app_id() == "no-such-app").unwrap();
+        missing.client_icon_name = Some("no-such-icon".to_string());
+        missing.client_icon_rgba = Some((2, 2, vec![0; 16]));
+    }
     state.rc.switcher_osd_style = gefach::config::rcxml::WindowSwitcherOsdStyle::Classic;
     state.focus_view(Some(_ids[0]));
     state.execute_action(&Action::NextWindow, None);
@@ -4442,4 +4457,683 @@ fn layer_shell_keyboard_interactivity_focus_and_restore() {
     );
     pump(&mut display, &mut state, &mut [(&conn_a, &mut eq_a, &mut a)]);
     assert_eq!(a.keys.last().copied(), Some((31, true)));
+}
+
+#[test]
+fn xwayland_grab_keeps_keys_on_a_wayland_window() {
+    use std::os::fd::AsFd;
+    use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
+
+    use wayland_client::protocol::{
+        wl_compositor, wl_keyboard, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface,
+    };
+    use wayland_client::{Connection, Dispatch, QueueHandle, WEnum};
+    use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+    use wayland_protocols::xwayland::keyboard_grab::zv1::client::{
+        zwp_xwayland_keyboard_grab_manager_v1::ZwpXwaylandKeyboardGrabManagerV1,
+        zwp_xwayland_keyboard_grab_v1::ZwpXwaylandKeyboardGrabV1,
+    };
+    use wayland_server::Display;
+
+    use gefach::input::{InputEvent, KeyState, handle_input_event};
+    use gefach::state::{GefachClientState, GefachState};
+
+    #[derive(Default)]
+    struct Client {
+        compositor: Option<wl_compositor::WlCompositor>,
+        shm: Option<wl_shm::WlShm>,
+        seat: Option<wl_seat::WlSeat>,
+        keyboard: Option<wl_keyboard::WlKeyboard>,
+        xdg_wm_base: Option<xdg_wm_base::XdgWmBase>,
+        grab_manager: Option<ZwpXwaylandKeyboardGrabManagerV1>,
+        keys: Vec<(u32, bool)>,
+    }
+
+    impl Dispatch<wl_registry::WlRegistry, ()> for Client {
+        fn event(
+            state: &mut Self,
+            reg: &wl_registry::WlRegistry,
+            ev: wl_registry::Event,
+            _: &(),
+            _: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            if let wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } = ev
+            {
+                match interface.as_str() {
+                    "wl_compositor" => {
+                        state.compositor = Some(reg.bind(name, version.min(6), qh, ()));
+                    }
+                    "wl_shm" => state.shm = Some(reg.bind(name, version.min(1), qh, ())),
+                    "wl_seat" => state.seat = Some(reg.bind(name, version.min(8), qh, ())),
+                    "xdg_wm_base" => {
+                        state.xdg_wm_base = Some(reg.bind(name, version.min(5), qh, ()));
+                    }
+                    "zwp_xwayland_keyboard_grab_manager_v1" => {
+                        state.grab_manager = Some(reg.bind(name, version.min(1), qh, ()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    impl Dispatch<wl_compositor::WlCompositor, ()> for Client {
+        fn event(
+            _: &mut Self,
+            _: &wl_compositor::WlCompositor,
+            _: wl_compositor::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<wl_surface::WlSurface, ()> for Client {
+        fn event(
+            _: &mut Self,
+            _: &wl_surface::WlSurface,
+            _: wl_surface::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<wl_shm::WlShm, ()> for Client {
+        fn event(
+            _: &mut Self,
+            _: &wl_shm::WlShm,
+            _: wl_shm::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<wl_shm_pool::WlShmPool, ()> for Client {
+        fn event(
+            _: &mut Self,
+            _: &wl_shm_pool::WlShmPool,
+            _: wl_shm_pool::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<wayland_client::protocol::wl_buffer::WlBuffer, ()> for Client {
+        fn event(
+            _: &mut Self,
+            _: &wayland_client::protocol::wl_buffer::WlBuffer,
+            _: wayland_client::protocol::wl_buffer::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<wl_keyboard::WlKeyboard, ()> for Client {
+        fn event(
+            state: &mut Self,
+            _: &wl_keyboard::WlKeyboard,
+            ev: wl_keyboard::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let wl_keyboard::Event::Key {
+                key,
+                state: WEnum::Value(st),
+                ..
+            } = ev
+            {
+                state.keys.push((key, st == wl_keyboard::KeyState::Pressed));
+            }
+        }
+    }
+    impl Dispatch<wl_seat::WlSeat, ()> for Client {
+        fn event(
+            state: &mut Self,
+            seat: &wl_seat::WlSeat,
+            ev: wl_seat::Event,
+            _: &(),
+            _: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            if let wl_seat::Event::Capabilities {
+                capabilities: WEnum::Value(caps),
+            } = ev
+            {
+                if caps.contains(wl_seat::Capability::Keyboard) && state.keyboard.is_none() {
+                    state.keyboard = Some(seat.get_keyboard(qh, ()));
+                }
+            }
+        }
+    }
+    impl Dispatch<xdg_wm_base::XdgWmBase, ()> for Client {
+        fn event(
+            _: &mut Self,
+            wm: &xdg_wm_base::XdgWmBase,
+            ev: xdg_wm_base::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let xdg_wm_base::Event::Ping {
+                serial,
+            } = ev
+            {
+                wm.pong(serial);
+            }
+        }
+    }
+    impl Dispatch<xdg_surface::XdgSurface, ()> for Client {
+        fn event(
+            _: &mut Self,
+            xs: &xdg_surface::XdgSurface,
+            ev: xdg_surface::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let xdg_surface::Event::Configure {
+                serial,
+            } = ev
+            {
+                xs.ack_configure(serial);
+            }
+        }
+    }
+    impl Dispatch<xdg_toplevel::XdgToplevel, ()> for Client {
+        fn event(
+            _: &mut Self,
+            _: &xdg_toplevel::XdgToplevel,
+            _: xdg_toplevel::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<ZwpXwaylandKeyboardGrabManagerV1, ()> for Client {
+        fn event(
+            _: &mut Self,
+            _: &ZwpXwaylandKeyboardGrabManagerV1,
+            _: wayland_protocols::xwayland::keyboard_grab::zv1::client::zwp_xwayland_keyboard_grab_manager_v1::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<ZwpXwaylandKeyboardGrabV1, ()> for Client {
+        fn event(
+            _: &mut Self,
+            _: &ZwpXwaylandKeyboardGrabV1,
+            _: wayland_protocols::xwayland::keyboard_grab::zv1::client::zwp_xwayland_keyboard_grab_v1::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    fn pump(
+        display: &mut Display<GefachState>,
+        state: &mut GefachState,
+        clients: &mut [(&Connection, &mut wayland_client::EventQueue<Client>, &mut Client)],
+    ) {
+        for _ in 0..4 {
+            for (conn, _, _) in clients.iter() {
+                let _ = conn.flush();
+            }
+            display.dispatch_clients(state).unwrap();
+            display.flush_clients().unwrap();
+            for (_, eq, data) in clients.iter_mut() {
+                eq.dispatch_pending(*data).unwrap();
+                if let Some(guard) = eq.prepare_read() {
+                    let _ = guard.read();
+                }
+                eq.dispatch_pending(*data).unwrap();
+            }
+        }
+    }
+
+    fn spawn(
+        display: &mut Display<GefachState>,
+        data: GefachClientState,
+    ) -> (Connection, wayland_client::EventQueue<Client>, Client) {
+        let (srv, cli) = UnixStream::pair().unwrap();
+        display.handle().insert_client(srv, Arc::new(data)).unwrap();
+        let conn = Connection::from_socket(cli).unwrap();
+        let eq = conn.new_event_queue::<Client>();
+        let _reg = conn.display().get_registry(&eq.handle(), ());
+        (conn, eq, Client::default())
+    }
+
+    fn tap(state: &mut GefachState, keycode: u32) {
+        handle_input_event(
+            state,
+            InputEvent::Keyboard {
+                keycode,
+                state: KeyState::Pressed,
+                time_msec: 1,
+            },
+        );
+        handle_input_event(
+            state,
+            InputEvent::Keyboard {
+                keycode,
+                state: KeyState::Released,
+                time_msec: 2,
+            },
+        );
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut display: Display<GefachState> = Display::new().unwrap();
+    let dh = display.handle();
+    let mut state =
+        GefachState::new(dh, "grab-kb".into(), None, Some(tmp.path().to_path_buf()), false);
+    let (conn_a, mut eq_a, mut wayland) = spawn(&mut display, GefachClientState::default());
+    let (conn_x, mut eq_x, mut xwayland) = spawn(&mut display, GefachClientState::xwayland());
+    pump(
+        &mut display,
+        &mut state,
+        &mut [(&conn_a, &mut eq_a, &mut wayland), (&conn_x, &mut eq_x, &mut xwayland)],
+    );
+
+    let qh_a = eq_a.handle();
+    let surf = wayland.compositor.as_ref().unwrap().create_surface(&qh_a, ());
+    let xs = wayland.xdg_wm_base.as_ref().unwrap().get_xdg_surface(&surf, &qh_a, ());
+    let _tl = xs.get_toplevel(&qh_a, ());
+    surf.commit();
+    pump(
+        &mut display,
+        &mut state,
+        &mut [(&conn_a, &mut eq_a, &mut wayland), (&conn_x, &mut eq_x, &mut xwayland)],
+    );
+    let shm = wayland.shm.as_ref().unwrap();
+    let file = tempfile::tempfile().unwrap();
+    file.set_len(200 * 150 * 4).unwrap();
+    let pool = shm.create_pool(file.as_fd(), 200 * 150 * 4, &qh_a, ());
+    let buf = pool.create_buffer(0, 200, 150, 800, wl_shm::Format::Argb8888, &qh_a, ());
+    pool.destroy();
+    surf.attach(Some(&buf), 0, 0);
+    surf.commit();
+    pump(
+        &mut display,
+        &mut state,
+        &mut [(&conn_a, &mut eq_a, &mut wayland), (&conn_x, &mut eq_x, &mut xwayland)],
+    );
+    let view = state.active_view_id.expect("wayland toplevel");
+
+    let qh_x = eq_x.handle();
+    let grab_surf = xwayland.compositor.as_ref().unwrap().create_surface(&qh_x, ());
+    let seat = xwayland.seat.as_ref().unwrap();
+    let _grab = xwayland.grab_manager.as_ref().unwrap().grab_keyboard(&grab_surf, seat, &qh_x, ());
+    pump(
+        &mut display,
+        &mut state,
+        &mut [(&conn_a, &mut eq_a, &mut wayland), (&conn_x, &mut eq_x, &mut xwayland)],
+    );
+
+    wayland.keys.clear();
+    xwayland.keys.clear();
+    tap(&mut state, 30);
+    pump(
+        &mut display,
+        &mut state,
+        &mut [(&conn_a, &mut eq_a, &mut wayland), (&conn_x, &mut eq_x, &mut xwayland)],
+    );
+    assert_eq!(wayland.keys, vec![(30, true), (30, false)], "wayland window keeps the keyboard");
+    assert!(xwayland.keys.is_empty(), "grab must not take keys from a wayland window");
+
+    let idx = state.view_index_by_id(view).unwrap();
+    state.views[idx].x11_window = Some(7);
+    state.sync_keyboard_focus();
+    wayland.keys.clear();
+    xwayland.keys.clear();
+    tap(&mut state, 31);
+    pump(
+        &mut display,
+        &mut state,
+        &mut [(&conn_a, &mut eq_a, &mut wayland), (&conn_x, &mut eq_x, &mut xwayland)],
+    );
+    assert!(wayland.keys.is_empty(), "x11 focus sends keys to the grab");
+    assert_eq!(xwayland.keys, vec![(31, true), (31, false)]);
+
+    let idx = state.view_index_by_id(view).unwrap();
+    state.views[idx].x11_window = None;
+    state.sync_keyboard_focus();
+    wayland.keys.clear();
+    xwayland.keys.clear();
+    tap(&mut state, 32);
+    pump(
+        &mut display,
+        &mut state,
+        &mut [(&conn_a, &mut eq_a, &mut wayland), (&conn_x, &mut eq_x, &mut xwayland)],
+    );
+    assert_eq!(wayland.keys, vec![(32, true), (32, false)]);
+    assert!(xwayland.keys.is_empty());
+}
+
+#[test]
+fn raise_retargets_wheel_without_moving_the_cursor() {
+    use std::os::fd::AsFd;
+    use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
+
+    use wayland_client::protocol::{
+        wl_buffer, wl_compositor, wl_pointer, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface,
+    };
+    use wayland_client::{Connection, Dispatch, QueueHandle, WEnum};
+    use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+    use wayland_server::Display;
+
+    use gefach::input::{AxisSource, InputEvent, handle_input_event};
+    use gefach::state::{GefachClientState, GefachState};
+    use gefach::types::Point;
+
+    #[derive(Default)]
+    struct Client {
+        compositor: Option<wl_compositor::WlCompositor>,
+        shm: Option<wl_shm::WlShm>,
+        seat: Option<wl_seat::WlSeat>,
+        pointer: Option<wl_pointer::WlPointer>,
+        xdg_wm_base: Option<xdg_wm_base::XdgWmBase>,
+        enters: u32,
+        axes: u32,
+    }
+
+    impl Dispatch<wl_registry::WlRegistry, ()> for Client {
+        fn event(
+            state: &mut Self,
+            reg: &wl_registry::WlRegistry,
+            ev: wl_registry::Event,
+            _: &(),
+            _: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            if let wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } = ev
+            {
+                match interface.as_str() {
+                    "wl_compositor" => {
+                        state.compositor = Some(reg.bind(name, version.min(6), qh, ()));
+                    }
+                    "wl_shm" => state.shm = Some(reg.bind(name, version.min(1), qh, ())),
+                    "wl_seat" => state.seat = Some(reg.bind(name, version.min(8), qh, ())),
+                    "xdg_wm_base" => {
+                        state.xdg_wm_base = Some(reg.bind(name, version.min(5), qh, ()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    impl Dispatch<wl_compositor::WlCompositor, ()> for Client {
+        fn event(
+            _: &mut Self,
+            _: &wl_compositor::WlCompositor,
+            _: wl_compositor::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<wl_surface::WlSurface, ()> for Client {
+        fn event(
+            _: &mut Self,
+            _: &wl_surface::WlSurface,
+            _: wl_surface::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<wl_shm::WlShm, ()> for Client {
+        fn event(
+            _: &mut Self,
+            _: &wl_shm::WlShm,
+            _: wl_shm::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<wl_shm_pool::WlShmPool, ()> for Client {
+        fn event(
+            _: &mut Self,
+            _: &wl_shm_pool::WlShmPool,
+            _: wl_shm_pool::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<wl_buffer::WlBuffer, ()> for Client {
+        fn event(
+            _: &mut Self,
+            _: &wl_buffer::WlBuffer,
+            _: wl_buffer::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<wl_seat::WlSeat, ()> for Client {
+        fn event(
+            state: &mut Self,
+            seat: &wl_seat::WlSeat,
+            ev: wl_seat::Event,
+            _: &(),
+            _: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            if let wl_seat::Event::Capabilities {
+                capabilities: WEnum::Value(caps),
+            } = ev
+            {
+                if caps.contains(wl_seat::Capability::Pointer) && state.pointer.is_none() {
+                    state.pointer = Some(seat.get_pointer(qh, ()));
+                }
+            }
+        }
+    }
+    impl Dispatch<wl_pointer::WlPointer, ()> for Client {
+        fn event(
+            state: &mut Self,
+            _: &wl_pointer::WlPointer,
+            ev: wl_pointer::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            match ev {
+                wl_pointer::Event::Enter {
+                    ..
+                } => state.enters += 1,
+                wl_pointer::Event::Axis {
+                    ..
+                } => state.axes += 1,
+                _ => {}
+            }
+        }
+    }
+    impl Dispatch<xdg_wm_base::XdgWmBase, ()> for Client {
+        fn event(
+            _: &mut Self,
+            wm: &xdg_wm_base::XdgWmBase,
+            ev: xdg_wm_base::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let xdg_wm_base::Event::Ping {
+                serial,
+            } = ev
+            {
+                wm.pong(serial);
+            }
+        }
+    }
+    impl Dispatch<xdg_surface::XdgSurface, ()> for Client {
+        fn event(
+            _: &mut Self,
+            xs: &xdg_surface::XdgSurface,
+            ev: xdg_surface::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let xdg_surface::Event::Configure {
+                serial,
+            } = ev
+            {
+                xs.ack_configure(serial);
+            }
+        }
+    }
+    impl Dispatch<xdg_toplevel::XdgToplevel, ()> for Client {
+        fn event(
+            _: &mut Self,
+            _: &xdg_toplevel::XdgToplevel,
+            _: xdg_toplevel::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    fn pump(
+        display: &mut Display<GefachState>,
+        state: &mut GefachState,
+        clients: &mut [(&Connection, &mut wayland_client::EventQueue<Client>, &mut Client)],
+    ) {
+        for _ in 0..4 {
+            for (conn, _, _) in clients.iter() {
+                let _ = conn.flush();
+            }
+            display.dispatch_clients(state).unwrap();
+            display.flush_clients().unwrap();
+            for (_, eq, data) in clients.iter_mut() {
+                eq.dispatch_pending(*data).unwrap();
+                if let Some(guard) = eq.prepare_read() {
+                    let _ = guard.read();
+                }
+                eq.dispatch_pending(*data).unwrap();
+            }
+        }
+    }
+
+    fn map_window(
+        display: &mut Display<GefachState>,
+        state: &mut GefachState,
+        conn: &Connection,
+        eq: &mut wayland_client::EventQueue<Client>,
+        client: &mut Client,
+    ) -> u64 {
+        let qh = eq.handle();
+        let surf = client.compositor.as_ref().unwrap().create_surface(&qh, ());
+        let xs = client.xdg_wm_base.as_ref().unwrap().get_xdg_surface(&surf, &qh, ());
+        let _tl = xs.get_toplevel(&qh, ());
+        surf.commit();
+        pump(display, state, &mut [(conn, eq, client)]);
+        let shm = client.shm.as_ref().unwrap();
+        let file = tempfile::tempfile().unwrap();
+        file.set_len(200 * 150 * 4).unwrap();
+        let pool = shm.create_pool(file.as_fd(), 200 * 150 * 4, &qh, ());
+        let buf = pool.create_buffer(0, 200, 150, 800, wl_shm::Format::Argb8888, &qh, ());
+        pool.destroy();
+        surf.attach(Some(&buf), 0, 0);
+        surf.commit();
+        pump(display, state, &mut [(conn, eq, client)]);
+        state.active_view_id.expect("mapped view")
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut display: Display<GefachState> = Display::new().unwrap();
+    let dh = display.handle();
+    let mut state =
+        GefachState::new(dh, "ptr-raise".into(), None, Some(tmp.path().to_path_buf()), false);
+    let (conn_a, mut eq_a, mut a) = {
+        let (srv, cli) = UnixStream::pair().unwrap();
+        display.handle().insert_client(srv, Arc::new(GefachClientState::default())).unwrap();
+        let conn = Connection::from_socket(cli).unwrap();
+        let eq = conn.new_event_queue::<Client>();
+        let _reg = conn.display().get_registry(&eq.handle(), ());
+        (conn, eq, Client::default())
+    };
+    let (conn_b, mut eq_b, mut b) = {
+        let (srv, cli) = UnixStream::pair().unwrap();
+        display.handle().insert_client(srv, Arc::new(GefachClientState::default())).unwrap();
+        let conn = Connection::from_socket(cli).unwrap();
+        let eq = conn.new_event_queue::<Client>();
+        let _reg = conn.display().get_registry(&eq.handle(), ());
+        (conn, eq, Client::default())
+    };
+    pump(
+        &mut display,
+        &mut state,
+        &mut [(&conn_a, &mut eq_a, &mut a), (&conn_b, &mut eq_b, &mut b)],
+    );
+
+    let id_a = map_window(&mut display, &mut state, &conn_a, &mut eq_a, &mut a);
+    let id_b = map_window(&mut display, &mut state, &conn_b, &mut eq_b, &mut b);
+    for id in [id_a, id_b] {
+        let idx = state.view_index_by_id(id).unwrap();
+        state.views[idx].location = Point::new(100, 100);
+        state.views[idx].placed = true;
+    }
+    state.cursor_pos = Point::new(140.0, 140.0);
+    state.sync_pointer_focus();
+    pump(
+        &mut display,
+        &mut state,
+        &mut [(&conn_a, &mut eq_a, &mut a), (&conn_b, &mut eq_b, &mut b)],
+    );
+    let enters_before = a.enters;
+    state.raise_view(id_a);
+    pump(
+        &mut display,
+        &mut state,
+        &mut [(&conn_a, &mut eq_a, &mut a), (&conn_b, &mut eq_b, &mut b)],
+    );
+    assert!(a.enters > enters_before, "raising a window under a still cursor sends enter");
+
+    a.axes = 0;
+    b.axes = 0;
+    handle_input_event(
+        &mut state,
+        InputEvent::PointerAxis {
+            horizontal: 0.0,
+            vertical: 10.0,
+            horizontal_v120: None,
+            vertical_v120: Some(120),
+            source: AxisSource::Wheel,
+            time_msec: 5,
+        },
+    );
+    pump(
+        &mut display,
+        &mut state,
+        &mut [(&conn_a, &mut eq_a, &mut a), (&conn_b, &mut eq_b, &mut b)],
+    );
+    assert_eq!(a.axes, 1, "wheel goes to the window now under the cursor");
+    assert_eq!(b.axes, 0);
 }

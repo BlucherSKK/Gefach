@@ -210,7 +210,7 @@ Gefach читает `openbox-3/themerc` (или `gefach/themerc`) для `<theme
 
 ```xml
 <windowSwitcher preview="yes" outlines="yes" unshade="yes" order="focus">
-  <osd show="yes" style="classic" output="all" />
+  <osd show="yes" style="classic" output="all" fontSize="18" />
 </windowSwitcher>
 ```
 
@@ -223,6 +223,7 @@ Gefach читает `openbox-3/themerc` (или `gefach/themerc`) для `<theme
 | `show` | `yes` | `yes`, `no` |
 | `osd style` | `classic` | `classic`, `thumbnail` |
 | `osd output` | `all` | `all`, `cursor`, `focused`, `primary` или имя выхода |
+| `osd fontSize` | шрифт OSD | число ≥ 6, размер в пикселях |
 
 `preview="yes"` поднимает подсвеченное окно, разворачивает его из minimize и отдаёт ему фокус клавиатуры, пока цикл открыт. Отмена цикла возвращает фокус, порядок в стеке, shade и minimize. `preview="no"` двигает только подсветку в OSD.
 
@@ -234,7 +235,11 @@ Gefach читает `openbox-3/themerc` (или `gefach/themerc`) для `<theme
 
 `show="no"` на `<windowSwitcher>` или на `<osd>` прячет OSD. Цикл при этом работает.
 
-`style="classic"` — вертикальный список заголовков. Слева у строки иконка приложения. Имя берётся из app id окна и ищется в теме иконок из `<theme><icon>`. Если иконки нет, берётся `<fallbackAppIcon>` (по умолчанию `gefach`). Если нет и её, строка без иконки. `style="thumbnail"` — сетка до четырёх колонок. В ячейке поверхность окна, вписанная в поле 160×96, и под ней заголовок. `style` читается только из `<osd>`. Любое значение кроме `thumbnail` — это `classic`. Любой `order` кроме `age` — это `focus`.
+`style="classic"` — вертикальный список заголовков. Слева у строки иконка приложения. Имя берётся из значка окна, app id и поля `Icon=` в файле `.desktop`. Ищется в теме из `<theme><icon>`. Если тема не задана, берётся тема иконок GTK, затем hicolor. `org.mozilla.firefox` также ищет `firefox`. Пустая картинка клиента не занимает место иконки. Если имени нет, берётся `<fallbackAppIcon>` (по умолчанию `gefach`). Если нет и её, строка без иконки. Зазор между иконкой и заголовком — половина размера иконки. Размер иконки равен высоте строки шрифта OSD.
+
+`fontSize` на `<osd>` или на `<windowSwitcher>` задаёт этот шрифт в пикселях и сильнее общего `<font>` и `<font place="osd">`. Допустимо и дочернее `<fontSize>`. Без `fontSize` остаётся размер шрифта OSD плюс 2.
+
+`style="thumbnail"` — сетка до четырёх колонок. В ячейке поверхность окна, вписанная в поле 160×96, и под ней заголовок. `style` читается только из `<osd>`. Любое значение кроме `thumbnail` — это `classic`. Любой `order` кроме `age` — это `focus`.
 
 `output` выбирает мониторы, на которых рисуется OSD:
 

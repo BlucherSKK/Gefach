@@ -48,16 +48,23 @@ struct ThemeIndex {
 pub struct AppIconCache {
     /// Extra icon roots, searched before the XDG paths. Tests use this.
     pub extra_bases: Vec<PathBuf>,
+    /// Extra `applications` directories, searched before the XDG paths. Tests use this.
+    pub extra_app_dirs: Vec<PathBuf>,
     themes: HashMap<PathBuf, Arc<ThemeIndex>>,
     decoded: HashMap<(String, String, u32), Option<Pixmap>>,
+    desktops: Option<HashMap<String, String>>,
+    gtk_theme: Option<Option<String>>,
 }
 
 impl Default for AppIconCache {
     fn default() -> Self {
         Self {
             extra_bases: Vec::new(),
+            extra_app_dirs: Vec::new(),
             themes: HashMap::new(),
             decoded: HashMap::new(),
+            desktops: None,
+            gtk_theme: None,
         }
     }
 }
@@ -72,14 +79,66 @@ impl AppIconCache {
         size: u32,
     ) -> Option<Pixmap> {
         let size = size.clamp(1, 256);
-        let theme_name = theme.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("hicolor");
-        if let Some(icon) = self.lookup_name(theme_name, app_id, size) {
+        if let Some(icon) = self.icon_for_names(theme, &[app_id.to_string()], size) {
             return Some(icon);
         }
         if !fallback.is_empty() && !fallback.eq_ignore_ascii_case(app_id) {
-            return self.lookup_name(theme_name, fallback, size);
+            return self.icon_for_names(theme, &[fallback.to_string()], size);
         }
         None
+    }
+
+    /// First visible theme icon among `names`, their desktop `Icon=` entries, and shortened ids.
+    ///
+    /// `org.mozilla.firefox` also tries `firefox`. A name ending in `-symbolic` tries the color
+    /// icon first. An empty `<theme><icon>` uses the GTK icon theme, then `hicolor`.
+    pub fn icon_for_names(
+        &mut self,
+        theme: Option<&str>,
+        names: &[String],
+        size: u32,
+    ) -> Option<Pixmap> {
+        let size = size.clamp(1, 256);
+        let theme_name = self.resolve_theme(theme);
+        let mut candidates = Vec::new();
+        let mut paths = Vec::new();
+        for name in names {
+            expand_icon_name(name, &mut candidates);
+            if let Some(icon) = self.desktop_icon(name) {
+                if icon.starts_with('/') {
+                    paths.push(icon);
+                } else {
+                    expand_icon_name(&icon, &mut candidates);
+                }
+            }
+        }
+        for name in &candidates {
+            if let Some(icon) = self.lookup_name(&theme_name, name, size) {
+                return Some(icon);
+            }
+        }
+        for path in paths {
+            if let Some(icon) = self.lookup_path(Path::new(&path), size) {
+                return Some(icon);
+            }
+        }
+        None
+    }
+
+    fn resolve_theme(&mut self, theme: Option<&str>) -> String {
+        if let Some(name) = theme.map(str::trim).filter(|s| !s.is_empty()) {
+            return name.to_string();
+        }
+        self.gtk_icon_theme().unwrap_or_else(|| "hicolor".to_string())
+    }
+
+    fn gtk_icon_theme(&mut self) -> Option<String> {
+        if let Some(cached) = &self.gtk_theme {
+            return cached.clone();
+        }
+        let found = read_gtk_icon_theme();
+        self.gtk_theme = Some(found.clone());
+        found
     }
 }
 
@@ -112,7 +171,7 @@ pub fn pixmap_from_premultiplied(
             pix.pixels_mut()[(y * size + x) as usize] = color;
         }
     }
-    Some(pix)
+    fit_visible(pix, size)
 }
 
 impl AppIconCache {
@@ -125,24 +184,23 @@ impl AppIconCache {
         if let Some(cached) = self.decoded.get(&key) {
             return cached.clone();
         }
-        let found =
-            self.find_file(theme_name, name, size).and_then(|path| decode_icon(&path, size));
+        let found = self.load_name(theme_name, name, size);
         self.decoded.insert(key, found.clone());
         found
     }
 
-    fn find_file(&mut self, theme_name: &str, name: &str, size: u32) -> Option<PathBuf> {
-        let bases = icon_bases(&self.extra_bases);
-        self.find_file_bfs(theme_name, name, size, &bases)
+    fn lookup_path(&mut self, path: &Path, size: u32) -> Option<Pixmap> {
+        let key = ("file".to_string(), path.display().to_string(), size);
+        if let Some(cached) = self.decoded.get(&key) {
+            return cached.clone();
+        }
+        let found = decode_icon(path, size);
+        self.decoded.insert(key, found.clone());
+        found
     }
 
-    fn find_file_bfs(
-        &mut self,
-        theme_name: &str,
-        name: &str,
-        size: u32,
-        bases: &[PathBuf],
-    ) -> Option<PathBuf> {
+    fn load_name(&mut self, theme_name: &str, name: &str, size: u32) -> Option<Pixmap> {
+        let bases = icon_bases(&self.extra_bases);
         let mut seen = HashSet::new();
         let mut queue = vec![theme_name.to_string()];
         let mut i = 0;
@@ -153,27 +211,55 @@ impl AppIconCache {
             if !seen.insert(key) {
                 continue;
             }
-            if let Some(root) = find_theme_root(bases, &theme) {
-                let index = self.theme_index(&root);
-                for parent in &index.inherits {
-                    if !queue.iter().any(|q| q.eq_ignore_ascii_case(parent)) {
-                        queue.push(parent.clone());
-                    }
-                }
-                if let Some(path) = file_in_theme(&root, &index.dirs, name, size) {
-                    return Some(path);
-                }
+            if let Some(icon) = self.icon_in_every_base(&bases, &theme, name, size, &mut queue) {
+                return Some(icon);
             }
         }
-        if !seen.contains("hicolor") {
-            if let Some(root) = find_theme_root(bases, "hicolor") {
-                let index = self.theme_index(&root);
-                if let Some(path) = file_in_theme(&root, &index.dirs, name, size) {
-                    return Some(path);
+        if !seen.contains("hicolor")
+            && let Some(icon) = self.icon_in_every_base(&bases, "hicolor", name, size, &mut queue)
+        {
+            return Some(icon);
+        }
+        pixmap_fallback(&bases, name).and_then(|path| decode_icon(&path, size))
+    }
+
+    /// The same theme name can exist in several XDG bases. A Flatpak `hicolor` must not hide
+    /// `/usr/share/icons/hicolor`.
+    fn icon_in_every_base(
+        &mut self,
+        bases: &[PathBuf],
+        theme: &str,
+        name: &str,
+        size: u32,
+        queue: &mut Vec<String>,
+    ) -> Option<Pixmap> {
+        for base in bases {
+            let root = base.join(theme);
+            if !root.join("index.theme").is_file() {
+                continue;
+            }
+            let index = self.theme_index(&root);
+            for parent in &index.inherits {
+                if !queue.iter().any(|queued| queued.eq_ignore_ascii_case(parent)) {
+                    queue.push(parent.clone());
                 }
             }
+            if let Some(icon) = first_decoded(&root, &index.dirs, name, size) {
+                return Some(icon);
+            }
         }
-        pixmap_fallback(bases, name)
+        None
+    }
+
+    fn desktop_icon(&mut self, app_id: &str) -> Option<String> {
+        let key = app_id.trim().to_ascii_lowercase();
+        if key.is_empty() {
+            return None;
+        }
+        if self.desktops.is_none() {
+            self.desktops = Some(load_desktop_icons(&self.extra_app_dirs));
+        }
+        self.desktops.as_ref().and_then(|map| map.get(&key).cloned())
     }
 
     fn theme_index(&mut self, root: &Path) -> Arc<ThemeIndex> {
@@ -200,13 +286,6 @@ fn icon_bases(extra: &[PathBuf]) -> Vec<PathBuf> {
         bases.push(PathBuf::from(dir).join("icons"));
     }
     bases
-}
-
-fn find_theme_root(bases: &[PathBuf], theme: &str) -> Option<PathBuf> {
-    bases.iter().find_map(|base| {
-        let root = base.join(theme);
-        root.join("index.theme").is_file().then_some(root)
-    })
 }
 
 fn parse_index(path: &Path) -> ThemeIndex {
@@ -305,19 +384,217 @@ fn dir_distance(dir: &IconDir, size: i32) -> i32 {
     }
 }
 
-fn file_in_theme(root: &Path, dirs: &[IconDir], name: &str, size: u32) -> Option<PathBuf> {
-    let mut order: Vec<usize> = (0..dirs.len()).collect();
-    order.sort_by_key(|&i| dir_distance(&dirs[i], size as i32));
-    for i in order {
-        let sub = root.join(&dirs[i].name);
-        for ext in ["png", "svg"] {
+fn first_decoded(root: &Path, dirs: &[IconDir], name: &str, size: u32) -> Option<Pixmap> {
+    let mut hits: Vec<(i32, u8, u8, PathBuf)> = Vec::new();
+    for dir in dirs {
+        let symbolic = u8::from(dir.name.to_ascii_lowercase().contains("symbolic"));
+        let dist = dir_distance(dir, size as i32);
+        let sub = root.join(&dir.name);
+        for (ext_rank, ext) in [(0u8, "png"), (1u8, "svg")] {
             let path = sub.join(format!("{name}.{ext}"));
             if path.is_file() {
-                return Some(path);
+                hits.push((dist, symbolic, ext_rank, path));
             }
         }
     }
+    hits.sort_by_key(|hit| (hit.0, hit.1, hit.2));
+    hits.into_iter().find_map(|(_, _, _, path)| decode_icon(&path, size))
+}
+
+fn expand_icon_name(name: &str, out: &mut Vec<String>) {
+    let name = name.trim();
+    if name.is_empty() || name.contains('/') || name.contains('\\') {
+        return;
+    }
+    let primary = name.strip_suffix("-symbolic").unwrap_or(name);
+    push_icon_name(out, primary);
+    if let Some((_, last)) = primary.rsplit_once('.') {
+        push_icon_name(out, last.strip_suffix("-symbolic").unwrap_or(last));
+    }
+    if !primary.eq_ignore_ascii_case(name) {
+        push_icon_name(out, name);
+    }
+}
+
+fn push_icon_name(out: &mut Vec<String>, name: &str) {
+    let name = name.trim();
+    if name.is_empty() || out.iter().any(|have| have.eq_ignore_ascii_case(name)) {
+        return;
+    }
+    out.push(name.to_string());
+}
+
+fn load_desktop_icons(extra: &[PathBuf]) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let mut dirs = extra.to_vec();
+    if let Ok(home) = std::env::var("HOME") {
+        let data_home =
+            std::env::var("XDG_DATA_HOME").unwrap_or_else(|_| format!("{home}/.local/share"));
+        dirs.push(PathBuf::from(data_home).join("applications"));
+    }
+    let data_dirs = std::env::var("XDG_DATA_DIRS")
+        .unwrap_or_else(|_| "/usr/local/share:/usr/share".to_string());
+    for dir in data_dirs.split(':').filter(|d| !d.is_empty()) {
+        dirs.push(PathBuf::from(dir).join("applications"));
+    }
+    for dir in dirs {
+        walk_desktop_dir(&dir, &mut map, 0);
+    }
+    map
+}
+
+fn walk_desktop_dir(dir: &Path, map: &mut HashMap<String, String>, depth: u32) {
+    if depth > 3 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            walk_desktop_dir(&path, map, depth + 1);
+            continue;
+        }
+        let is_desktop = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("desktop"));
+        if is_desktop {
+            parse_desktop_icon(&path, map);
+        }
+    }
+}
+
+fn parse_desktop_icon(path: &Path, map: &mut HashMap<String, String>) {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return;
+    };
+    let mut in_entry = false;
+    let mut icon = None;
+    let mut class = None;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(section) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            if in_entry {
+                break;
+            }
+            in_entry = section.trim().eq_ignore_ascii_case("Desktop Entry");
+            continue;
+        }
+        if !in_entry {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let value = value.trim();
+        if value.is_empty() {
+            continue;
+        }
+        if key.trim().eq_ignore_ascii_case("Icon") {
+            icon = Some(value.to_string());
+        } else if key.trim().eq_ignore_ascii_case("StartupWMClass") {
+            class = Some(value.to_string());
+        }
+    }
+    let Some(icon) = icon else {
+        return;
+    };
+    if let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) {
+        insert_desktop_icon(map, stem, &icon);
+    }
+    if let Some(class) = class {
+        insert_desktop_icon(map, &class, &icon);
+    }
+}
+
+fn insert_desktop_icon(map: &mut HashMap<String, String>, key: &str, icon: &str) {
+    let key = key.trim().to_ascii_lowercase();
+    if key.is_empty() {
+        return;
+    }
+    map.entry(key).or_insert_with(|| icon.to_string());
+}
+
+fn read_gtk_icon_theme() -> Option<String> {
+    let home = std::env::var("HOME").ok()?;
+    let config = std::env::var("XDG_CONFIG_HOME").unwrap_or_else(|_| format!("{home}/.config"));
+    let paths = [
+        PathBuf::from(&config).join("gtk-3.0/settings.ini"),
+        PathBuf::from(&config).join("gtk-4.0/settings.ini"),
+        PathBuf::from(&home).join(".gtkrc-2.0"),
+    ];
+    paths.into_iter().find_map(|path| icon_theme_in_file(&path))
+}
+
+fn icon_theme_in_file(path: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    for raw in text.lines() {
+        let line = raw.trim();
+        let Some(rest) = line.strip_prefix("gtk-icon-theme-name") else {
+            continue;
+        };
+        let rest = rest.trim().strip_prefix('=').unwrap_or(rest).trim();
+        let rest = rest.trim_matches(|c| c == '"' || c == '\'').trim();
+        if !rest.is_empty() {
+            return Some(rest.to_string());
+        }
+    }
     None
+}
+
+/// Drop transparent margins and scale the remaining picture so its long side is `size`.
+fn fit_visible(src: Pixmap, size: u32) -> Option<Pixmap> {
+    let sw = src.width();
+    let sh = src.height();
+    if sw == 0 || sh == 0 || size == 0 {
+        return None;
+    }
+    let pixels = src.pixels();
+    let mut min_x = sw;
+    let mut min_y = sh;
+    let mut max_x = 0u32;
+    let mut max_y = 0u32;
+    let mut any = false;
+    for y in 0..sh {
+        for x in 0..sw {
+            if pixels[(y * sw + x) as usize].alpha() > 16 {
+                any = true;
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+    if !any {
+        return None;
+    }
+    let cw = max_x - min_x + 1;
+    let ch = max_y - min_y + 1;
+    let long = cw.max(ch).max(1);
+    let dw =
+        ((u64::from(cw) * u64::from(size) + u64::from(long) / 2) / u64::from(long)).max(1) as u32;
+    let dh =
+        ((u64::from(ch) * u64::from(size) + u64::from(long) / 2) / u64::from(long)).max(1) as u32;
+    let dw = dw.min(size);
+    let dh = dh.min(size);
+    let mut dst = Pixmap::new(dw, dh)?;
+    let out = dst.pixels_mut();
+    for y in 0..dh {
+        let sy =
+            min_y + ((u64::from(y) * u64::from(ch)) / u64::from(dh)).min(u64::from(ch - 1)) as u32;
+        for x in 0..dw {
+            let sx = min_x
+                + ((u64::from(x) * u64::from(cw)) / u64::from(dw)).min(u64::from(cw - 1)) as u32;
+            out[(y * dw + x) as usize] = pixels[(sy * sw + sx) as usize];
+        }
+    }
+    Some(dst)
 }
 
 fn pixmap_fallback(bases: &[PathBuf], name: &str) -> Option<PathBuf> {
@@ -403,7 +680,7 @@ fn decode_png(path: &Path, size: u32) -> Option<Pixmap> {
             .unwrap_or(PremultipliedColorU8::TRANSPARENT);
         }
     }
-    Some(dst)
+    fit_visible(dst, size)
 }
 
 fn premultiply(c: u8, a: u8) -> u8 {
@@ -422,7 +699,7 @@ fn decode_svg(path: &Path, size: u32) -> Option<Pixmap> {
     let scale = (size as f32 / src.width()).min(size as f32 / src.height());
     let mut pixmap = Pixmap::new(size, size)?;
     resvg::render(&tree, tiny_skia::Transform::from_scale(scale, scale), &mut pixmap.as_mut());
-    Some(pixmap)
+    fit_visible(pixmap, size)
 }
 
 #[cfg(test)]
@@ -460,5 +737,83 @@ mod tests {
         let missing = cache.icon_for_app(Some("TestTheme"), "no-such-app", "gefach", 16).unwrap();
         assert_eq!(missing.pixel(0, 0).unwrap().green(), 255);
         assert!(cache.icon_for_app(Some("TestTheme"), "no-such-app", "also-missing", 16).is_none());
+    }
+
+    #[test]
+    fn shortened_app_id_and_desktop_icon_find_the_theme_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("icons").join("TestTheme");
+        std::fs::create_dir_all(root.join("16x16/apps")).unwrap();
+        std::fs::write(
+            root.join("index.theme"),
+            "[Icon Theme]\nDirectories=16x16/apps\n\n[16x16/apps]\nSize=16\nType=Fixed\n",
+        )
+        .unwrap();
+        let red = [255u8, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255];
+        write_png(&root.join("16x16/apps/firefox.png"), &red);
+        let apps = tmp.path().join("applications");
+        std::fs::create_dir_all(&apps).unwrap();
+        std::fs::write(
+            apps.join("custom-id.desktop"),
+            "[Desktop Entry]\nIcon=firefox\nStartupWMClass=CustomId\n",
+        )
+        .unwrap();
+
+        let mut cache = AppIconCache::default();
+        cache.extra_bases.push(tmp.path().join("icons"));
+        cache.extra_app_dirs.push(apps);
+        let by_suffix =
+            cache.icon_for_names(Some("TestTheme"), &["org.mozilla.firefox".to_string()], 16);
+        assert_eq!(by_suffix.unwrap().pixel(0, 0).unwrap().red(), 255);
+        let by_desktop = cache.icon_for_names(Some("TestTheme"), &["CustomId".to_string()], 16);
+        assert_eq!(by_desktop.unwrap().pixel(0, 0).unwrap().red(), 255);
+    }
+
+    #[test]
+    fn transparent_icon_is_not_a_pixmap_and_padding_is_cropped() {
+        assert!(pixmap_from_premultiplied(2, 2, &[0u8; 16], 16).is_none());
+        let mut src = Pixmap::new(8, 4).unwrap();
+        src.pixels_mut()[8 * 1 + 6] = PremultipliedColorU8::from_rgba(255, 0, 0, 255).expect("red");
+        let fitted = fit_visible(src, 16).unwrap();
+        assert_eq!((fitted.width(), fitted.height()), (16, 16));
+        assert_eq!(fitted.pixel(0, 0).unwrap().red(), 255);
+    }
+
+    #[test]
+    fn an_earlier_theme_root_does_not_hide_a_later_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let index = "[Icon Theme]\nDirectories=16x16/apps\n\n[16x16/apps]\nSize=16\nType=Fixed\n";
+        let empty = tmp.path().join("empty/icons/Same/16x16/apps");
+        let full = tmp.path().join("full/icons/Same/16x16/apps");
+        std::fs::create_dir_all(&empty).unwrap();
+        std::fs::create_dir_all(&full).unwrap();
+        std::fs::write(empty.parent().unwrap().parent().unwrap().join("index.theme"), index)
+            .unwrap();
+        std::fs::write(full.parent().unwrap().parent().unwrap().join("index.theme"), index)
+            .unwrap();
+        let red = [255u8, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255];
+        write_png(&full.join("firefox.png"), &red);
+
+        let mut cache = AppIconCache::default();
+        cache.extra_bases.push(tmp.path().join("empty/icons"));
+        cache.extra_bases.push(tmp.path().join("full/icons"));
+        let icon = cache.icon_for_names(Some("Same"), &["firefox".to_string()], 16).unwrap();
+        assert_eq!(icon.pixel(0, 0).unwrap().red(), 255);
+    }
+
+    #[test]
+    fn installed_hicolor_app_icons_decode_when_present() {
+        let scalable = Path::new("/usr/share/icons/hicolor/scalable/apps");
+        if !scalable.join("firefox.svg").is_file() || !scalable.join("vesktop.svg").is_file() {
+            return;
+        }
+        let mut cache = AppIconCache::default();
+        for name in
+            ["firefox", "vesktop", "kitty", "gefach", "org.mozilla.firefox", "dev.vencord.vesktop"]
+        {
+            let icon = cache.icon_for_names(Some("hicolor"), &[name.to_string()], 32);
+            let icon = icon.unwrap_or_else(|| panic!("{name} did not resolve"));
+            assert!(icon.pixels().iter().any(|px| px.alpha() > 16), "{name} is blank");
+        }
     }
 }
