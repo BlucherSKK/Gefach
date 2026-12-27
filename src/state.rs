@@ -239,6 +239,10 @@ pub struct GefachState {
     pub pending_vt_switch: Option<i32>,
     pub pending_reconfigure: bool,
     pub pending_output_reconfig: bool,
+    /// When to post the "Reconfigured" D-Bus notification. Set one second after
+    /// a reload so mako is not asked to draw in the middle of the reconfigure.
+    /// Another reload before it fires postpones the same notice.
+    pub reconfigure_notify_at: Option<Instant>,
 
     // Event-driven redraw & protocol sync flags
     pub needs_redraw: u64,
@@ -360,6 +364,7 @@ impl GefachState {
             pending_vt_switch: None,
             pending_reconfigure: false,
             pending_output_reconfig: false,
+            reconfigure_notify_at: None,
             needs_redraw: u64::MAX,
             desktop_state_dirty: true,
             xwayland_sync_dirty: true,
@@ -453,6 +458,10 @@ impl GefachState {
         if let Some(d) = self.workspaces.osd_remaining(now) {
             wait = Some(wait.map_or(d, |cur| cur.min(d)));
         }
+        if let Some(at) = self.reconfigure_notify_at {
+            let rem = at.saturating_duration_since(now);
+            wait = Some(wait.map_or(rem, |cur| cur.min(rem)));
+        }
         if self.rc.hide_cursor && !self.cursor_hidden {
             let delay = Duration::from_millis(self.rc.hide_cursor_delay_ms);
             let rem =
@@ -497,8 +506,14 @@ impl GefachState {
             }
         }
         if let Some((ls, sz, oi)) = matched_layer {
-            if !ls.initial_configure_sent() {
-                ls.send_configure(sz.w.max(0) as u32, sz.h.max(0) as u32);
+            // A later set_size (mako grows or shrinks the toast) must be answered
+            // with another configure. Mako does not request a new frame until it
+            // gets that event, so the previous buffer stays on screen and clicks
+            // do not repaint it.
+            let w = sz.w.max(0) as u32;
+            let h = sz.h.max(0) as u32;
+            if !ls.initial_configure_sent() || ls.configured_size() != (w, h) {
+                ls.send_configure(w, h);
             }
             self.sync_keyboard_focus();
             self.mark_output_dirty(oi);
@@ -507,6 +522,19 @@ impl GefachState {
         }
 
         self.mark_all_outputs_dirty();
+    }
+
+    /// Deliver `wl_callback.done` for layer surfaces that were not in the
+    /// presented scene. A culled toast still has to hear the callback, or
+    /// mako never commits the frame that removes it.
+    pub fn send_layer_frame_callbacks(&self, output_index: usize, time_msec: u32) {
+        let Some(out) = self.outputs.get(output_index) else {
+            return;
+        };
+        for ls in out.layer_map.layers() {
+            let wl = ls.wl_surface();
+            crate::wayland::compositor::send_surface_frame_callbacks(&wl, time_msec);
+        }
     }
 
     pub fn now_msec(&self) -> u32 {
@@ -818,6 +846,7 @@ impl GefachState {
             self.pending_output_reconfig = true;
         }
         self.refresh_outputs_and_notify();
+        self.reconfigure_notify_at = Some(Instant::now() + Duration::from_secs(1));
     }
 
     pub fn view_index_by_id(&self, id: u64) -> Option<usize> {
@@ -3060,6 +3089,10 @@ impl GefachState {
     }
 
     pub fn tick_timers(&mut self) -> bool {
+        if self.reconfigure_notify_at.is_some_and(|at| Instant::now() >= at) {
+            self.reconfigure_notify_at = None;
+            crate::config::session::notify_session("Reconfigured");
+        }
         let mut redraw = self.workspaces.clear_expired_osd();
         redraw |= self.prune_dead_views();
         let mut any_layer_pruned = false;

@@ -875,6 +875,7 @@ fn render_output_surface(data: &mut UdevData, gpu_idx: usize, crtc_h: crtc::Hand
         if let Some(surf) = data.gpus[gpu_idx].surfaces.get_mut(&crtc_h) {
             surf.next_frame_due = now + Duration::from_millis(50);
         }
+        data.state.mark_output_dirty(out_idx);
         return;
     }
 
@@ -883,6 +884,7 @@ fn render_output_surface(data: &mut UdevData, gpu_idx: usize, crtc_h: crtc::Hand
         if let Some(surf) = data.gpus[gpu_idx].surfaces.get_mut(&crtc_h) {
             surf.next_frame_due = now + Duration::from_millis(50);
         }
+        data.state.mark_output_dirty(out_idx);
         return;
     }
 
@@ -908,6 +910,7 @@ fn render_output_surface(data: &mut UdevData, gpu_idx: usize, crtc_h: crtc::Hand
 
     let gpu = &mut data.gpus[gpu_idx];
     let Some(surf) = gpu.surfaces.get_mut(&crtc_h) else {
+        data.state.mark_output_dirty(out_idx);
         return;
     };
 
@@ -998,6 +1001,7 @@ fn render_output_surface(data: &mut UdevData, gpu_idx: usize, crtc_h: crtc::Hand
     if let Err(err) = gpu.egl.swap_buffers(egl_surface) {
         warn!("DRM eglSwapBuffers failed for {}: {err:?}", out_name);
         surf.next_frame_due = now + Duration::from_millis(50);
+        data.state.mark_output_dirty(out_idx);
         return;
     }
 
@@ -1006,6 +1010,7 @@ fn render_output_surface(data: &mut UdevData, gpu_idx: usize, crtc_h: crtc::Hand
         Err(err) => {
             debug!("lock_front_buffer failed on {}: {err:?}", out_name);
             surf.next_frame_due = now + interval;
+            data.state.mark_output_dirty(out_idx);
             return;
         }
     };
@@ -1034,6 +1039,7 @@ fn render_output_surface(data: &mut UdevData, gpu_idx: usize, crtc_h: crtc::Hand
                 warn!("add_framebuffer failed on {}: {err:?}", out_name);
                 drop(bo);
                 surf.next_frame_due = now + Duration::from_millis(50);
+                data.state.mark_output_dirty(out_idx);
                 return;
             }
         }
@@ -1091,6 +1097,7 @@ fn render_output_surface(data: &mut UdevData, gpu_idx: usize, crtc_h: crtc::Hand
             send_surface_frame_callbacks(&icon, now_msec);
         }
     }
+    data.state.send_layer_frame_callbacks(out_idx, now_msec);
 }
 
 fn dispatch_libinput_events(data: &mut UdevData) {
@@ -1573,7 +1580,6 @@ pub fn run_udev(
         if data.state.pending_reconfigure {
             data.state.pending_reconfigure = false;
             data.state.reconfigure();
-            crate::config::session::notify_session("Reconfigured");
         }
         handle_pending_output_reconfig(&mut data);
         data.state.tick_timers();

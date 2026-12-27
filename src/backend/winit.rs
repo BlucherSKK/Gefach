@@ -350,7 +350,6 @@ pub fn run_winit(
         if data.state.pending_reconfigure {
             data.state.pending_reconfigure = false;
             data.state.reconfigure();
-            crate::config::session::notify_session("Reconfigured");
         }
 
         if data.state.desktop_state_dirty {
@@ -372,6 +371,7 @@ pub fn run_winit(
             if let (Some(egl), Some(renderer)) = (&app.egl, &mut app.renderer) {
                 if let Err(err) = egl.make_current(app.egl_surface) {
                     warn!("winit eglMakeCurrent error: {err:?}");
+                    data.state.mark_output_dirty(0);
                 } else {
                     let bg = backdrop_color(0);
                     let clear = Color32F::new(bg[0], bg[1], bg[2], bg[3]);
@@ -498,6 +498,7 @@ pub fn run_winit(
                     if let Some(icon) = data.state.data_device_state.drag_icon() {
                         send_surface_frame_callbacks(&icon, now_msec);
                     }
+                    data.state.send_layer_frame_callbacks(0, now_msec);
                 }
             }
         }

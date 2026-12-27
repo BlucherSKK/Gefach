@@ -135,6 +135,10 @@ impl LayerSurfaceHandle {
     pub fn initial_configure_sent(&self) -> bool {
         self.inner.lock().unwrap().initial_configure_sent
     }
+
+    pub fn configured_size(&self) -> (u32, u32) {
+        self.inner.lock().unwrap().configured_size
+    }
 }
 
 #[derive(Debug, Default)]

@@ -780,6 +780,7 @@ impl GlesRenderer {
                 Some(BufferData::Shm(_)) => {
                     let frame_gen = self.frame_gen;
                     let mut updated_in_place = false;
+                    let mut copied = false;
                     let uploaded = with_shm_buffer_contents(buf, |bytes, spec| {
                         let (swizzle_rb, force_opaque) = match spec.format {
                             ShmFormat::Argb8888 => (true, false),
@@ -814,6 +815,7 @@ impl GlesRenderer {
                                 existing.commit_serial = commit_serial;
                                 existing.last_used_gen = frame_gen;
                                 updated_in_place = true;
+                                copied = true;
                                 return None;
                             }
                         }
@@ -840,7 +842,11 @@ impl GlesRenderer {
                             ) {
                                 self.delete_cached_texture(egl, old.entry);
                             }
+                            copied = true;
                         }
+                    }
+                    if copied {
+                        SurfaceData::release_copied_shm(surface);
                     }
                 }
                 Some(BufferData::Dmabuf(dmabuf)) => {

@@ -132,6 +132,9 @@ pub struct SurfaceState {
     pub alpha: f32,
     /// Fullscreen client asked to present without waiting for vblank.
     pub tearing_async: bool,
+    /// The current shm buffer was already `release`d after the GLES upload.
+    /// A second release is a protocol error.
+    pub shm_released: bool,
 }
 
 impl Default for SurfaceState {
@@ -154,6 +157,7 @@ impl Default for SurfaceState {
             fractional_scales: Vec::new(),
             alpha: 1.0,
             tearing_async: false,
+            shm_released: false,
         }
     }
 }
@@ -189,6 +193,30 @@ impl SurfaceData {
             for fs in &st.fractional_scales {
                 fs.preferred_scale(scaled);
             }
+        }
+    }
+
+    /// `wl_buffer.release` after the GLES upload has copied an shm buffer.
+    /// Mako keeps two buffers and marks each busy until this event. Releasing
+    /// only when a different buffer is attached leaves both busy, so the frame
+    /// that would hide the toast is never committed.
+    pub fn release_copied_shm(surface: &WlSurface) {
+        let Some(data) = Self::of(surface) else {
+            return;
+        };
+        let buf = {
+            let mut st = data.inner.lock().unwrap();
+            if st.shm_released {
+                return;
+            }
+            let Some(buf) = st.buffer.clone() else {
+                return;
+            };
+            st.shm_released = true;
+            buf
+        };
+        if buf.is_alive() {
+            buf.release();
         }
     }
 }
@@ -460,9 +488,10 @@ impl Dispatch<WlSurface, SurfaceData> for GefachState {
                     }
                     let mut released = None;
                     if let Some(maybe_buf) = pending.buffer {
-                        if st.buffer.as_ref() != maybe_buf.as_ref() {
+                        if st.buffer.as_ref() != maybe_buf.as_ref() && !st.shm_released {
                             released = st.buffer.take();
                         }
+                        st.shm_released = false;
                         if let Some(ref b) = maybe_buf {
                             let (bw, bh) = b
                                 .data::<BufferData>()
