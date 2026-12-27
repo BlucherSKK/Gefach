@@ -15,6 +15,7 @@ use std::sync::mpsc::Receiver;
 use calloop::channel::Sender;
 use tracing::warn;
 use x11rb::connection::{Connection, RequestConnection};
+use x11rb::protocol::composite::{self, Redirect};
 use x11rb::protocol::xfixes::{self, SelectionEventMask};
 use x11rb::protocol::xproto::{
     Atom, AtomEnum, ChangeWindowAttributesAux, ClientMessageEvent, ConfigWindow,
@@ -111,6 +112,8 @@ struct Wm {
     host: Sender<HostEvent>,
     cmds: Receiver<WmCommand>,
     wake: UnixStream,
+    /// Composite overlay. It covers the screen and is not a client window.
+    overlay: Window,
 }
 
 pub fn run(
@@ -176,6 +179,9 @@ impl Wm {
         .map_err(|err| err.to_string())?
         .check()
         .map_err(|err| format!("another window manager is already running: {err}"))?;
+        // Rootless Xwayland creates a wl_surface only after this client has
+        // CompositeRedirectSubwindows(Manual). Without it the X window maps and stays invisible.
+        let overlay = redirect_manual(&conn, root)?;
         let _ = conn.change_property32(
             PropMode::REPLACE,
             root,
@@ -241,7 +247,12 @@ impl Wm {
             host,
             cmds,
             wake,
+            overlay,
         })
+    }
+
+    fn client_window(&self, window: Window) -> bool {
+        window != self.root && window != self.wm_window && window != self.overlay
     }
 
     fn pump(&mut self) -> Result<(), String> {
@@ -437,22 +448,28 @@ impl Wm {
     fn on_event(&mut self, event: Event) -> Result<(), String> {
         match event {
             Event::CreateNotify(ev) => {
-                self.watch(ev.window);
-                let _ = self.host.send(HostEvent::Created {
-                    id: ev.window,
-                });
-                self.publish_info(ev.window);
+                if self.client_window(ev.window) {
+                    self.watch(ev.window);
+                    let _ = self.host.send(HostEvent::Created {
+                        id: ev.window,
+                    });
+                    self.publish_info(ev.window);
+                }
             }
             Event::MapRequest(ev) => {
-                self.note_time(CURRENT_TIME);
-                self.watch(ev.window);
-                self.publish_info(ev.window);
-                let _ = self.host.send(HostEvent::MapAsk {
-                    id: ev.window,
-                });
+                if ev.window == self.overlay {
+                    let _ = self.conn.unmap_window(ev.window);
+                } else if self.client_window(ev.window) {
+                    self.note_time(CURRENT_TIME);
+                    self.watch(ev.window);
+                    self.publish_info(ev.window);
+                    let _ = self.host.send(HostEvent::MapAsk {
+                        id: ev.window,
+                    });
+                }
             }
             Event::MapNotify(ev) => {
-                if ev.override_redirect && ev.event == self.root {
+                if ev.override_redirect && ev.event == self.root && self.client_window(ev.window) {
                     self.watch(ev.window);
                     self.publish_info(ev.window);
                     let _ = self.host.send(HostEvent::MappedOverride {
@@ -461,7 +478,7 @@ impl Wm {
                 }
             }
             Event::UnmapNotify(ev) => {
-                if ev.event == self.root {
+                if ev.event == self.root && self.client_window(ev.window) {
                     let _ = self.host.send(HostEvent::Unmapped {
                         id: ev.window,
                     });
@@ -469,14 +486,14 @@ impl Wm {
             }
             Event::DestroyNotify(ev) => {
                 self.windows.remove(&ev.window);
-                if ev.event == self.root {
+                if ev.event == self.root && self.client_window(ev.window) {
                     let _ = self.host.send(HostEvent::Destroyed {
                         id: ev.window,
                     });
                 }
             }
             Event::ConfigureNotify(ev) => {
-                if ev.event == self.root && ev.window != self.wm_window {
+                if ev.event == self.root && self.client_window(ev.window) {
                     let _ = self.host.send(HostEvent::Geometry {
                         id: ev.window,
                         x: i32::from(ev.x),
@@ -488,31 +505,33 @@ impl Wm {
                 }
             }
             Event::ConfigureRequest(ev) => {
-                let mask = u16::from(ev.value_mask);
-                if self.windows.contains_key(&ev.window) {
-                    let _ = self.host.send(HostEvent::ClientConfigure {
-                        id: ev.window,
-                        x: i32::from(ev.x),
-                        y: i32::from(ev.y),
-                        w: u32::from(ev.width),
-                        h: u32::from(ev.height),
-                        mask,
-                    });
-                } else {
-                    let mut aux = ConfigureWindowAux::new();
-                    if mask & u16::from(ConfigWindow::X) != 0 {
-                        aux = aux.x(i32::from(ev.x));
+                if self.client_window(ev.window) {
+                    let mask = u16::from(ev.value_mask);
+                    if self.windows.contains_key(&ev.window) {
+                        let _ = self.host.send(HostEvent::ClientConfigure {
+                            id: ev.window,
+                            x: i32::from(ev.x),
+                            y: i32::from(ev.y),
+                            w: u32::from(ev.width),
+                            h: u32::from(ev.height),
+                            mask,
+                        });
+                    } else {
+                        let mut aux = ConfigureWindowAux::new();
+                        if mask & u16::from(ConfigWindow::X) != 0 {
+                            aux = aux.x(i32::from(ev.x));
+                        }
+                        if mask & u16::from(ConfigWindow::Y) != 0 {
+                            aux = aux.y(i32::from(ev.y));
+                        }
+                        if mask & u16::from(ConfigWindow::WIDTH) != 0 {
+                            aux = aux.width(u32::from(ev.width));
+                        }
+                        if mask & u16::from(ConfigWindow::HEIGHT) != 0 {
+                            aux = aux.height(u32::from(ev.height));
+                        }
+                        let _ = self.conn.configure_window(ev.window, &aux);
                     }
-                    if mask & u16::from(ConfigWindow::Y) != 0 {
-                        aux = aux.y(i32::from(ev.y));
-                    }
-                    if mask & u16::from(ConfigWindow::WIDTH) != 0 {
-                        aux = aux.width(u32::from(ev.width));
-                    }
-                    if mask & u16::from(ConfigWindow::HEIGHT) != 0 {
-                        aux = aux.height(u32::from(ev.height));
-                    }
-                    let _ = self.conn.configure_window(ev.window, &aux);
                 }
             }
             Event::ClientMessage(ev) => self.on_client_message(ev),
@@ -605,6 +624,9 @@ impl Wm {
     }
 
     fn on_client_message(&mut self, ev: xproto::ClientMessageEvent) {
+        if !self.client_window(ev.window) {
+            return;
+        }
         let data = ev.data.as_data32();
         if ev.type_ == self.atoms.wl_surface_serial {
             let serial = (u64::from(data[1]) << 32) | u64::from(data[0]);
@@ -1102,6 +1124,34 @@ impl Wm {
         self.interned.insert(name.to_vec(), atom);
         atom
     }
+}
+
+/// Manual composite redirect is what makes rootless Xwayland allocate a `wl_surface`.
+fn redirect_manual(conn: &RustConnection<DefaultStream>, root: Window) -> Result<Window, String> {
+    if conn
+        .extension_information(composite::X11_EXTENSION_NAME)
+        .map_err(|err| err.to_string())?
+        .is_none()
+    {
+        return Err(
+            "Xwayland has no Composite extension, so X11 windows get no Wayland surface".into()
+        );
+    }
+    composite::query_version(conn, 0, 4)
+        .map_err(|err| err.to_string())?
+        .reply()
+        .map_err(|err| format!("CompositeQueryVersion: {err}"))?;
+    composite::redirect_subwindows(conn, root, Redirect::MANUAL)
+        .map_err(|err| err.to_string())?
+        .check()
+        .map_err(|err| format!("CompositeRedirectSubwindows: {err}"))?;
+    let overlay = composite::get_overlay_window(conn, root)
+        .map_err(|err| err.to_string())?
+        .reply()
+        .map_err(|err| format!("CompositeGetOverlayWindow: {err}"))?
+        .overlay_win;
+    let _ = conn.unmap_window(overlay);
+    Ok(overlay)
 }
 
 fn intern_all(

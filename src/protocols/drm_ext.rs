@@ -108,6 +108,11 @@ pub struct DrmExtState {
     exports: Vec<ExportJob>,
     syncobj_global: Option<GlobalId>,
     lease_global: Option<GlobalId>,
+    /// `wp_image_description_info_v1.done` is a destructor. Sending it inside
+    /// the `get_information` request removes the new id before wayland-backend
+    /// installs its user data, and the compositor aborts. These are finished
+    /// after `dispatch_clients` returns.
+    pending_info_done: Vec<WpImageDescriptionInfoV1>,
 }
 
 impl DrmExtState {
@@ -124,8 +129,23 @@ impl DrmExtState {
             exports: Vec::new(),
             syncobj_global: None,
             lease_global: None,
+            pending_info_done: Vec::new(),
         }
     }
+
+    pub fn finish_image_info(&mut self) {
+        for info in self.pending_info_done.drain(..) {
+            if info.is_alive() {
+                info.done();
+            }
+        }
+    }
+}
+
+/// Send queued `wp_image_description_info_v1.done` events. Call this after
+/// `Display::dispatch_clients` and before `flush_clients`.
+pub fn finish_image_info(state: &mut GefachState) {
+    state.labwc.drm.finish_image_info();
 }
 
 /// Remember the DRM node and advertise syncobj plus an empty lease device.
@@ -562,7 +582,7 @@ impl Dispatch<WpColorManagementSurfaceFeedbackV1, ()> for GefachState {
 
 impl Dispatch<WpImageDescriptionV1, bool> for GefachState {
     fn request(
-        _: &mut Self,
+        state: &mut Self,
         _: &Client,
         resource: &WpImageDescriptionV1,
         request: wp_image_description_v1::Request,
@@ -583,7 +603,7 @@ impl Dispatch<WpImageDescriptionV1, bool> for GefachState {
                     return;
                 }
                 let info = data_init.init(information, ());
-                info.done();
+                state.labwc.drm.pending_info_done.push(info);
             }
             _ => {}
         }
