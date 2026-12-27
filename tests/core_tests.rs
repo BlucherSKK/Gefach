@@ -2670,6 +2670,89 @@ fn resize_to_keeps_the_side_that_was_not_set() {
 }
 
 #[test]
+fn resize_to_then_center_follows_the_size_the_client_commits() {
+    use gefach::output::{OutputModeInfo, OutputState};
+
+    let (_display, mut state, _tmp, ids) = make_headless_state_with_views(&[("mpv", "video", 0)]);
+    let id = ids[0];
+    let dh = state.display_handle.clone();
+    let mode = OutputModeInfo {
+        width: 1920,
+        height: 1080,
+        refresh_mhz: 60_000,
+        preferred: true,
+    };
+    state.outputs.push(OutputState::new(
+        &dh,
+        "DP-1".to_string(),
+        "primary".to_string(),
+        (320, 180),
+        gefach::types::Subpixel::Unknown,
+        vec![mode],
+        mode,
+        Point::from((0, 0)),
+        Transform::Normal,
+        1.0,
+        true,
+    ));
+    state.refresh_outputs_and_notify();
+
+    state.views[0].toplevel.inner.lock().unwrap().geometry =
+        Some(Rectangle::new(Point::new(0, 0), Size::new(400, 1000)));
+    state.views[0].location = Point::from((10, 10));
+
+    let centered = |state: &gefach::state::GefachState, w: i32, h: i32| {
+        let view = state.views.iter().find(|v| v.id == id).unwrap();
+        let metrics = view.ssd_metrics(&state.theme, &state.rc);
+        let usable = state.outputs[0].usable_area;
+        let outer_w = w + metrics.border_width * 2;
+        let outer_h = h + metrics.border_width * 2 + metrics.titlebar_height;
+        let outer_x = usable.loc.x + (usable.size.w - outer_w) / 2;
+        let outer_y = usable.loc.y + (usable.size.h - outer_h) / 2;
+        Point::from((
+            outer_x + metrics.border_width,
+            outer_y + metrics.border_width + metrics.titlebar_height,
+        ))
+    };
+
+    state.execute_action(
+        &Action::ResizeTo {
+            width: Some(1280),
+            height: Some(720),
+        },
+        Some(id),
+    );
+    state.execute_action(
+        &Action::MoveToCenter {
+            outputs: "nocursor nofocus".to_string(),
+        },
+        Some(id),
+    );
+    // The buffer is still 400x1000. The center uses the configure that was just sent.
+    assert_eq!(state.views[0].location, centered(&state, 1280, 720));
+    assert_ne!(state.views[0].location, centered(&state, 400, 1000));
+
+    // Vertical video: mpv commits the aspect, not the requested box.
+    state.views[0].toplevel.inner.lock().unwrap().geometry =
+        Some(Rectangle::new(Point::new(0, 0), Size::new(405, 720)));
+    state.note_view_size_changed(id);
+    assert_eq!(state.views[0].location, centered(&state, 405, 720));
+
+    state.views[0].location = Point::from((0, 0));
+    state.execute_action(
+        &Action::MoveToCenter {
+            outputs: "nocursor nofocus".to_string(),
+        },
+        Some(id),
+    );
+    assert_eq!(
+        state.views[0].location,
+        centered(&state, 405, 720),
+        "a later center uses the committed size, not the stale configure"
+    );
+}
+
+#[test]
 fn move_to_center_outputs_monitor_cursor_and_focus() {
     use gefach::actions::parse_move_to_center_outputs;
     use gefach::output::{OutputModeInfo, OutputState};

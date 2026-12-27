@@ -722,11 +722,16 @@ fn apply_client_size(state: &mut GefachState, id: u32) {
         return;
     };
     let (x, y, w, h) = info;
+    let view_id = state.views.iter().find(|view| view.x11_window == Some(id)).map(|view| view.id);
     if let Some(view) = state.views.iter_mut().find(|view| view.x11_window == Some(id)) {
         view.location = Point::new(x, y);
         view.toplevel.inner.lock().unwrap().geometry =
             Some(Rectangle::new(Point::new(0, 0), Size::new(w.max(1) as i32, h.max(1) as i32)));
+        view.toplevel.mark_pending_size_applied();
         view.mark_ssd_dirty();
+    }
+    if let Some(view_id) = view_id {
+        state.note_view_size_changed(view_id);
     }
 }
 

@@ -147,6 +147,20 @@ pub struct InteractiveResize {
 
 const USER_SERIAL_SECS: u64 = 5;
 
+/// How long a `MoveToCenter` keeps correcting after `ResizeTo`. Clients apply
+/// the configure later, and mpv then commits the video aspect instead of the
+/// requested box. The window stays put at its top-left, so the visible center
+/// drifts up and left until we place it again.
+const CENTER_HOLD: Duration = Duration::from_secs(2);
+
+struct CenterHold {
+    view_id: u64,
+    spec: MoveToCenterOutputs,
+    /// Committed size last seen. The next different size is the client's real one.
+    seen: (i32, i32),
+    until: Instant,
+}
+
 #[derive(Debug, Clone)]
 pub struct PendingButtonPress {
     pub button: crate::config::mousebind::MouseButton,
@@ -243,6 +257,8 @@ pub struct GefachState {
     /// a reload so mako is not asked to draw in the middle of the reconfigure.
     /// Another reload before it fires postpones the same notice.
     pub reconfigure_notify_at: Option<Instant>,
+    /// `MoveToCenter` waiting for the client to commit the size it will show.
+    center_holds: Vec<CenterHold>,
 
     // Event-driven redraw & protocol sync flags
     pub needs_redraw: u64,
@@ -369,6 +385,7 @@ impl GefachState {
             pending_reconfigure: false,
             pending_output_reconfig: false,
             reconfigure_notify_at: None,
+            center_holds: Vec::new(),
             needs_redraw: u64::MAX,
             desktop_state_dirty: true,
             xwayland_sync_dirty: true,
@@ -489,6 +506,7 @@ impl GefachState {
                 self.detach_unmapped_toplevel_drag(surface);
             }
             self.place_view_if_needed(vid);
+            self.note_view_size_changed(vid);
             if let Some(idx) = self.view_index_by_id(vid) {
                 let outer = self.views[idx].outer_geometry(&self.theme, &self.rc);
                 self.mark_rect_dirty(outer);
@@ -2026,6 +2044,7 @@ impl GefachState {
     }
 
     pub fn start_move(&mut self, view_id: u64) {
+        self.drop_center_hold(view_id);
         if let Some(idx) = self.view_index_by_id(view_id) {
             self.interactive_move = Some(InteractiveMove {
                 view_id,
@@ -2039,6 +2058,7 @@ impl GefachState {
     }
 
     pub fn start_resize(&mut self, view_id: u64, edges: ResizeEdge) {
+        self.drop_center_hold(view_id);
         if let Some(idx) = self.view_index_by_id(view_id) {
             let client = self.views[idx].client_geometry();
             self.interactive_resize = Some(InteractiveResize {
@@ -2270,6 +2290,19 @@ impl GefachState {
     pub fn execute_action(&mut self, action: &Action, target_view: Option<u64>) {
         self.mark_desktop_dirty();
         let vid = target_view.or(self.active_view_id);
+        // ResizeTo then MoveToCenter share one hold. Any other action means the
+        // user placed the window themselves, so a late client commit must not yank it.
+        if !matches!(
+            action,
+            Action::ResizeTo { .. }
+                | Action::MoveToCenter { .. }
+                | Action::ForEach { .. }
+                | Action::If { .. }
+        ) {
+            if let Some(id) = vid {
+                self.drop_center_hold(id);
+            }
+        }
         match action {
             Action::None => {}
             Action::Debug => {
@@ -3067,8 +3100,23 @@ impl GefachState {
         self.output_index_at_point(self.cursor_pos).or_else(|| self.primary_output_index())
     }
 
-    fn move_view_to_center(&mut self, id: u64, spec: &MoveToCenterOutputs) {
-        self.restore_floating_geometry(id);
+    fn center_client_size(&self, id: u64) -> Option<Size<i32, Logical>> {
+        let idx = self.view_index_by_id(id)?;
+        let view = &self.views[idx];
+        // The configure is still in flight. Centering the old buffer leaves the
+        // top-left in place, and the smaller committed window sits up and to the left.
+        if let Some((w, h)) = view.toplevel.pending_unapplied_size() {
+            return Some(Size::from((w, h)));
+        }
+        Some(view.client_geometry().size)
+    }
+
+    fn place_view_at_center(
+        &mut self,
+        id: u64,
+        spec: &MoveToCenterOutputs,
+        client_size: Size<i32, Logical>,
+    ) {
         let Some(oi) = self.resolve_center_output(id, spec) else {
             return;
         };
@@ -3077,7 +3125,6 @@ impl GefachState {
             return;
         };
         let metrics = self.views[idx].ssd_metrics(&self.theme, &self.rc);
-        let client_size = self.views[idx].client_geometry().size;
         let outer_w = client_size.w + metrics.border_width * 2;
         let outer_h = client_size.h + metrics.border_width * 2 + metrics.titlebar_height;
         let outer_x = usable.loc.x + (usable.size.w - outer_w) / 2;
@@ -3095,6 +3142,67 @@ impl GefachState {
         }
         if spec.focus_window {
             self.focus_view(Some(id));
+        }
+    }
+
+    fn drop_center_hold(&mut self, id: u64) {
+        self.center_holds.retain(|hold| hold.view_id != id);
+    }
+
+    fn arm_center_hold(&mut self, id: u64, spec: &MoveToCenterOutputs, seen: (i32, i32)) {
+        if let Some(hold) = self.center_holds.iter_mut().find(|hold| hold.view_id == id) {
+            hold.spec = spec.clone();
+            hold.seen = seen;
+            hold.until = Instant::now() + CENTER_HOLD;
+            return;
+        }
+        self.center_holds.push(CenterHold {
+            view_id: id,
+            spec: spec.clone(),
+            seen,
+            until: Instant::now() + CENTER_HOLD,
+        });
+    }
+
+    /// The client committed a window size. If `MoveToCenter` just ran on a size
+    /// the client has not drawn yet, place the window again at the size it drew.
+    pub fn note_view_size_changed(&mut self, id: u64) {
+        let Some(hold_idx) = self.center_holds.iter().position(|hold| hold.view_id == id) else {
+            return;
+        };
+        if Instant::now() >= self.center_holds[hold_idx].until {
+            self.center_holds.remove(hold_idx);
+            return;
+        }
+        let Some(idx) = self.view_index_by_id(id) else {
+            self.center_holds.remove(hold_idx);
+            return;
+        };
+        let committed = self.views[idx].client_geometry().size;
+        let now = (committed.w, committed.h);
+        if self.center_holds[hold_idx].seen == now {
+            return;
+        }
+        self.views[idx].toplevel.mark_pending_size_applied();
+        let spec = self.center_holds[hold_idx].spec.clone();
+        self.place_view_at_center(id, &spec, committed);
+        if let Some(hold) = self.center_holds.iter_mut().find(|hold| hold.view_id == id) {
+            hold.seen = now;
+        }
+    }
+
+    fn move_view_to_center(&mut self, id: u64, spec: &MoveToCenterOutputs) {
+        self.restore_floating_geometry(id);
+        let Some(size) = self.center_client_size(id) else {
+            return;
+        };
+        let seen = self.view_index_by_id(id).map(|idx| {
+            let current = self.views[idx].client_geometry().size;
+            (current.w, current.h)
+        });
+        self.place_view_at_center(id, spec, size);
+        if let Some(seen) = seen {
+            self.arm_center_hold(id, spec, seen);
         }
     }
 

@@ -124,6 +124,9 @@ pub struct ToplevelInner {
     pub title_serial: u64,
     pub app_id: String,
     pub pending_size: Option<(i32, i32)>,
+    /// Set when `pending_size` has been sent and the client has not answered
+    /// with `set_window_geometry` yet. `MoveToCenter` uses this size until then.
+    pub pending_size_unapplied: bool,
     pub maximized: bool,
     pub fullscreen: bool,
     pub activated: bool,
@@ -179,7 +182,23 @@ impl ToplevelHandle {
     }
 
     pub fn set_pending_size(&self, size: Option<(i32, i32)>) {
-        self.inner.lock().unwrap().pending_size = size;
+        let mut st = self.inner.lock().unwrap();
+        st.pending_size_unapplied = size.is_some_and(|(w, h)| w > 0 && h > 0);
+        st.pending_size = size;
+    }
+
+    /// Size from the last configure the client has not applied yet.
+    /// `0` means the client picks, so that is not a size to center on.
+    pub fn pending_unapplied_size(&self) -> Option<(i32, i32)> {
+        let st = self.inner.lock().unwrap();
+        if !st.pending_size_unapplied {
+            return None;
+        }
+        st.pending_size.filter(|(w, h)| *w > 0 && *h > 0)
+    }
+
+    pub fn mark_pending_size_applied(&self) {
+        self.inner.lock().unwrap().pending_size_unapplied = false;
     }
 
     pub fn set_activated(&self, activated: bool) {
@@ -464,6 +483,7 @@ impl Dispatch<XdgSurface, Arc<Mutex<XdgSurfaceData>>> for GefachState {
                         title_serial: 0,
                         app_id: String::new(),
                         pending_size: None,
+                        pending_size_unapplied: false,
                         maximized: false,
                         fullscreen: false,
                         activated: false,
@@ -514,10 +534,16 @@ impl Dispatch<XdgSurface, Arc<Mutex<XdgSurfaceData>>> for GefachState {
             } => {
                 let rect = Rectangle::new(Point::new(x, y), Size::new(width.max(0), height.max(0)));
                 data.lock().unwrap().geometry = Some(rect);
-                if let Some(ref wl) = data.lock().unwrap().wl_surface {
-                    if let Some(idx) = state.view_index_by_surface(wl) {
-                        state.views[idx].toplevel.inner.lock().unwrap().geometry = Some(rect);
-                    }
+                let view_id = data.lock().unwrap().wl_surface.as_ref().and_then(|wl| {
+                    let idx = state.view_index_by_surface(wl)?;
+                    state.views[idx].toplevel.inner.lock().unwrap().geometry = Some(rect);
+                    // The client picked a size. It may not be the one we configured
+                    // (mpv keeps the video aspect), so a following center can correct.
+                    state.views[idx].toplevel.mark_pending_size_applied();
+                    Some(state.views[idx].id)
+                });
+                if let Some(id) = view_id {
+                    state.note_view_size_changed(id);
                 }
             }
             xdg_surface::Request::AckConfigure {
