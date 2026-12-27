@@ -62,6 +62,11 @@ pub enum Action {
         direction: String,
     },
     MoveToCursor,
+    /// Center the window. `outputs` is a space- or comma-separated list: an output
+    /// name, plus `cursor`/`nocursor` and `focus`/`nofocus`.
+    MoveToCenter {
+        outputs: String,
+    },
     GrowToEdge {
         direction: String,
     },
@@ -163,6 +168,60 @@ pub enum Action {
     },
 }
 
+/// How `MoveToCenter` reads its `outputs` parameter.
+///
+/// Tokens are separated by whitespace or commas. A token that is not one of the
+/// four keywords is an output name. `cursor` warps the pointer to the window and,
+/// when no output name is given, picks the output under the pointer. `nocursor`
+/// leaves the pointer alone. `focus` focuses the window and, when no output name
+/// and no `cursor` selection apply, picks the focused output. `nofocus` does not
+/// change focus. The last copy of a keyword wins. With nothing set, the window
+/// stays on the output that already contains it, the pointer does not move, and
+/// the window is focused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MoveToCenterOutputs {
+    pub output_name: Option<String>,
+    pub cursor_output: bool,
+    pub focus_output: bool,
+    pub warp_cursor: bool,
+    pub focus_window: bool,
+}
+
+pub fn parse_move_to_center_outputs(raw: &str) -> MoveToCenterOutputs {
+    let mut spec = MoveToCenterOutputs {
+        output_name: None,
+        cursor_output: false,
+        focus_output: false,
+        warp_cursor: false,
+        focus_window: true,
+    };
+    for token in raw.split(|c: char| c.is_whitespace() || c == ',') {
+        if token.is_empty() {
+            continue;
+        }
+        match token.to_ascii_lowercase().as_str() {
+            "cursor" => {
+                spec.warp_cursor = true;
+                spec.cursor_output = true;
+            }
+            "nocursor" => {
+                spec.warp_cursor = false;
+                spec.cursor_output = false;
+            }
+            "focus" => {
+                spec.focus_window = true;
+                spec.focus_output = true;
+            }
+            "nofocus" => {
+                spec.focus_window = false;
+                spec.focus_output = false;
+            }
+            _ => spec.output_name = Some(token.to_string()),
+        }
+    }
+    spec
+}
+
 impl Action {
     pub fn from_xml(node: Node) -> Option<Self> {
         let name = node.attribute("name")?;
@@ -236,6 +295,9 @@ impl Action {
                 direction: attr_or_child("direction").unwrap_or_else(|| "left".to_string()),
             }),
             "movetocursor" => Some(Self::MoveToCursor),
+            "movetocenter" => Some(Self::MoveToCenter {
+                outputs: attr_or_child("outputs").unwrap_or_default(),
+            }),
             "growtoedge" => Some(Self::GrowToEdge {
                 direction: attr_or_child("direction").unwrap_or_else(|| "right".to_string()),
             }),

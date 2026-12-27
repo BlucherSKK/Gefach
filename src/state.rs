@@ -38,7 +38,7 @@ use crate::wayland::xdg_shell::{
     ToplevelHandle, XdgShellState, announce_foreign_toplevel, close_foreign_toplevel,
 };
 
-use crate::actions::Action;
+use crate::actions::{Action, MoveToCenterOutputs, parse_move_to_center_outputs};
 use crate::config::keybind::Modifiers;
 use crate::config::rcxml::{
     KeyboardLayoutConfig, PlacementPolicy, RcXml, WindowSwitcherOrder, WindowSwitcherOutputFilter,
@@ -2197,6 +2197,14 @@ impl GefachState {
                     }
                 }
             }
+            Action::MoveToCenter {
+                outputs,
+            } => {
+                if let Some(id) = vid {
+                    let spec = parse_move_to_center_outputs(outputs);
+                    self.move_view_to_center(id, &spec);
+                }
+            }
             Action::GrowToEdge {
                 ..
             }
@@ -2232,6 +2240,89 @@ impl GefachState {
                     }
                 }
             }
+        }
+    }
+
+    /// Drop maximize, snap, and fullscreen so the saved floating size can be centered.
+    fn restore_floating_geometry(&mut self, id: u64) {
+        if self.views.iter().any(|v| v.id == id && v.fullscreen) {
+            self.set_view_fullscreen(id, false);
+        }
+        let Some(idx) = self.view_index_by_id(id) else {
+            return;
+        };
+        if !self.views[idx].maximized.is_any() && self.views[idx].tiled.is_none() {
+            return;
+        }
+        self.views[idx].maximized = MaximizeState::default();
+        self.views[idx].tiled = None;
+        if let Some(nat) = self.views[idx].natural_geometry.take() {
+            self.views[idx].location = nat.loc;
+            let active = Some(id) == self.active_view_id;
+            self.views[idx].send_configure(active, Some(nat.size));
+        }
+        self.views[idx].mark_ssd_dirty();
+    }
+
+    fn resolve_center_output(&self, id: u64, spec: &MoveToCenterOutputs) -> Option<usize> {
+        if let Some(name) = &spec.output_name {
+            if let Some(i) =
+                self.outputs.iter().position(|o| o.enabled && o.name.eq_ignore_ascii_case(name))
+            {
+                return Some(i);
+            }
+        }
+        if spec.cursor_output {
+            if let Some(i) = self.output_index_at_point(self.cursor_pos) {
+                return Some(i);
+            }
+        }
+        if spec.focus_output {
+            if let Some(i) = self.active_output_index() {
+                return Some(i);
+            }
+        }
+        if let Some(v) = self.views.iter().find(|v| v.id == id) {
+            let outer = v.outer_geometry(&self.theme, &self.rc);
+            let center = Point::<f64, Logical>::from((
+                outer.loc.x as f64 + outer.size.w as f64 * 0.5,
+                outer.loc.y as f64 + outer.size.h as f64 * 0.5,
+            ));
+            if let Some(i) = self.output_index_at_point(center) {
+                return Some(i);
+            }
+        }
+        self.output_index_at_point(self.cursor_pos).or_else(|| self.primary_output_index())
+    }
+
+    fn move_view_to_center(&mut self, id: u64, spec: &MoveToCenterOutputs) {
+        self.restore_floating_geometry(id);
+        let Some(oi) = self.resolve_center_output(id, spec) else {
+            return;
+        };
+        let usable = self.outputs[oi].usable_area;
+        let Some(idx) = self.view_index_by_id(id) else {
+            return;
+        };
+        let metrics = self.views[idx].ssd_metrics(&self.theme, &self.rc);
+        let client_size = self.views[idx].client_geometry().size;
+        let outer_w = client_size.w + metrics.border_width * 2;
+        let outer_h = client_size.h + metrics.border_width * 2 + metrics.titlebar_height;
+        let outer_x = usable.loc.x + (usable.size.w - outer_w) / 2;
+        let outer_y = usable.loc.y + (usable.size.h - outer_h) / 2;
+        self.views[idx].location = Point::from((
+            outer_x + metrics.border_width,
+            outer_y + metrics.border_width + metrics.titlebar_height,
+        ));
+        self.views[idx].mark_ssd_dirty();
+        if spec.warp_cursor {
+            self.clamp_cursor(Point::from((
+                outer_x as f64 + outer_w as f64 * 0.5,
+                outer_y as f64 + outer_h as f64 * 0.5,
+            )));
+        }
+        if spec.focus_window {
+            self.focus_view(Some(id));
         }
     }
 

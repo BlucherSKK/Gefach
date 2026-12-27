@@ -2535,3 +2535,119 @@ fn window_switcher_order_preview_unshade_and_thumbnail_style() {
     assert_eq!(order_after, order_before);
     assert_eq!(state.active_view_id, Some(a));
 }
+
+#[test]
+fn move_to_center_outputs_monitor_cursor_and_focus() {
+    use gefach::actions::parse_move_to_center_outputs;
+    use gefach::output::{OutputModeInfo, OutputState};
+
+    let named = parse_move_to_center_outputs("HDMI-A-1, cursor nofocus");
+    assert_eq!(named.output_name.as_deref(), Some("HDMI-A-1"));
+    assert!(named.warp_cursor);
+    assert!(named.cursor_output);
+    assert!(!named.focus_window);
+    assert!(!named.focus_output);
+
+    let defaults = parse_move_to_center_outputs("");
+    assert!(defaults.output_name.is_none());
+    assert!(!defaults.warp_cursor);
+    assert!(defaults.focus_window);
+
+    let cursor_then_off = parse_move_to_center_outputs("cursor nocursor");
+    assert!(!cursor_then_off.warp_cursor);
+    assert!(!cursor_then_off.cursor_output);
+
+    let (_display, mut state, _tmp, ids) =
+        make_headless_state_with_views(&[("app-a", "Window A", 0), ("app-b", "Window B", 0)]);
+    let dh = state.display_handle.clone();
+    let mode = OutputModeInfo {
+        width: 1280,
+        height: 720,
+        refresh_mhz: 60_000,
+        preferred: true,
+    };
+    state.outputs.push(OutputState::new(
+        &dh,
+        "DP-1".to_string(),
+        "primary".to_string(),
+        (320, 180),
+        gefach::types::Subpixel::Unknown,
+        vec![mode],
+        mode,
+        Point::from((0, 0)),
+        Transform::Normal,
+        1.0,
+        true,
+    ));
+    state.outputs.push(OutputState::new(
+        &dh,
+        "HDMI-A-1".to_string(),
+        "secondary".to_string(),
+        (320, 180),
+        gefach::types::Subpixel::Unknown,
+        vec![mode],
+        mode,
+        Point::from((1280, 0)),
+        Transform::Normal,
+        1.0,
+        false,
+    ));
+    state.refresh_outputs_and_notify();
+
+    let (a, b) = (ids[0], ids[1]);
+    state.views.iter_mut().find(|v| v.id == a).unwrap().location = Point::from((40, 40));
+    state.views.iter_mut().find(|v| v.id == b).unwrap().location = Point::from((80, 80));
+    state.focus_view(Some(b));
+    state.cursor_pos = Point::from((100.0, 100.0));
+    let cursor_before = state.cursor_pos;
+
+    state.execute_action(
+        &Action::MoveToCenter {
+            outputs: "HDMI-A-1 nocursor nofocus".to_string(),
+        },
+        Some(a),
+    );
+    assert_eq!(state.active_view_id, Some(b));
+    assert_eq!(state.cursor_pos, cursor_before);
+    let usable = state.outputs.iter().find(|o| o.name == "HDMI-A-1").unwrap().usable_area;
+    let outer =
+        state.views.iter().find(|v| v.id == a).unwrap().outer_geometry(&state.theme, &state.rc);
+    let cx = outer.loc.x + outer.size.w / 2;
+    let cy = outer.loc.y + outer.size.h / 2;
+    let ux = usable.loc.x + usable.size.w / 2;
+    let uy = usable.loc.y + usable.size.h / 2;
+    assert!((cx - ux).abs() <= 1);
+    assert!((cy - uy).abs() <= 1);
+    assert!(outer.loc.x >= 1280);
+
+    state.cursor_pos = Point::from((200.0, 200.0));
+    state.execute_action(
+        &Action::MoveToCenter {
+            outputs: "cursor nofocus".to_string(),
+        },
+        Some(a),
+    );
+    assert_eq!(state.active_view_id, Some(b));
+    let outer =
+        state.views.iter().find(|v| v.id == a).unwrap().outer_geometry(&state.theme, &state.rc);
+    assert!(outer.loc.x < 1280, "cursor token uses the output under the pointer");
+    let mid_x = outer.loc.x as f64 + outer.size.w as f64 * 0.5;
+    let mid_y = outer.loc.y as f64 + outer.size.h as f64 * 0.5;
+    assert!((state.cursor_pos.x - mid_x).abs() < 1.0);
+    assert!((state.cursor_pos.y - mid_y).abs() < 1.0);
+
+    state.views.iter_mut().find(|v| v.id == b).unwrap().location = Point::from((1500, 80));
+    state.focus_view(Some(b));
+    state.cursor_pos = Point::from((100.0, 100.0));
+    state.execute_action(
+        &Action::MoveToCenter {
+            outputs: "focus nocursor".to_string(),
+        },
+        Some(a),
+    );
+    assert_eq!(state.active_view_id, Some(a));
+    assert_eq!(state.cursor_pos, Point::from((100.0, 100.0)));
+    let outer =
+        state.views.iter().find(|v| v.id == a).unwrap().outer_geometry(&state.theme, &state.rc);
+    assert!(outer.loc.x >= 1280, "focus token uses the focused window's output");
+}

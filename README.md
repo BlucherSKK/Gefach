@@ -108,6 +108,111 @@ The installer:
 
 Options: `--user-only`, `--force-config`, `--no-wizard`.
 
+## Window switcher
+
+`<windowSwitcher>` in `rc.xml` controls `NextWindow` and `PreviousWindow`. Each field is an attribute of `<windowSwitcher>` or a child element with the same name. Booleans accept `yes`/`true`/`on`/`1` and `no`/`false`/`off`/`0`.
+
+```xml
+<windowSwitcher preview="yes" outlines="yes" unshade="yes" order="focus">
+  <osd show="yes" style="classic" output="all" />
+</windowSwitcher>
+```
+
+| Field | Default | Values |
+| --- | --- | --- |
+| `preview` | `yes` | `yes`, `no` |
+| `outlines` | `yes` | `yes`, `no` |
+| `unshade` | `yes` | `yes`, `no` |
+| `order` | `focus` | `focus`, `age` |
+| `show` | `yes` | `yes`, `no` |
+| `osd style` | `classic` | `classic`, `thumbnail` |
+| `osd output` | `all` | `all`, `cursor`, `focused`, `primary`, or an output name |
+
+`preview="yes"` raises the highlighted window, unminimizes it, and gives it keyboard focus while the cycle is open. Releasing the cycle without choosing restores focus, stacking, shade, and minimize. `preview="no"` only moves the highlight in the OSD.
+
+`outlines="yes"` draws a frame around the highlighted window on every monitor the window crosses. The frame is independent of `show` and `output`. `outlines="no"` draws no frame.
+
+`unshade="yes"` rolls a shaded window down while it is highlighted. Choosing it leaves it unshaded. Cancelling the cycle shades it again. `NextWindowImmediate` and `PreviousWindowImmediate` also leave the chosen window unshaded when this is `yes`. They do not open the OSD and do not use `preview`.
+
+`order="focus"` lists windows by focus history. Windows that were never focused follow, newest stacking position first. The first step moves to the previously focused window. `order="age"` lists windows by creation order, and the first step moves to the next one after the focused window. Both lists are the current workspace and skip windows with `skipTaskbar`. Minimized windows stay in the list.
+
+`show="no"`, on `<windowSwitcher>` or on `<osd>`, hides the OSD. The cycle still runs.
+
+`style="classic"` is a vertical list of window titles. `style="thumbnail"` is a grid of up to four columns. Each cell shows the window's surface, scaled into a 160×96 well, with the title underneath. `style` is read only from `<osd>`. Any value other than `thumbnail` is `classic`. Any `order` other than `age` is `focus`.
+
+`output` chooses which monitors draw the OSD:
+
+- `all` draws it on every monitor.
+- `cursor`, `pointer`, and `mouse` draw it on the monitor under the pointer. If the pointer is on no monitor, the primary monitor is used.
+- `focused` and `active` draw it on the monitor of the focused window.
+- `primary` draws it on the primary monitor.
+- Any other text is an output name, matched without case. An unknown name falls back to the primary monitor.
+
+`output` may sit on `<windowSwitcher>` or on `<osd>`. The cycle stays open while Alt or Super, whichever opened it, remains held.
+
+## Actions
+
+Actions are the commands in `<keybind>`, `<mousebind>`, and menu items. A window action uses the window from the pointer or the menu item. If that is missing, it uses the focused window. Each parameter is either an attribute or a child element with the same name.
+
+### MoveToCenter
+
+`MoveToCenter` places the window in the middle of one monitor. A maximized, snapped, or fullscreen window first returns to the floating size it had before that state.
+
+The `outputs` value is a list separated by spaces or commas:
+
+- An output name, such as `HDMI-A-1`, selects that monitor. A name that matches no enabled output is skipped.
+- `cursor` moves the pointer to the center of the window. When no output name is present, it also selects the monitor under the pointer.
+- `nocursor` leaves the pointer where it is and does not select the pointer's monitor.
+- `focus` gives the window keyboard focus. When no output name is present and `cursor` is not selecting a monitor, it selects the monitor of the focused window.
+- `nofocus` does not change focus and does not select the focused monitor.
+
+The last copy of a keyword wins. Those four words are reserved, so an output with one of those names cannot be selected by this parameter. A named monitor wins over `cursor` and `focus`. `cursor` wins over `focus` when both would choose a monitor. With `outputs` omitted, the window stays on the monitor that already contains it, the pointer does not move, and the window is focused. If that monitor cannot be found, Gefach uses the monitor under the pointer, then the primary monitor.
+
+```xml
+<keybind key="W-c">
+  <action name="MoveToCenter" outputs="HDMI-A-1 cursor nofocus" />
+</keybind>
+```
+
+### Window
+
+- `Close` asks the client to close. `Kill` does the same `send_close`. It does not destroy the client.
+- `Focus` focuses the window and switches to its workspace when needed. `Unfocus` clears focus. `Raise` and `Lower` change stacking order.
+- `Iconify` minimizes the window and focuses the next visible window on the current workspace.
+- `Move` starts an interactive move. `Resize` starts an interactive resize from the border under the pointer, or from the corner nearest the pointer.
+- `MoveTo` sets the client origin to `x` and `y`. `MoveRelative` adds `x` and `y` to that origin.
+- `ResizeTo` sets the client size to `width` and `height`. `ResizeRelative` shifts the edges by `left`, `right`, `top`, and `bottom`. The client stays at least 100 by 60.
+- `MoveToEdge` moves the window against one side of the usable area under the pointer. `direction` is `left`, `right`, `up`/`top`, or `down`/`bottom`.
+- `MoveToCursor` places the window center on the pointer.
+- `MoveToOutput` moves the window to the center of another monitor without resizing it. `output` is a monitor name. Without a name, `direction` is `left`/`prev`/`previous` or anything else, which means the next monitor in list order. `wrap="yes"` wraps at the ends.
+- `FitToOutput` shrinks the window until it fits the usable area under the pointer and clamps it inside that area.
+- `AutoPlace` runs placement again. `policy` is `cascade`, `center`, `automatic`, or `cursor`. The configured policy is restored afterwards.
+- `Maximize`, `UnMaximize`, and `ToggleMaximize` take `direction`: `both` (default), `horizontal`, or `vertical`.
+- `ToggleFullscreen`, `SetFullscreen`, and `UnsetFullscreen` cover the whole output. Fullscreen hides server-side decorations.
+- `Shade`, `Unshade`, and `ToggleShade` roll the window up to its titlebar.
+- `ToggleDecorations` flips server-side decorations. `SetDecorations` turns them off when `decorations` is `none` and on for any other value.
+- `ToggleAlwaysOnTop`, `ToggleAlwaysOnBottom`, and `ToggleOmnipresent` toggle the top layer, the bottom layer, and visibility on every workspace.
+- `SnapToEdge` and `ToggleSnapToEdge` snap to `direction`: `left`, `right`, `up`/`top`, `down`/`bottom`, or a corner such as `top-left`. `combine="yes"` merges the new edge with the current snap. Neither action unsnaps. `UnSnap` clears maximize and snap and restores the saved geometry.
+- `SnapToRegion` and `ToggleSnapToRegion` size the window to a `<region name="...">` from `rc.xml`. The region is found by `region`. Neither action unsnaps.
+- `SendToDesktop` moves the window to another workspace. `to` is `left`/`prev`/`previous`, `right`/`next`, `current`, `last`, a 1-based number, or a workspace name. `follow` switches there too (default yes). `wrap` wraps at the ends (default yes).
+- `NextWindow` and `PreviousWindow` open the window switcher and step through windows on the current workspace, including minimized ones. The cycle stays up while Alt or Super, whichever opened it, is held. `NextWindowImmediate` and `PreviousWindowImmediate` activate the next or previous window without the switcher.
+
+`GrowToEdge` and `ShrinkToEdge` are accepted in the config and do nothing.
+
+### Session, desktops, and input
+
+- `None` does nothing. `Debug` writes outputs, views, the workspace, and the pointer position to the log.
+- `Execute` runs `command` (or `execute`) asynchronously. `Exit` stops the compositor. `Reconfigure` reloads configuration. `ShowMenu` opens `menu` (default `root-menu`). `atCursor` defaults to yes.
+- `GoToDesktop` switches workspace. `to` and `wrap` use the same values as `SendToDesktop`.
+- `ToggleShowDesktop` minimizes every visible window on the current workspace. The next call restores that set.
+- `FocusOutput` moves the pointer to the center of a monitor. `MoveToOutput` uses the same `output`, `direction`, and `wrap` fields, but moves the focused or target window.
+- `ToggleKeybinds` ignores keybinds until it is run again. `ToggleKeybinds` itself still runs while they are ignored.
+- `WarpCursor` moves the pointer to absolute logical `x` and `y`. The `to` value is ignored. `HideCursor` hides the pointer until it moves.
+- `NextLayout`, `PreviousLayout` (`PrevLayout` is the same), and `SetLayout` change the keyboard layout. `SetLayout` reads `layout` or `to`.
+- `If` always runs the actions inside `<then>`. The condition is not evaluated, and `<else>` is ignored. `ForEach` runs its nested actions, or the actions inside `<then>`, once for every window.
+
+`VirtualOutputAdd` and `VirtualOutputRemove` are accepted in the config and do nothing.
+
 ## Build & Test
 
 ```bash

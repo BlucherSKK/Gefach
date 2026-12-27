@@ -108,6 +108,111 @@ Das Installationsskript:
 
 Optionen: `--user-only`, `--force-config`, `--no-wizard`.
 
+## Fensterwechsler
+
+`<windowSwitcher>` in `rc.xml` steuert `NextWindow` und `PreviousWindow`. Ein Feld ist ein Attribut von `<windowSwitcher>` oder ein Kindelement mit demselben Namen. Boolesche Werte sind `yes`/`true`/`on`/`1` und `no`/`false`/`off`/`0`.
+
+```xml
+<windowSwitcher preview="yes" outlines="yes" unshade="yes" order="focus">
+  <osd show="yes" style="classic" output="all" />
+</windowSwitcher>
+```
+
+| Feld | Vorgabe | Werte |
+| --- | --- | --- |
+| `preview` | `yes` | `yes`, `no` |
+| `outlines` | `yes` | `yes`, `no` |
+| `unshade` | `yes` | `yes`, `no` |
+| `order` | `focus` | `focus`, `age` |
+| `show` | `yes` | `yes`, `no` |
+| `osd style` | `classic` | `classic`, `thumbnail` |
+| `osd output` | `all` | `all`, `cursor`, `focused`, `primary` oder ein Output-Name |
+
+`preview="yes"` hebt das markierte Fenster an, holt es aus dem minimierten Zustand und gibt ihm den Tastaturfokus, solange der Zyklus offen ist. Abbrechen stellt Fokus, Stapelreihenfolge, Shade und Minimize wieder her. `preview="no"` bewegt nur die Markierung im OSD.
+
+`outlines="yes"` zeichnet einen Rahmen um das markierte Fenster auf jedem Monitor, den das Fenster schneidet. Der Rahmen hängt nicht an `show` und `output`. `outlines="no"` zeichnet keinen Rahmen.
+
+`unshade="yes"` rollt ein beschattetes Fenster auf, solange es markiert ist. Die Auswahl lässt Shade aus. Abbrechen stellt Shade wieder her. `NextWindowImmediate` und `PreviousWindowImmediate` lassen das gewählte Fenster bei `yes` ebenfalls unbeschattet. Sie öffnen kein OSD und nutzen `preview` nicht.
+
+`order="focus"` folgt der Fokus-Geschichte. Fenster ohne Eintrag folgen danach, die obersten im Stapel zuerst. Der erste Schritt trifft das zuvor fokussierte Fenster. `order="age"` folgt der Erzeugungsreihenfolge, der erste Schritt nimmt das Fenster nach dem fokussierten. Beide Listen sind der aktuelle Arbeitsbereich ohne Fenster mit `skipTaskbar`. Minimierte Fenster bleiben in der Liste.
+
+`show="no"` auf `<windowSwitcher>` oder auf `<osd>` blendet das OSD aus. Der Zyklus läuft weiter.
+
+`style="classic"` ist eine senkrechte Liste der Titel. `style="thumbnail"` ist ein Gitter mit höchstens vier Spalten. Jede Zelle zeigt die Fensterfläche, eingepasst in ein Feld von 160×96, und darunter den Titel. `style` wird nur aus `<osd>` gelesen. Jeder Wert außer `thumbnail` ist `classic`. Jeder `order` außer `age` ist `focus`.
+
+`output` wählt die Monitore, auf denen das OSD erscheint:
+
+- `all` zeichnet es auf jedem Monitor.
+- `cursor`, `pointer` und `mouse` zeichnen es auf dem Monitor unter dem Zeiger. Liegt der Zeiger auf keinem Monitor, gilt der primäre.
+- `focused` und `active` zeichnen es auf dem Monitor des fokussierten Fensters.
+- `primary` zeichnet es auf dem primären Monitor.
+- Jeder andere Text ist ein Output-Name ohne Berücksichtigung der Großschreibung. Ein unbekannter Name fällt auf den primären Monitor zurück.
+
+`output` darf auf `<windowSwitcher>` oder auf `<osd>` stehen. Der Zyklus bleibt offen, solange Alt oder Super gehalten wird, je nachdem womit er geöffnet wurde.
+
+## Actions
+
+Actions sind die Befehle in `<keybind>`, `<mousebind>` und Menüeinträgen. Eine Fenster-Action nimmt das Fenster unter dem Zeiger oder aus dem Menüeintrag. Fehlt das, gilt das fokussierte Fenster. Ein Parameter ist ein Attribut oder ein Kindelement mit demselben Namen.
+
+### MoveToCenter
+
+`MoveToCenter` setzt das Fenster in die Mitte eines Monitors. Ein maximiertes, eingerastetes oder Vollbildfenster kehrt zuerst zur schwebenden Größe vor diesem Zustand zurück.
+
+`outputs` ist eine Liste, getrennt durch Leerzeichen oder Kommas:
+
+- Ein Output-Name, zum Beispiel `HDMI-A-1`, wählt diesen Monitor. Ein Name ohne passenden eingeschalteten Output wird übergangen.
+- `cursor` setzt den Zeiger in die Fenstermitte. Ohne Output-Namen wählt es außerdem den Monitor unter dem Zeiger.
+- `nocursor` lässt den Zeiger liegen und wählt seinen Monitor nicht.
+- `focus` gibt dem Fenster den Tastaturfokus. Ohne Output-Namen, und wenn `cursor` keinen Monitor wählt, gilt der Monitor des fokussierten Fensters.
+- `nofocus` ändert den Fokus nicht und wählt den Monitor des fokussierten Fensters nicht.
+
+Das letzte Vorkommen eines Schlüsselworts gewinnt. Diese vier Wörter sind reserviert, ein Output mit einem solchen Namen lässt sich darüber nicht wählen. Ein Monitorname schlägt `cursor` und `focus`. Wenn beide einen Monitor wählen würden, gewinnt `cursor`. Ohne `outputs` bleibt das Fenster auf dem Monitor, der es schon enthält, der Zeiger bleibt liegen, und das Fenster erhält den Fokus. Lässt sich der Monitor nicht bestimmen, nimmt Gefach den Monitor unter dem Zeiger und danach den primären.
+
+```xml
+<keybind key="W-c">
+  <action name="MoveToCenter" outputs="HDMI-A-1 cursor nofocus" />
+</keybind>
+```
+
+### Fenster
+
+- `Close` bittet den Client zu schließen. `Kill` sendet dasselbe `send_close` und beendet den Client nicht.
+- `Focus` fokussiert das Fenster und wechselt bei Bedarf auf seinen Arbeitsbereich. `Unfocus` nimmt den Fokus weg. `Raise` und `Lower` ändern die Stapelreihenfolge.
+- `Iconify` minimiert das Fenster und fokussiert das nächste sichtbare Fenster des aktuellen Bereichs.
+- `Move` startet ein interaktives Verschieben. `Resize` startet eine Größenänderung an der Rahmenkante unter dem Zeiger oder an der nächstliegenden Ecke.
+- `MoveTo` setzt den Ursprung der Clientfläche auf `x` und `y`. `MoveRelative` addiert `x` und `y`.
+- `ResizeTo` setzt die Clientgröße auf `width` und `height`. `ResizeRelative` verschiebt die Kanten um `left`, `right`, `top` und `bottom`. Der Client bleibt mindestens 100 auf 60.
+- `MoveToEdge` schiebt das Fenster an eine Seite der nutzbaren Fläche unter dem Zeiger. `direction` ist `left`, `right`, `up`/`top` oder `down`/`bottom`.
+- `MoveToCursor` legt die Fenstermitte auf den Zeiger.
+- `MoveToOutput` schiebt das Fenster in die Mitte eines anderen Monitors, ohne die Größe zu ändern. `output` ist ein Monitorname. Ohne Namen bedeutet `direction` `left`/`prev`/`previous` den vorherigen Output in der Liste, jeder andere Wert den nächsten. `wrap="yes"` wickelt an den Enden um.
+- `FitToOutput` verkleinert das Fenster, bis es in die nutzbare Fläche unter dem Zeiger passt, und hält es darin.
+- `AutoPlace` platziert das Fenster neu. `policy` ist `cascade`, `center`, `automatic` oder `cursor`. Danach gilt wieder die Policy aus der Konfiguration.
+- `Maximize`, `UnMaximize` und `ToggleMaximize` nehmen `direction`: `both` (Vorgabe), `horizontal` oder `vertical`.
+- `ToggleFullscreen`, `SetFullscreen` und `UnsetFullscreen` füllen den ganzen Output. Im Vollbild sind die serverseitigen Dekorationen aus.
+- `Shade`, `Unshade` und `ToggleShade` rollen das Fenster auf die Titelleiste und wieder auf.
+- `ToggleDecorations` schaltet serverseitige Dekorationen um. `SetDecorations` schaltet sie bei `decorations="none"` aus und bei jedem anderen Wert an.
+- `ToggleAlwaysOnTop`, `ToggleAlwaysOnBottom` und `ToggleOmnipresent` schalten die obere Ebene, die untere Ebene und die Sichtbarkeit auf jedem Arbeitsbereich um.
+- `SnapToEdge` und `ToggleSnapToEdge` rasten an `direction` ein: `left`, `right`, `up`/`top`, `down`/`bottom` oder eine Ecke wie `top-left`. `combine="yes"` verbindet die neue Kante mit dem aktuellen Snap. Keine der beiden Actions löst den Snap. `UnSnap` hebt Maximize und Snap auf und stellt die gespeicherte Geometrie wieder her.
+- `SnapToRegion` und `ToggleSnapToRegion` setzen das Fenster auf eine `<region name="...">` aus `rc.xml`. Der Name steht in `region`. Keine der beiden Actions löst den Snap.
+- `SendToDesktop` verschiebt das Fenster auf einen anderen Bereich. `to` ist `left`/`prev`/`previous`, `right`/`next`, `current`, `last`, eine Nummer ab 1 oder ein Bereichsname. `follow` wechselt mit (Vorgabe ja). `wrap` wickelt an den Enden um (Vorgabe ja).
+- `NextWindow` und `PreviousWindow` öffnen den Fensterwechsler und gehen die Fenster des aktuellen Bereichs durch, auch minimierte. Der Zyklus bleibt offen, solange Alt oder Super gehalten wird, je nachdem womit er geöffnet wurde. `NextWindowImmediate` und `PreviousWindowImmediate` aktivieren das nächste oder vorherige Fenster ohne Wechsler.
+
+`GrowToEdge` und `ShrinkToEdge` werden in der Konfiguration angenommen und tun nichts.
+
+### Sitzung, Arbeitsbereiche und Eingabe
+
+- `None` tut nichts. `Debug` schreibt Ausgaben, Fenster, den Arbeitsbereich und die Zeigerposition ins Log.
+- `Execute` startet `command` (oder `execute`) asynchron. `Exit` beendet den Compositor. `Reconfigure` liest die Konfiguration neu. `ShowMenu` öffnet `menu` (Vorgabe `root-menu`). `atCursor` ist standardmäßig ja.
+- `GoToDesktop` wechselt den Arbeitsbereich. `to` und `wrap` gelten wie bei `SendToDesktop`.
+- `ToggleShowDesktop` minimiert jedes sichtbare Fenster des aktuellen Bereichs. Der nächste Aufruf stellt diese Menge wieder her.
+- `FocusOutput` setzt den Zeiger in die Mitte eines Monitors. `output`, `direction` und `wrap` gelten wie bei `MoveToOutput`. `MoveToOutput` bewegt das Fenster, nicht den Zeiger.
+- `ToggleKeybinds` ignoriert Tastenbindungen, bis die Action erneut läuft. `ToggleKeybinds` selbst läuft in diesem Zustand weiter.
+- `WarpCursor` setzt den Zeiger auf absolute logische `x` und `y`. Der Wert `to` wird ignoriert. `HideCursor` versteckt den Zeiger, bis er sich bewegt.
+- `NextLayout`, `PreviousLayout` (dasselbe wie `PrevLayout`) und `SetLayout` wechseln das Tastaturlayout. `SetLayout` liest `layout` oder `to`.
+- `If` führt immer die Actions in `<then>` aus. Die Bedingung wird nicht geprüft, `<else>` entfällt. `ForEach` führt die verschachtelten Actions oder die Actions in `<then>` einmal für jedes Fenster aus.
+
+`VirtualOutputAdd` und `VirtualOutputRemove` werden in der Konfiguration angenommen und tun nichts.
+
 ## Bauen & Testen
 
 ```bash
