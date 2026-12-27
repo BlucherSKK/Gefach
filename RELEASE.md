@@ -1,6 +1,6 @@
 # Gefach 0.1.5
 
-0.1.5 fixes input that reached the right window and then went nowhere: the pointer shape over client content, the keyboard for a layer-shell launcher, and X11 clients left hanging on a dead display socket.
+0.1.5 fixes input that reached the right window and then went nowhere: the pointer shape over client content, the keyboard for a layer-shell launcher, and X11 clients left hanging on a dead display socket. The window switcher loads Firefox and Vesktop icons, and Alt-Tab delivers the keyboard and the wheel without a click.
 
 ## Pointer
 
