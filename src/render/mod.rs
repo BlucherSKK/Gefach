@@ -20,12 +20,15 @@ pub mod software;
 
 use wayland_protocols_wlr::layer_shell::v1::server::zwlr_layer_shell_v1::Layer;
 use wayland_server::Resource;
+use wayland_server::protocol::wl_shm::Format as ShmFormat;
 use wayland_server::protocol::wl_surface::WlSurface;
 
 use crate::state::GefachState;
 use crate::theme::color::Rgba;
 use crate::types::{Color32F, Logical, PixelBuffer, Point, Rectangle, Size};
+use crate::view::View;
 use crate::wayland::compositor::SurfaceData;
+use crate::wayland::shm::BufferData;
 
 #[derive(Debug, Clone)]
 pub enum RenderItem {
@@ -45,37 +48,151 @@ pub enum RenderItem {
     },
 }
 
+#[inline]
+fn intersects(a: Rectangle<i32, Logical>, b: Rectangle<i32, Logical>) -> bool {
+    a.size.w > 0
+        && a.size.h > 0
+        && a.loc.x < b.loc.x + b.size.w
+        && a.loc.x + a.size.w > b.loc.x
+        && a.loc.y < b.loc.y + b.size.h
+        && a.loc.y + a.size.h > b.loc.y
+}
+
+#[inline]
+fn push_solid_culled(
+    items: &mut Vec<RenderItem>,
+    viewport: Rectangle<i32, Logical>,
+    rect: Rectangle<i32, Logical>,
+    color: Color32F,
+) {
+    if intersects(rect, viewport) {
+        items.push(RenderItem::Solid {
+            rect,
+            color,
+        });
+    }
+}
+
+#[inline]
+fn push_pixel_culled(
+    items: &mut Vec<RenderItem>,
+    viewport: Rectangle<i32, Logical>,
+    buffer: PixelBuffer,
+    pos: Point<i32, Logical>,
+    size: Size<i32, Logical>,
+) {
+    if intersects(Rectangle::new(pos, size), viewport) {
+        items.push(RenderItem::Pixel {
+            buffer,
+            pos,
+            size,
+        });
+    }
+}
+
 pub(crate) fn push_surface_tree(
     items: &mut Vec<RenderItem>,
     surface: &WlSurface,
     origin: Point<i32, Logical>,
+) {
+    push_surface_tree_culled(items, surface, origin, None);
+}
+
+fn push_surface_tree_culled(
+    items: &mut Vec<RenderItem>,
+    surface: &WlSurface,
+    origin: Point<i32, Logical>,
+    viewport: Option<Rectangle<i32, Logical>>,
 ) {
     let Some(sd) = SurfaceData::of(surface) else {
         return;
     };
     let (size, subs) = {
         let st = sd.inner.lock().unwrap();
-        let children: Vec<(WlSurface, Point<i32, Logical>)> = st
-            .subsurfaces
-            .iter()
-            .filter_map(|s| {
-                let csd = SurfaceData::of(s)?;
-                let pos = csd.inner.lock().unwrap().subsurface_pos;
-                Some((s.clone(), pos))
-            })
-            .collect();
-        (st.logical_size(), children)
+        let sz = st.logical_size();
+        if st.subsurfaces.is_empty() {
+            (sz, Vec::new())
+        } else {
+            let children: Vec<(WlSurface, Point<i32, Logical>)> = st
+                .subsurfaces
+                .iter()
+                .filter_map(|s| {
+                    let csd = SurfaceData::of(s)?;
+                    let pos = csd.inner.lock().unwrap().subsurface_pos;
+                    Some((s.clone(), pos))
+                })
+                .collect();
+            (sz, children)
+        }
     };
     if size.w > 0 && size.h > 0 {
-        items.push(RenderItem::Surface {
-            surface: surface.clone(),
-            pos: origin,
-            size,
-        });
+        let visible = viewport.is_none_or(|vp| intersects(Rectangle::new(origin, size), vp));
+        if visible {
+            items.push(RenderItem::Surface {
+                surface: surface.clone(),
+                pos: origin,
+                size,
+            });
+        }
     }
     for (sub, offset) in subs {
-        push_surface_tree(items, &sub, Point::new(origin.x + offset.x, origin.y + offset.y));
+        push_surface_tree_culled(
+            items,
+            &sub,
+            Point::new(origin.x + offset.x, origin.y + offset.y),
+            viewport,
+        );
     }
+}
+
+fn view_is_opaque_fullscreen_covering(
+    view: &View,
+    current_ws: usize,
+    out_geo: Rectangle<i32, Logical>,
+) -> bool {
+    if !view.fullscreen || view.shaded || !view.is_visible_on_workspace(current_ws) {
+        return false;
+    }
+    let Some(surface) = view.toplevel.try_wl_surface() else {
+        return false;
+    };
+    let Some(sd) = SurfaceData::of(&surface) else {
+        return false;
+    };
+    let (alpha, buf, surf_size, has_subs) = {
+        let st = sd.inner.lock().unwrap();
+        (st.alpha, st.buffer.clone(), st.logical_size(), !st.subsurfaces.is_empty())
+    };
+    if alpha < 0.999 || has_subs {
+        return false;
+    }
+    let Some(buf) = buf else {
+        return false;
+    };
+    let opaque = match buf.data::<BufferData>() {
+        Some(BufferData::Shm(spec)) => {
+            matches!(spec.format, ShmFormat::Xrgb8888 | ShmFormat::Xbgr8888)
+        }
+        Some(BufferData::SinglePixel {
+            a,
+            ..
+        }) => *a == u32::MAX,
+        Some(BufferData::Dmabuf(d)) => {
+            d.format == crate::types::Fourcc::XRGB8888.0
+                || d.format == crate::types::Fourcc::XBGR8888.0
+        }
+        None => false,
+    };
+    if !opaque {
+        return false;
+    }
+    let win_geo = view.toplevel.geometry();
+    let origin: Point<i32, Logical> =
+        Point::new(view.location.x - win_geo.loc.x, view.location.y - win_geo.loc.y);
+    origin.x <= out_geo.loc.x
+        && origin.y <= out_geo.loc.y
+        && origin.x + surf_size.w >= out_geo.loc.x + out_geo.size.w
+        && origin.y + surf_size.h >= out_geo.loc.y + out_geo.size.h
 }
 
 /// Surfaces painted in this frame, in back-to-front order.
@@ -98,14 +215,21 @@ pub fn collect_output_render_items(
     output_name: &str,
     show_cursor: bool,
 ) -> Vec<RenderItem> {
-    crate::protocols::shell::publish_desktop(state);
-    crate::xwayland::sync_views(state);
+    if state.desktop_state_dirty {
+        state.desktop_state_dirty = false;
+        crate::protocols::shell::publish_desktop(state);
+    }
+    if state.xwayland_sync_dirty {
+        state.xwayland_sync_dirty = false;
+        crate::xwayland::sync_views(state);
+    }
     let mut items = Vec::new();
     let Some(out_idx) = state.outputs.iter().position(|o| o.name == output_name) else {
         return items;
     };
     let out_geo = state.outputs[out_idx].logical_geometry();
     let out_loc = out_geo.loc;
+    let viewport = Rectangle::new(Point::new(0, 0), out_geo.size);
 
     let to_local = |pt: Point<i32, Logical>| -> Point<i32, Logical> {
         Point::new(pt.x - out_loc.x, pt.y - out_loc.y)
@@ -114,84 +238,166 @@ pub fn collect_output_render_items(
     // 1. Session lock screen replaces everything below when active.
     if state.session_locked {
         if let Some(lock_surface) = state.lock_surfaces.get(output_name) {
-            push_surface_tree(&mut items, lock_surface.wl_surface(), Point::new(0, 0));
+            push_surface_tree_culled(
+                &mut items,
+                lock_surface.wl_surface(),
+                Point::new(0, 0),
+                Some(viewport),
+            );
         }
         if show_cursor && !state.cursor_hidden {
-            push_cursor(&mut items, state, out_loc);
+            push_cursor(&mut items, state, out_loc, viewport);
         }
         return items;
+    }
+
+    let current_ws = state.workspaces.current;
+
+    // Check if an opaque fullscreen view completely covers this output so occluded
+    // background layers and views underneath can be skipped.
+    let mut occluding: Option<(crate::view::StackingLayer, usize)> = None;
+    for layer in [
+        crate::view::StackingLayer::Top,
+        crate::view::StackingLayer::Normal,
+        crate::view::StackingLayer::Bottom,
+    ] {
+        if let Some(idx) = state
+            .views
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, v)| {
+                v.stacking == layer && view_is_opaque_fullscreen_covering(v, current_ws, out_geo)
+            })
+            .map(|(i, _)| i)
+        {
+            occluding = Some((layer, idx));
+            break;
+        }
     }
 
     let push_layers = |items: &mut Vec<RenderItem>, target: Layer| {
         let layers = state.outputs[out_idx].layer_map.layers_on(target);
         for (ls, geo) in layers {
-            push_surface_tree(items, &ls.wl_surface(), geo.loc);
+            push_surface_tree_culled(items, &ls.wl_surface(), geo.loc, Some(viewport));
         }
     };
 
-    // 2. Background & Bottom layer-shell surfaces
-    push_layers(&mut items, Layer::Background);
-    push_layers(&mut items, Layer::Bottom);
+    // 2. Background & Bottom layer-shell surfaces (skipped if covered by opaque fullscreen)
+    if occluding.is_none() {
+        push_layers(&mut items, Layer::Background);
+        push_layers(&mut items, Layer::Bottom);
+    }
 
     // 3. Snap preview overlay (below windows if configured)
     if !state.rc.snap_overlay_on_top {
-        push_snap_preview(&mut items, state, out_loc);
+        push_snap_preview(&mut items, state, out_loc, viewport);
     }
 
-    // 4. Views (back-to-front: Bottom -> Normal -> Top)
+    // 4. Views (back-to-front: Bottom -> Normal -> Top) using split borrows (zero config clones!)
     let active_view_id = state.active_view_id;
-    let current_ws = state.workspaces.current;
-    let font = state.font.clone();
-    let theme = state.theme.clone();
-    let rc = state.rc.clone();
-
-    let mut order = Vec::new();
-    for layer in [
-        crate::view::StackingLayer::Bottom,
-        crate::view::StackingLayer::Normal,
-        crate::view::StackingLayer::Top,
-    ] {
-        for idx in 0..state.views.len() {
-            let v = &state.views[idx];
-            if v.stacking == layer && v.is_visible_on_workspace(current_ws) {
-                order.push(idx);
-            }
-        }
-    }
-
-    for &idx in &order {
-        let view = &mut state.views[idx];
-        let is_active = Some(view.id) == active_view_id;
-        let view_loc = view.location;
-        let shaded = view.shaded;
-
-        if let Some(ssd) = view.ensure_ssd_cache(is_active, &theme, &rc, &font) {
-            if let Some((ref buf, offset, sz)) = ssd.titlebar {
-                items.push(RenderItem::Pixel {
-                    buffer: buf.clone(),
-                    pos: to_local(Point::new(view_loc.x + offset.x, view_loc.y + offset.y)),
-                    size: sz,
-                });
-            }
-            if !shaded {
-                for part in [&ssd.left_border, &ssd.right_border, &ssd.bottom_border] {
-                    if let Some((buf, offset, sz)) = part {
-                        items.push(RenderItem::Pixel {
-                            buffer: buf.clone(),
-                            pos: to_local(Point::new(view_loc.x + offset.x, view_loc.y + offset.y)),
-                            size: *sz,
-                        });
-                    }
+    {
+        let GefachState {
+            views,
+            theme,
+            rc,
+            font,
+            ..
+        } = state;
+        for (layer_rank, layer) in [
+            crate::view::StackingLayer::Bottom,
+            crate::view::StackingLayer::Normal,
+            crate::view::StackingLayer::Top,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let occ_rank = occluding.map(|(l, _)| match l {
+                crate::view::StackingLayer::Bottom => 0,
+                crate::view::StackingLayer::Normal => 1,
+                crate::view::StackingLayer::Top => 2,
+            });
+            if let Some(or) = occ_rank {
+                if layer_rank < or {
+                    continue;
                 }
             }
-        }
+            for (idx, view) in views.iter_mut().enumerate() {
+                if view.stacking != layer || !view.is_visible_on_workspace(current_ws) {
+                    continue;
+                }
+                if let Some((occ_layer, occ_idx)) = occluding {
+                    if layer == occ_layer && idx < occ_idx {
+                        continue;
+                    }
+                }
+                let is_active = Some(view.id) == active_view_id;
+                let view_loc = view.location;
+                let shaded = view.shaded;
+                let metrics = view.ssd_metrics(theme, rc);
+                let client_size = view.client_geometry().size;
 
-        if !shaded {
-            if let Some(surface) = view.toplevel.try_wl_surface() {
-                let win_geo = view.toplevel.geometry();
-                let origin =
-                    to_local(Point::new(view_loc.x - win_geo.loc.x, view_loc.y - win_geo.loc.y));
-                push_surface_tree(&mut items, &surface, origin);
+                if let Some(ssd) = view.ensure_ssd_cache(is_active, theme, rc, font) {
+                    if let Some((ref buf, offset, sz)) = ssd.titlebar {
+                        push_pixel_culled(
+                            &mut items,
+                            viewport,
+                            buf.clone(),
+                            to_local(Point::new(view_loc.x + offset.x, view_loc.y + offset.y)),
+                            sz,
+                        );
+                    }
+                }
+
+                // Side and bottom borders are emitted as zero-texture Solid quads.
+                if !shaded && metrics.border_width > 0 && client_size.h > 0 {
+                    let bw = metrics.border_width;
+                    let outer_w = (client_size.w + bw * 2).max(1);
+                    let border_color = if is_active {
+                        theme.active.border_color
+                    } else {
+                        theme.inactive.border_color
+                    }
+                    .to_color32f();
+                    push_solid_culled(
+                        &mut items,
+                        viewport,
+                        Rectangle::new(
+                            to_local(Point::new(view_loc.x - bw, view_loc.y)),
+                            Size::new(bw, client_size.h),
+                        ),
+                        border_color,
+                    );
+                    push_solid_culled(
+                        &mut items,
+                        viewport,
+                        Rectangle::new(
+                            to_local(Point::new(view_loc.x + client_size.w, view_loc.y)),
+                            Size::new(bw, client_size.h),
+                        ),
+                        border_color,
+                    );
+                    push_solid_culled(
+                        &mut items,
+                        viewport,
+                        Rectangle::new(
+                            to_local(Point::new(view_loc.x - bw, view_loc.y + client_size.h)),
+                            Size::new(outer_w, bw),
+                        ),
+                        border_color,
+                    );
+                }
+
+                if !shaded {
+                    if let Some(surface) = view.toplevel.try_wl_surface() {
+                        let win_geo = view.toplevel.geometry();
+                        let origin = to_local(Point::new(
+                            view_loc.x - win_geo.loc.x,
+                            view_loc.y - win_geo.loc.y,
+                        ));
+                        push_surface_tree_culled(&mut items, &surface, origin, Some(viewport));
+                    }
+                }
             }
         }
     }
@@ -202,7 +408,12 @@ pub fn collect_output_render_items(
             continue;
         }
         if let Some((_, surf_origin)) = state.popup_surface_origin(popup) {
-            push_surface_tree(&mut items, &popup.wl_surface, to_local(surf_origin));
+            push_surface_tree_culled(
+                &mut items,
+                &popup.wl_surface,
+                to_local(surf_origin),
+                Some(viewport),
+            );
         }
     }
 
@@ -214,7 +425,7 @@ pub fn collect_output_render_items(
 
     // 7. Snap preview overlay (above windows if configured)
     if state.rc.snap_overlay_on_top {
-        push_snap_preview(&mut items, state, out_loc);
+        push_snap_preview(&mut items, state, out_loc, viewport);
     }
 
     // 8. Overlay layer-shell surfaces
@@ -222,21 +433,19 @@ pub fn collect_output_render_items(
 
     // 9. Active server-side menu popup
     if let Some(ref menu) = state.open_menu {
-        items.push(RenderItem::Pixel {
-            buffer: menu.buffer.clone(),
-            pos: to_local(menu.position),
-            size: menu.size,
-        });
+        push_pixel_culled(
+            &mut items,
+            viewport,
+            menu.buffer.clone(),
+            to_local(menu.position),
+            menu.size,
+        );
     }
 
     // 10. Workspace switcher OSD
     if let Some((ref buf, sz)) = state.workspaces.osd_buffer {
         let pos = Point::new((out_geo.size.w - sz.w) / 2, (out_geo.size.h - sz.h) / 2);
-        items.push(RenderItem::Pixel {
-            buffer: buf.clone(),
-            pos,
-            size: sz,
-        });
+        push_pixel_culled(&mut items, viewport, buf.clone(), pos, sz);
     }
 
     // 11. Window-switcher outline on every output the selected window intersects.
@@ -247,15 +456,11 @@ pub fn collect_output_render_items(
         let osd = state.cycle.as_ref().and_then(|cycle| {
             cycle.osd_buffer.as_ref().map(|(buf, sz)| {
                 let pos = Point::new((out_geo.size.w - sz.w) / 2, (out_geo.size.h - sz.h) / 2);
-                (buf.clone(), pos, *sz, cycle.thumbs.clone())
+                (buf.clone(), pos, *sz, cycle.thumbs.as_slice())
             })
         });
         if let Some((buf, pos, sz, thumbs)) = osd {
-            items.push(RenderItem::Pixel {
-                buffer: buf,
-                pos,
-                size: sz,
-            });
+            push_pixel_culled(&mut items, viewport, buf, pos, sz);
             for slot in thumbs {
                 push_switcher_thumbnail(&mut items, state, slot.view_id, pos, slot.rect);
             }
@@ -271,10 +476,10 @@ pub fn collect_output_render_items(
             state.cursor_pos.x.round() as i32 + ox - out_loc.x,
             state.cursor_pos.y.round() as i32 + oy - out_loc.y,
         );
-        push_surface_tree(&mut items, &icon, pos);
+        push_surface_tree_culled(&mut items, &icon, pos, Some(viewport));
     }
     if show_cursor && !state.cursor_hidden {
-        push_cursor(&mut items, state, out_loc);
+        push_cursor(&mut items, state, out_loc, viewport);
     }
 
     items
@@ -368,25 +573,27 @@ fn push_switcher_outline(
     });
 }
 
-fn push_cursor(items: &mut Vec<RenderItem>, state: &mut GefachState, out_loc: Point<i32, Logical>) {
+fn push_cursor(
+    items: &mut Vec<RenderItem>,
+    state: &mut GefachState,
+    out_loc: Point<i32, Logical>,
+    viewport: Rectangle<i32, Logical>,
+) {
     let cursor_pos = state.cursor_pos;
     let icon = state.cursor_icon;
-    let img = state.cursor_manager.get(icon).clone();
+    let img = state.cursor_manager.get(icon);
     let draw_pt = Point::new(
         (cursor_pos.x - img.hotspot.x as f64).round() as i32 - out_loc.x,
         (cursor_pos.y - img.hotspot.y as f64).round() as i32 - out_loc.y,
     );
-    items.push(RenderItem::Pixel {
-        buffer: img.buffer,
-        pos: draw_pt,
-        size: img.size,
-    });
+    push_pixel_culled(items, viewport, img.buffer.clone(), draw_pt, img.size);
 }
 
 fn push_snap_preview(
     items: &mut Vec<RenderItem>,
     state: &GefachState,
     out_loc: Point<i32, Logical>,
+    viewport: Rectangle<i32, Logical>,
 ) {
     let Some(rect) = state.snap_preview else {
         return;
@@ -400,20 +607,19 @@ fn push_snap_preview(
     let rw = rect.size.w.max(1);
     let rh = rect.size.h.max(1);
 
-    items.push(RenderItem::Solid {
-        rect: Rectangle::new(Point::new(rx, ry), Size::new(rw, rh)),
-        color: fill_col,
-    });
+    push_solid_culled(
+        items,
+        viewport,
+        Rectangle::new(Point::new(rx, ry), Size::new(rw, rh)),
+        fill_col,
+    );
     for b in [
         Rectangle::new(Point::new(rx, ry), Size::new(rw, bw)),
         Rectangle::new(Point::new(rx, ry + rh - bw), Size::new(rw, bw)),
         Rectangle::new(Point::new(rx, ry), Size::new(bw, rh)),
         Rectangle::new(Point::new(rx + rw - bw, ry), Size::new(bw, rh)),
     ] {
-        items.push(RenderItem::Solid {
-            rect: b,
-            color: border_col,
-        });
+        push_solid_culled(items, viewport, b, border_col);
     }
 }
 

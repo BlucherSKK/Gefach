@@ -15,17 +15,17 @@ mod wm;
 
 use std::collections::HashMap;
 use std::io::Read;
-use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
+use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::process::Child;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use calloop::LoopHandle;
 use calloop::channel::{Channel, Sender as HostSender};
+use calloop::generic::Generic;
+use calloop::{Interest, LoopHandle, Mode as PollMode, PostAction};
 use tracing::{info, warn};
 use wayland_protocols::xwayland::shell::v1::server::xwayland_surface_v1::XwaylandSurfaceV1;
 use wayland_server::backend::{GlobalId, ObjectId};
@@ -104,8 +104,7 @@ pub struct XwaylandState {
     child: Option<Child>,
     sockets: Option<HeldDisplay>,
     xwm: Option<JoinHandle<()>>,
-    watcher: Option<JoinHandle<()>>,
-    watch_stop: Option<Arc<AtomicBool>>,
+    lazy_arm_cb: Option<Box<dyn FnMut(OwnedFd) -> anyhow::Result<()>>>,
     armed: bool,
     focused_x: Option<u32>,
     display_exported: bool,
@@ -138,8 +137,7 @@ impl XwaylandState {
             child: None,
             sockets: None,
             xwm: None,
-            watcher: None,
-            watch_stop: None,
+            lazy_arm_cb: None,
             armed: false,
             focused_x: None,
             display_exported: false,
@@ -168,17 +166,12 @@ impl Drop for XwaylandState {
         if let Some(bridge) = &self.bridge {
             bridge.send(WmCommand::Shutdown);
         }
-        if let Some(flag) = self.watch_stop.take() {
-            flag.store(true, Ordering::Relaxed);
-        }
+        self.lazy_arm_cb = None;
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
             let _ = child.wait();
         }
         if let Some(handle) = self.xwm.take() {
-            let _ = handle.join();
-        }
-        if let Some(handle) = self.watcher.take() {
             let _ = handle.join();
         }
         if let Some(sockets) = self.sockets.take() {
@@ -206,6 +199,20 @@ pub fn register<T: 'static>(
             }
         })
         .map_err(|err| anyhow::anyhow!("xwayland channel: {err}"))?;
+    let Some(tx) = state.xwayland.host_tx.clone() else {
+        return Ok(());
+    };
+    let loop_handle = handle.clone();
+    state.xwayland.lazy_arm_cb = Some(Box::new(move |fd: OwnedFd| {
+        let tx = tx.clone();
+        loop_handle
+            .insert_source(Generic::new(fd, Interest::READ, PollMode::Level), move |_, _, _| {
+                let _ = tx.send(HostEvent::ListenerReady);
+                Ok(PostAction::Remove)
+            })
+            .map(|_| ())
+            .map_err(|err| anyhow::anyhow!("xwayland listen source: {err}"))
+    }));
     arm(state);
     Ok(())
 }
@@ -243,48 +250,17 @@ fn arm_lazy(state: &mut GefachState) {
         warn!("Xwayland lazy mode could not watch the listen socket");
         return;
     };
-    let Some(tx) = state.xwayland.host_tx.clone() else {
+    let Some(arm_cb) = state.xwayland.lazy_arm_cb.as_mut() else {
         return;
     };
-    stop_watcher(state);
-    let stop = Arc::new(AtomicBool::new(false));
-    let flag = Arc::clone(&stop);
-    let handle = std::thread::Builder::new().name("gefach-xlisten".into()).spawn(move || {
-        watch_listen(dup, flag, tx);
-    });
-    match handle {
-        Ok(handle) => {
-            state.xwayland.watcher = Some(handle);
-            state.xwayland.watch_stop = Some(stop);
-            state.xwayland.armed = true;
-        }
-        Err(err) => warn!("Xwayland listen thread: {err}"),
+    if let Err(err) = arm_cb(dup) {
+        warn!("{err}");
+    } else {
+        state.xwayland.armed = true;
     }
 }
 
-fn stop_watcher(state: &mut GefachState) {
-    if let Some(flag) = state.xwayland.watch_stop.take() {
-        flag.store(true, Ordering::Relaxed);
-    }
-    if let Some(handle) = state.xwayland.watcher.take() {
-        let _ = handle.join();
-    }
-}
-
-fn watch_listen(fd: OwnedFd, stop: Arc<AtomicBool>, tx: HostSender<HostEvent>) {
-    while !stop.load(Ordering::Relaxed) {
-        let mut pfd = libc::pollfd {
-            fd: fd.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let rc = unsafe { libc::poll(&mut pfd, 1, 200) };
-        if rc > 0 && (pfd.revents & libc::POLLIN) != 0 {
-            let _ = tx.send(HostEvent::ListenerReady);
-            return;
-        }
-    }
-}
+fn stop_watcher(_state: &mut GefachState) {}
 
 pub fn dispatch(state: &mut GefachState, event: HostEvent) {
     match event {
@@ -523,7 +499,10 @@ fn apply_info(state: &mut GefachState, id: u32, info: WindowInfo) {
         if let Some(view) = state.views.iter_mut().find(|view| view.id == vid) {
             {
                 let mut inner = view.toplevel.inner.lock().unwrap();
-                inner.title = info.title.clone();
+                if inner.title != info.title {
+                    inner.title = info.title.clone();
+                    inner.title_serial = inner.title_serial.wrapping_add(1);
+                }
                 if !info.class.is_empty() {
                     inner.app_id = info.class.clone();
                 }
@@ -535,6 +514,7 @@ fn apply_info(state: &mut GefachState, id: u32, info: WindowInfo) {
             view.mark_ssd_dirty();
         }
         sync_foreign_toplevel(state, vid);
+        state.mark_desktop_dirty();
     }
     try_show(state, id);
 }
@@ -612,6 +592,7 @@ fn show_unmanaged(state: &mut GefachState, id: u32, surface: WlSurface, info: &W
     if let Some(win) = state.xwayland.windows.get_mut(&id) {
         win.shown = true;
     }
+    state.mark_all_outputs_dirty();
 }
 
 fn show_managed(state: &mut GefachState, id: u32, surface: WlSurface, info: &WindowInfo) {
@@ -727,6 +708,7 @@ fn hide_window(state: &mut GefachState, id: u32) {
     if state.xwayland.focused_x == Some(id) {
         state.xwayland.focused_x = None;
     }
+    state.mark_desktop_dirty();
 }
 
 fn drop_all_windows(state: &mut GefachState) {

@@ -16,6 +16,7 @@
 
 pub mod headless;
 pub mod udev;
+#[cfg(feature = "winit-backend")]
 pub mod winit;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -48,12 +49,14 @@ impl BackendKind {
                 }
             }
         }
-        let nested = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
-            || std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
-        if nested {
-            Self::Winit
-        } else {
-            Self::Drm
+        #[cfg(feature = "winit-backend")]
+        {
+            let nested = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+                || std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
+            if nested {
+                return Self::Winit;
+            }
         }
+        Self::Drm
     }
 }

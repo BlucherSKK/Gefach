@@ -20,6 +20,10 @@ path = "src/main.rs"
 name = "gefnag"
 path = "src/bin/gefnag.rs"
 
+[features]
+default = ["winit-backend"]
+winit-backend = ["dep:winit", "dep:raw-window-handle"]
+
 [dependencies]
 calloop = { version = "0.14", features = ["signals"] }
 wayland-server = "0.31"
@@ -34,19 +38,17 @@ glow = "0.16"
 libseat = "0.2"
 udev = "0.9"
 input = "0.9"
-winit = { version = "0.30", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen", "wayland-csd-adwaita"] }
-raw-window-handle = "0.6"
+winit = { version = "0.30", optional = true, default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen"] }
+raw-window-handle = { version = "0.6", optional = true }
 xkbcommon = "0.8"
 roxmltree = "0.21"
 tiny-skia = "0.11"
 png = "0.17"
-resvg = "0.44"
+resvg = { version = "0.44", default-features = false }
 ab_glyph = "0.2"
-fontdb = "0.23"
 xcursor = "0.3"
-clap = { version = "4", features = ["derive"] }
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["std", "fmt", "ansi"] }
 libc = "0.2"
 bitflags = "2"
 thiserror = "2"
@@ -62,6 +64,8 @@ tempfile = "3"
 xkbcommon = { path = "crates/xkbcommon" }
 
 [profile.release]
-lto = "thin"
-codegen-units = 4
-opt-level = 2
+lto = "fat"
+codegen-units = 1
+opt-level = 3
+panic = "abort"
+strip = "symbols"

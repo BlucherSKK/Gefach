@@ -25,15 +25,17 @@ use calloop::generic::Generic;
 use calloop::signals::{Signal, Signals};
 use calloop::timer::{TimeoutAction, Timer};
 use calloop::{EventLoop, Interest, LoopHandle, Mode, PostAction};
-use clap::Parser;
 use gefach::wayland::socket::ListeningSocketSource;
-use tracing::{error, info, warn};
-use tracing_subscriber::EnvFilter;
-use wayland_server::Display;
+use tracing::level_filters::LevelFilter;
+use tracing::{Level, error, info, warn};
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
+use wayland_server::{Display, DisplayHandle};
 
 use gefach::backend::BackendKind;
 use gefach::backend::headless::{HeadlessData, run_headless};
 use gefach::backend::udev::{UdevData, run_udev};
+#[cfg(feature = "winit-backend")]
 use gefach::backend::winit::{WinitData, run_winit};
 use gefach::config::session::{
     run_autostart_entries, run_shutdown, spawn_async, spawn_primary_client,
@@ -47,12 +49,26 @@ fn udev_state(data: &mut UdevData) -> &mut GefachState {
     &mut data.state
 }
 
+fn udev_display(data: &mut UdevData) -> &mut Display<GefachState> {
+    &mut data.display
+}
+
+#[cfg(feature = "winit-backend")]
 fn winit_state(data: &mut WinitData) -> &mut GefachState {
     &mut data.state
 }
 
+#[cfg(feature = "winit-backend")]
+fn winit_display(data: &mut WinitData) -> &mut Display<GefachState> {
+    &mut data.display
+}
+
 fn headless_state(data: &mut HeadlessData) -> &mut GefachState {
     &mut data.state
+}
+
+fn headless_display(data: &mut HeadlessData) -> &mut Display<GefachState> {
+    &mut data.display
 }
 
 fn register_labwc_runtime<T: 'static>(
@@ -91,64 +107,258 @@ const GEFACH_VERSION: &str = match option_env!("GEFACH_VERSION") {
     None => env!("CARGO_PKG_VERSION"),
 };
 
-#[derive(Parser, Debug)]
-#[command(
-    name = "gefach",
-    about = "Gefach — lightweight pure-Rust Wayland stacking compositor",
-    disable_version_flag = true
-)]
+const HELP_TEXT: &str = "\
+Gefach — lightweight pure-Rust Wayland stacking compositor
+
+Usage: gefach [OPTIONS]
+
+Options:
+  -c, --config <FILE>      Specify config file (with path)
+  -C, --config-dir <DIR>   Specify config directory
+  -d, --debug              Enable full logging, including debug information
+  -e, --exit               Exit the compositor
+  -m, --merge-config       Merge user config files/theme in all XDG Base Dirs
+  -r, --reconfigure        Reload the compositor configuration
+  -s, --startup <CMD>      Run command on startup
+  -S, --session <CMD>      Run command on startup and terminate on exit
+      --socket <NAME>      Specify Wayland socket name
+  -t, --title <TITLE>      Specify title to use when running in a window [default: Gefach]
+  -v, --version            Show version number and quit
+  -V, --verbose            Enable more verbose logging
+      --backend <BACKEND>  Backend selection: auto, drm, winit, headless [default: auto]
+  -h, --help               Print help
+";
+
+#[derive(Debug)]
 struct Args {
-    /// Specify config file (with path)
-    #[arg(short = 'c', long = "config")]
     config: Option<PathBuf>,
-
-    /// Specify config directory
-    #[arg(short = 'C', long = "config-dir")]
     config_dir: Option<PathBuf>,
-
-    /// Enable full logging, including debug information
-    #[arg(short = 'd', long = "debug")]
     debug: bool,
-
-    /// Exit the compositor
-    #[arg(short = 'e', long = "exit")]
     exit: bool,
-
-    /// Merge user config files/theme in all XDG Base Dirs
-    #[arg(short = 'm', long = "merge-config")]
     merge_config: bool,
-
-    /// Reload the compositor configuration
-    #[arg(short = 'r', long = "reconfigure")]
     reconfigure: bool,
-
-    /// Run command on startup
-    #[arg(short = 's', long = "startup")]
     startup: Option<String>,
-
-    /// Run command on startup and terminate on exit
-    #[arg(short = 'S', long = "session")]
     session: Option<String>,
-
-    /// Specify Wayland socket name
-    #[arg(long = "socket")]
     socket: Option<String>,
-
-    /// Specify title to use when running in a window
-    #[arg(short = 't', long = "title", default_value = "Gefach")]
     title: String,
-
-    /// Show version number and quit
-    #[arg(short = 'v', long = "version")]
     version: bool,
-
-    /// Enable more verbose logging
-    #[arg(short = 'V', long = "verbose")]
     verbose: bool,
-
-    /// Backend selection: auto, drm, winit, headless
-    #[arg(long = "backend", default_value = "auto")]
     backend: String,
+}
+
+impl Default for Args {
+    fn default() -> Self {
+        Self {
+            config: None,
+            config_dir: None,
+            debug: false,
+            exit: false,
+            merge_config: false,
+            reconfigure: false,
+            startup: None,
+            session: None,
+            socket: None,
+            title: "Gefach".to_string(),
+            version: false,
+            verbose: false,
+            backend: "auto".to_string(),
+        }
+    }
+}
+
+fn next_arg_value(
+    flag: &str,
+    inline: Option<&str>,
+    iter: &mut std::vec::IntoIter<String>,
+) -> Result<String> {
+    if let Some(v) = inline {
+        return Ok(v.to_string());
+    }
+    iter.next().ok_or_else(|| anyhow::anyhow!("option '{flag}' requires a value"))
+}
+
+fn parse_args() -> Result<Args> {
+    let mut args = Args::default();
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    let mut iter = raw.into_iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            break;
+        }
+        if let Some(long) = arg.strip_prefix("--") {
+            let (name, inline) = match long.split_once('=') {
+                Some((n, v)) => (n, Some(v)),
+                None => (long, None),
+            };
+            match name {
+                "help" => {
+                    print!("{HELP_TEXT}");
+                    std::process::exit(0);
+                }
+                "version" => args.version = true,
+                "debug" => args.debug = true,
+                "verbose" => args.verbose = true,
+                "exit" => args.exit = true,
+                "merge-config" => args.merge_config = true,
+                "reconfigure" => args.reconfigure = true,
+                "config" => {
+                    args.config = Some(PathBuf::from(next_arg_value(&arg, inline, &mut iter)?))
+                }
+                "config-dir" => {
+                    args.config_dir = Some(PathBuf::from(next_arg_value(&arg, inline, &mut iter)?))
+                }
+                "startup" => args.startup = Some(next_arg_value(&arg, inline, &mut iter)?),
+                "session" => args.session = Some(next_arg_value(&arg, inline, &mut iter)?),
+                "socket" => args.socket = Some(next_arg_value(&arg, inline, &mut iter)?),
+                "title" => args.title = next_arg_value(&arg, inline, &mut iter)?,
+                "backend" => args.backend = next_arg_value(&arg, inline, &mut iter)?,
+                other => anyhow::bail!("unknown option '--{other}'. Use --help for usage."),
+            }
+            continue;
+        }
+        if let Some(short) = arg.strip_prefix('-') {
+            if short.is_empty() {
+                continue;
+            }
+            let mut chars = short.chars();
+            while let Some(ch) = chars.next() {
+                let rest = chars.as_str();
+                match ch {
+                    'h' => {
+                        print!("{HELP_TEXT}");
+                        std::process::exit(0);
+                    }
+                    'v' => args.version = true,
+                    'd' => args.debug = true,
+                    'V' => args.verbose = true,
+                    'e' => args.exit = true,
+                    'm' => args.merge_config = true,
+                    'r' => args.reconfigure = true,
+                    'c' => {
+                        let v = if rest.is_empty() {
+                            next_arg_value("-c", None, &mut iter)?
+                        } else {
+                            rest.to_string()
+                        };
+                        args.config = Some(PathBuf::from(v));
+                        break;
+                    }
+                    'C' => {
+                        let v = if rest.is_empty() {
+                            next_arg_value("-C", None, &mut iter)?
+                        } else {
+                            rest.to_string()
+                        };
+                        args.config_dir = Some(PathBuf::from(v));
+                        break;
+                    }
+                    's' => {
+                        let v = if rest.is_empty() {
+                            next_arg_value("-s", None, &mut iter)?
+                        } else {
+                            rest.to_string()
+                        };
+                        args.startup = Some(v);
+                        break;
+                    }
+                    'S' => {
+                        let v = if rest.is_empty() {
+                            next_arg_value("-S", None, &mut iter)?
+                        } else {
+                            rest.to_string()
+                        };
+                        args.session = Some(v);
+                        break;
+                    }
+                    't' => {
+                        let v = if rest.is_empty() {
+                            next_arg_value("-t", None, &mut iter)?
+                        } else {
+                            rest.to_string()
+                        };
+                        args.title = v;
+                        break;
+                    }
+                    other => anyhow::bail!("unknown option '-{other}'. Use --help for usage."),
+                }
+            }
+            continue;
+        }
+        anyhow::bail!("unexpected argument '{arg}'. Use --help for usage.");
+    }
+    Ok(args)
+}
+
+/// Zero-regex `RUST_LOG` filter supporting `level` and comma-separated `target=level` directives.
+struct RustLogFilter {
+    default_level: LevelFilter,
+    directives: Vec<(String, LevelFilter)>,
+}
+
+impl RustLogFilter {
+    fn parse(spec: &str, fallback: LevelFilter) -> Self {
+        let mut default_level = fallback;
+        let mut directives = Vec::new();
+        for raw in spec.split(',') {
+            let part = raw.trim();
+            if part.is_empty() {
+                continue;
+            }
+            if let Some((target, lvl)) = part.split_once('=') {
+                if let Some(level) = parse_level_filter(lvl) {
+                    let t = target.trim();
+                    if !t.is_empty() {
+                        directives.push((t.to_string(), level));
+                    }
+                }
+            } else if let Some(level) = parse_level_filter(part) {
+                default_level = level;
+            } else {
+                directives.push((part.to_string(), LevelFilter::TRACE));
+            }
+        }
+        // Longer target prefixes take precedence over shorter ones.
+        directives.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+        Self {
+            default_level,
+            directives,
+        }
+    }
+
+    fn allowed(&self, target: &str, level: Level) -> bool {
+        let wanted = self
+            .directives
+            .iter()
+            .find(|(prefix, _)| {
+                target == prefix
+                    || target.strip_prefix(prefix.as_str()).is_some_and(|r| r.starts_with("::"))
+            })
+            .map(|(_, lvl)| *lvl)
+            .unwrap_or(self.default_level);
+        LevelFilter::from_level(level) <= wanted
+    }
+}
+
+fn parse_level_filter(s: &str) -> Option<LevelFilter> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "off" => Some(LevelFilter::OFF),
+        "error" => Some(LevelFilter::ERROR),
+        "warn" | "warning" => Some(LevelFilter::WARN),
+        "info" => Some(LevelFilter::INFO),
+        "debug" => Some(LevelFilter::DEBUG),
+        "trace" => Some(LevelFilter::TRACE),
+        _ => None,
+    }
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::layer::Filter<S> for RustLogFilter {
+    fn enabled(
+        &self,
+        meta: &tracing::Metadata<'_>,
+        _ctx: &tracing_subscriber::layer::Context<'_, S>,
+    ) -> bool {
+        self.allowed(meta.target(), *meta.level())
+    }
 }
 
 fn die_on_suid() {
@@ -286,8 +496,63 @@ fn reap_children(state: &mut GefachState) {
     }
 }
 
+fn setup_event_loop<D: 'static>(
+    args: &Args,
+    display_handle: DisplayHandle,
+    display_fd: std::os::fd::OwnedFd,
+    state_of: fn(&mut D) -> &mut GefachState,
+    display_of: fn(&mut D) -> &mut Display<GefachState>,
+) -> Result<(EventLoop<'static, D>, GefachState)> {
+    let event_loop: EventLoop<'static, D> = EventLoop::try_new()?;
+    let sock = match args.socket.as_deref() {
+        Some(name) => ListeningSocketSource::with_name(name)?,
+        None => ListeningSocketSource::new_auto()?,
+    };
+    let socket_name = sock.socket_name().to_string_lossy().into_owned();
+    let mut state = GefachState::new(
+        display_handle,
+        socket_name.clone(),
+        args.config.clone(),
+        args.config_dir.clone(),
+        args.merge_config,
+    );
+    let h = event_loop.handle();
+    register_labwc_runtime(&h, &mut state, state_of)?;
+    let layout_sock = init_and_register_layout_ipc(&mut state, &h, state_of);
+    h.insert_source(sock, move |stream, _, d: &mut D| {
+        if let Err(err) =
+            state_of(d).display_handle.insert_client(stream, Arc::new(GefachClientState::default()))
+        {
+            warn!("Failed to insert client: {err}");
+        }
+    })
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
+    h.insert_source(
+        Generic::new(display_fd, Interest::READ, Mode::Level),
+        move |_, _, d: &mut D| {
+            let st_ptr: *mut GefachState = state_of(d);
+            let disp = display_of(d);
+            // SAFETY: `state_of` and `display_of` return disjoint fields (`data.state` and `data.display`).
+            let _ = unsafe { disp.dispatch_clients(&mut *st_ptr) };
+            Ok(PostAction::Continue)
+        },
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let sigs = Signals::new(&[Signal::SIGTERM, Signal::SIGINT, Signal::SIGHUP, Signal::SIGCHLD])?;
+    h.insert_source(sigs, move |ev, _, d: &mut D| match ev.signal() {
+        Signal::SIGTERM | Signal::SIGINT => state_of(d).running = false,
+        Signal::SIGHUP => state_of(d).pending_reconfigure = true,
+        Signal::SIGCHLD => reap_children(state_of(d)),
+        _ => {}
+    })
+    .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+    export_session_env(&socket_name, layout_sock.as_deref());
+    Ok((event_loop, state))
+}
+
 fn main() -> Result<()> {
-    let args = Args::parse();
+    let args = parse_args()?;
 
     if args.version {
         println!("gefach {GEFACH_VERSION} (pure-rust-stack, pure-rust-xkb)");
@@ -307,15 +572,18 @@ fn main() -> Result<()> {
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
     }
 
-    let filter = if args.debug {
-        "debug"
+    let default_level = if args.debug {
+        LevelFilter::DEBUG
     } else if args.verbose {
-        "info"
+        LevelFilter::INFO
     } else {
-        "warn"
+        LevelFilter::WARN
     };
-    let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new(filter));
-    tracing_subscriber::fmt().with_env_filter(env_filter).init();
+    let rust_log = std::env::var("RUST_LOG").unwrap_or_default();
+    let filter = RustLogFilter::parse(&rust_log, default_level);
+    tracing_subscriber::registry()
+        .with(tracing_subscriber::Layer::with_filter(tracing_subscriber::fmt::layer(), filter))
+        .init();
 
     let backend_kind = BackendKind::parse(&args.backend).unwrap_or(BackendKind::Auto).resolve();
     info!(
@@ -331,7 +599,6 @@ fn main() -> Result<()> {
         .try_clone_to_owned()
         .context("Failed to clone display poll fd")?;
 
-    let config_file = args.config.clone();
     let config_dir = args.config_dir.clone();
     let merge_config = args.merge_config;
     let startup_cmd = args.startup.clone();
@@ -362,150 +629,38 @@ fn main() -> Result<()> {
 
     match backend_kind {
         BackendKind::Drm | BackendKind::Auto => {
-            let mut event_loop: EventLoop<'static, UdevData> = EventLoop::try_new()?;
-            let sock = match args.socket.as_deref() {
-                Some(name) => ListeningSocketSource::with_name(name)?,
-                None => ListeningSocketSource::new_auto()?,
-            };
-            let socket_name = sock.socket_name().to_string_lossy().into_owned();
-            let mut state = GefachState::new(
+            let (mut event_loop, state) = setup_event_loop::<UdevData>(
+                &args,
                 display_handle,
-                socket_name.clone(),
-                config_file.clone(),
-                config_dir.clone(),
-                merge_config,
-            );
-            let h = event_loop.handle();
-            register_labwc_runtime(&h, &mut state, udev_state)?;
-            let layout_sock =
-                init_and_register_layout_ipc(&mut state, &h, |d: &mut UdevData| &mut d.state);
-            h.insert_source(sock, |stream, _, d: &mut UdevData| {
-                if let Err(err) = d
-                    .state
-                    .display_handle
-                    .insert_client(stream, Arc::new(GefachClientState::default()))
-                {
-                    warn!("Failed to insert client: {err}");
-                }
-            })
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
-            h.insert_source(
-                Generic::new(display_fd, Interest::READ, Mode::Level),
-                |_, _, d: &mut UdevData| {
-                    let _ = d.display.dispatch_clients(&mut d.state);
-                    Ok(PostAction::Continue)
-                },
-            )
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
-            let sigs =
-                Signals::new(&[Signal::SIGTERM, Signal::SIGINT, Signal::SIGHUP, Signal::SIGCHLD])?;
-            h.insert_source(sigs, |ev, _, d: &mut UdevData| match ev.signal() {
-                Signal::SIGTERM | Signal::SIGINT => d.state.running = false,
-                Signal::SIGHUP => d.state.pending_reconfigure = true,
-                Signal::SIGCHLD => reap_children(&mut d.state),
-                _ => {}
-            })
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
-
-            export_session_env(&socket_name, layout_sock.as_deref());
+                display_fd,
+                udev_state,
+                udev_display,
+            )?;
             run_udev(display, state, &mut event_loop, run_startup)?;
         }
+        #[cfg(feature = "winit-backend")]
         BackendKind::Winit => {
-            let mut event_loop: EventLoop<'static, WinitData> = EventLoop::try_new()?;
-            let sock = match args.socket.as_deref() {
-                Some(name) => ListeningSocketSource::with_name(name)?,
-                None => ListeningSocketSource::new_auto()?,
-            };
-            let socket_name = sock.socket_name().to_string_lossy().into_owned();
-            let mut state = GefachState::new(
+            let (mut event_loop, state) = setup_event_loop::<WinitData>(
+                &args,
                 display_handle,
-                socket_name.clone(),
-                config_file.clone(),
-                config_dir.clone(),
-                merge_config,
-            );
-            let h = event_loop.handle();
-            register_labwc_runtime(&h, &mut state, winit_state)?;
-            let layout_sock =
-                init_and_register_layout_ipc(&mut state, &h, |d: &mut WinitData| &mut d.state);
-            h.insert_source(sock, |stream, _, d: &mut WinitData| {
-                if let Err(err) = d
-                    .state
-                    .display_handle
-                    .insert_client(stream, Arc::new(GefachClientState::default()))
-                {
-                    warn!("Failed to insert client: {err}");
-                }
-            })
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
-            h.insert_source(
-                Generic::new(display_fd, Interest::READ, Mode::Level),
-                |_, _, d: &mut WinitData| {
-                    let _ = d.display.dispatch_clients(&mut d.state);
-                    Ok(PostAction::Continue)
-                },
-            )
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
-            let sigs =
-                Signals::new(&[Signal::SIGTERM, Signal::SIGINT, Signal::SIGHUP, Signal::SIGCHLD])?;
-            h.insert_source(sigs, |ev, _, d: &mut WinitData| match ev.signal() {
-                Signal::SIGTERM | Signal::SIGINT => d.state.running = false,
-                Signal::SIGHUP => d.state.pending_reconfigure = true,
-                Signal::SIGCHLD => reap_children(&mut d.state),
-                _ => {}
-            })
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
-
-            export_session_env(&socket_name, layout_sock.as_deref());
+                display_fd,
+                winit_state,
+                winit_display,
+            )?;
             run_winit(display, state, &mut event_loop, &args.title, run_startup)?;
         }
+        #[cfg(not(feature = "winit-backend"))]
+        BackendKind::Winit => {
+            anyhow::bail!("This binary was built without the 'winit-backend' feature");
+        }
         BackendKind::Headless => {
-            let mut event_loop: EventLoop<'static, HeadlessData> = EventLoop::try_new()?;
-            let sock = match args.socket.as_deref() {
-                Some(name) => ListeningSocketSource::with_name(name)?,
-                None => ListeningSocketSource::new_auto()?,
-            };
-            let socket_name = sock.socket_name().to_string_lossy().into_owned();
-            let mut state = GefachState::new(
+            let (mut event_loop, state) = setup_event_loop::<HeadlessData>(
+                &args,
                 display_handle,
-                socket_name.clone(),
-                config_file.clone(),
-                config_dir.clone(),
-                merge_config,
-            );
-            let h = event_loop.handle();
-            register_labwc_runtime(&h, &mut state, headless_state)?;
-            let layout_sock =
-                init_and_register_layout_ipc(&mut state, &h, |d: &mut HeadlessData| &mut d.state);
-            h.insert_source(sock, |stream, _, d: &mut HeadlessData| {
-                if let Err(err) = d
-                    .state
-                    .display_handle
-                    .insert_client(stream, Arc::new(GefachClientState::default()))
-                {
-                    warn!("Failed to insert client: {err}");
-                }
-            })
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
-            h.insert_source(
-                Generic::new(display_fd, Interest::READ, Mode::Level),
-                |_, _, d: &mut HeadlessData| {
-                    let _ = d.display.dispatch_clients(&mut d.state);
-                    Ok(PostAction::Continue)
-                },
-            )
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
-            let sigs =
-                Signals::new(&[Signal::SIGTERM, Signal::SIGINT, Signal::SIGHUP, Signal::SIGCHLD])?;
-            h.insert_source(sigs, |ev, _, d: &mut HeadlessData| match ev.signal() {
-                Signal::SIGTERM | Signal::SIGINT => d.state.running = false,
-                Signal::SIGHUP => d.state.pending_reconfigure = true,
-                Signal::SIGCHLD => reap_children(&mut d.state),
-                _ => {}
-            })
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
-
-            export_session_env(&socket_name, layout_sock.as_deref());
+                display_fd,
+                headless_state,
+                headless_display,
+            )?;
             run_headless(display, state, &mut event_loop, run_startup)?;
         }
     }

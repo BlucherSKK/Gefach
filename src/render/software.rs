@@ -18,7 +18,7 @@ use wayland_server::Resource;
 use wayland_server::protocol::wl_shm::Format as ShmFormat;
 
 use crate::render::RenderItem;
-use crate::types::Color32F;
+use crate::types::{Color32F, Fourcc};
 use crate::wayland::compositor::SurfaceData;
 use crate::wayland::shm::{BufferData, with_shm_buffer_contents};
 
@@ -69,6 +69,8 @@ impl SoftwareRenderer {
                     pos,
                     ..
                 } => {
+                    let swizzle_rb = matches!(buffer.format, Fourcc::ABGR8888 | Fourcc::XBGR8888);
+                    let force_opaque = matches!(buffer.format, Fourcc::XRGB8888 | Fourcc::XBGR8888);
                     self.blit_bgra(
                         &buffer.bytes,
                         buffer.width,
@@ -76,7 +78,8 @@ impl SoftwareRenderer {
                         buffer.width * 4,
                         pos.x,
                         pos.y,
-                        false,
+                        swizzle_rb,
+                        force_opaque,
                         1.0,
                     );
                 }
@@ -98,6 +101,10 @@ impl SoftwareRenderer {
                     match buf.data::<BufferData>() {
                         Some(BufferData::Shm(_)) => {
                             let _ = with_shm_buffer_contents(&buf, |bytes, spec| {
+                                let swizzle_rb = matches!(
+                                    spec.format,
+                                    ShmFormat::Abgr8888 | ShmFormat::Xbgr8888
+                                );
                                 let opaque = matches!(
                                     spec.format,
                                     ShmFormat::Xrgb8888 | ShmFormat::Xbgr8888
@@ -109,6 +116,7 @@ impl SoftwareRenderer {
                                     spec.stride,
                                     pos.x,
                                     pos.y,
+                                    swizzle_rb,
                                     opaque,
                                     alpha,
                                 );
@@ -187,6 +195,7 @@ impl SoftwareRenderer {
         src_stride: i32,
         dx: i32,
         dy: i32,
+        swizzle_rb: bool,
         force_opaque: bool,
         alpha: f32,
     ) {
@@ -195,6 +204,10 @@ impl SoftwareRenderer {
         let x1 = (dx + sw).min(self.width);
         let y1 = (dy + sh).min(self.height);
         if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let mul = (alpha.clamp(0.0, 1.0) * 255.0).round() as u32;
+        if mul == 0 {
             return;
         }
         let dst_stride = self.width as usize * 4;
@@ -209,10 +222,14 @@ impl SoftwareRenderer {
                     continue;
                 }
                 let di = d_row + px as usize * 4;
-                let mul = (alpha.clamp(0.0, 1.0) * 255.0).round() as u32;
-                let sb = src[si] as u32 * mul / 255;
-                let sg = src[si + 1] as u32 * mul / 255;
-                let sr = src[si + 2] as u32 * mul / 255;
+                let (c_b, c_g, c_r) = if swizzle_rb {
+                    (src[si + 2], src[si + 1], src[si])
+                } else {
+                    (src[si], src[si + 1], src[si + 2])
+                };
+                let sb = c_b as u32 * mul / 255;
+                let sg = c_g as u32 * mul / 255;
+                let sr = c_r as u32 * mul / 255;
                 let sa = if force_opaque {
                     mul
                 } else {

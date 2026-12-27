@@ -21,7 +21,7 @@ use anyhow::{Result, bail};
 use calloop::EventLoop;
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle};
 use tracing::{info, warn};
-use wayland_server::{Display, Resource};
+use wayland_server::Display;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton as WinitMouseButton, MouseScrollDelta, WindowEvent};
@@ -116,6 +116,11 @@ impl NestedApp {
 impl Drop for NestedApp {
     fn drop(&mut self) {
         if let Some(ref egl) = self.egl {
+            if let Some(ref mut renderer) = self.renderer {
+                if egl.make_current(self.egl_surface).is_ok() {
+                    renderer.cleanup(egl);
+                }
+            }
             egl.destroy_surface(self.egl_surface);
         }
         if !self.wl_egl_window.is_null() {
@@ -347,140 +352,166 @@ pub fn run_winit(
             data.state.reconfigure();
         }
 
-        if let (Some(egl), Some(renderer)) = (&app.egl, &mut app.renderer) {
-            if let Err(err) = egl.make_current(app.egl_surface) {
-                warn!("winit eglMakeCurrent error: {err:?}");
-            } else {
-                let bg = backdrop_color(0);
-                let clear = Color32F::new(bg[0], bg[1], bg[2], bg[3]);
-                let items = collect_output_render_items(&mut data.state, "WINIT-1", true);
-                renderer.render_items(egl, app.width, app.height, Transform::Normal, clear, &items);
+        if data.state.desktop_state_dirty {
+            data.state.desktop_state_dirty = false;
+            crate::protocols::shell::publish_desktop(&mut data.state);
+        }
+        if data.state.xwayland_sync_dirty {
+            data.state.xwayland_sync_dirty = false;
+            crate::xwayland::sync_views(&mut data.state);
+        }
 
-                // Serve screencopy if requested
-                let mut keep = Vec::new();
-                let mut take = Vec::new();
-                for p in data.state.screencopy.pending.drain(..) {
-                    if p.output_name == "WINIT-1" {
-                        take.push(p);
-                    } else {
-                        keep.push(p);
-                    }
-                }
-                data.state.screencopy.pending = keep;
-                if !take.is_empty() {
-                    let (pixels, rw, rh) =
-                        renderer.read_pixels_xrgb(app.width, app.height, Transform::Normal);
-                    let dur = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
-                    for copy in take {
-                        finish_screencopy(copy, &pixels, rw, rh, dur.as_secs(), dur.subsec_nanos());
-                    }
-                }
+        let has_capture = data.state.screencopy.pending.iter().any(|p| p.output_name == "WINIT-1")
+            || data.state.image_copy.pending.iter().any(|p| p.output_name == "WINIT-1")
+            || crate::protocols::drm_ext::export_pending(&data.state, "WINIT-1");
+        let need_frame = data.state.output_needs_redraw(0) || has_capture;
 
-                let icon = data.state.cursor_icon;
-                let (cursor_bytes, cursor_w, cursor_h) = {
-                    let img = data.state.cursor_manager.get(icon);
-                    (
-                        img.buffer.bytes.clone(),
-                        img.buffer.width.max(1) as u32,
-                        img.buffer.height.max(1) as u32,
-                    )
-                };
-                let mut ic_keep = Vec::new();
-                let mut ic_take = Vec::new();
-                for p in data.state.image_copy.pending.drain(..) {
-                    if p.output_name == "WINIT-1" {
-                        ic_take.push(p);
-                    } else {
-                        ic_keep.push(p);
+        if need_frame {
+            data.state.clear_output_redraw(0);
+            if let (Some(egl), Some(renderer)) = (&app.egl, &mut app.renderer) {
+                if let Err(err) = egl.make_current(app.egl_surface) {
+                    warn!("winit eglMakeCurrent error: {err:?}");
+                } else {
+                    let bg = backdrop_color(0);
+                    let clear = Color32F::new(bg[0], bg[1], bg[2], bg[3]);
+                    let items = collect_output_render_items(&mut data.state, "WINIT-1", true);
+                    renderer.render_items(
+                        egl,
+                        app.width,
+                        app.height,
+                        Transform::Normal,
+                        clear,
+                        &items,
+                    );
+
+                    // Serve screencopy if requested
+                    let mut keep = Vec::new();
+                    let mut take = Vec::new();
+                    for p in data.state.screencopy.pending.drain(..) {
+                        if p.output_name == "WINIT-1" {
+                            take.push(p);
+                        } else {
+                            keep.push(p);
+                        }
                     }
-                }
-                data.state.image_copy.pending = ic_keep;
-                if !ic_take.is_empty() {
-                    let dur = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
-                    let fb = if ic_take.iter().any(|p| !p.cursor) {
-                        Some(renderer.read_pixels_xrgb(app.width, app.height, Transform::Normal))
-                    } else {
-                        None
-                    };
-                    let empty = Vec::new();
-                    let (fb_px, fb_w, fb_h) = fb
-                        .as_ref()
-                        .map(|(p, w, h)| (p.as_slice(), *w, *h))
-                        .unwrap_or((empty.as_slice(), 0, 0));
-                    for copy in ic_take {
-                        finish_image_copy(
-                            copy,
-                            fb_px,
-                            fb_w,
-                            fb_h,
-                            &cursor_bytes,
-                            cursor_w,
-                            cursor_h,
-                            dur.as_secs(),
-                            dur.subsec_nanos(),
+                    data.state.screencopy.pending = keep;
+                    if !take.is_empty() {
+                        let (pixels, rw, rh) =
+                            renderer.read_pixels_xrgb(app.width, app.height, Transform::Normal);
+                        let dur = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+                        for copy in take {
+                            finish_screencopy(
+                                copy,
+                                &pixels,
+                                rw,
+                                rh,
+                                dur.as_secs(),
+                                dur.subsec_nanos(),
+                            );
+                        }
+                    }
+
+                    let mut ic_keep = Vec::new();
+                    let mut ic_take = Vec::new();
+                    for p in data.state.image_copy.pending.drain(..) {
+                        if p.output_name == "WINIT-1" {
+                            ic_take.push(p);
+                        } else {
+                            ic_keep.push(p);
+                        }
+                    }
+                    data.state.image_copy.pending = ic_keep;
+                    if !ic_take.is_empty() {
+                        let icon = data.state.cursor_icon;
+                        let (cursor_bytes, cursor_w, cursor_h) = {
+                            let img = data.state.cursor_manager.get(icon);
+                            (
+                                img.buffer.bytes.clone(),
+                                img.buffer.width.max(1) as u32,
+                                img.buffer.height.max(1) as u32,
+                            )
+                        };
+                        let dur = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+                        let fb = if ic_take.iter().any(|p| !p.cursor) {
+                            Some(renderer.read_pixels_xrgb(
+                                app.width,
+                                app.height,
+                                Transform::Normal,
+                            ))
+                        } else {
+                            None
+                        };
+                        let empty = Vec::new();
+                        let (fb_px, fb_w, fb_h) = fb
+                            .as_ref()
+                            .map(|(p, w, h)| (p.as_slice(), *w, *h))
+                            .unwrap_or((empty.as_slice(), 0, 0));
+                        for copy in ic_take {
+                            finish_image_copy(
+                                copy,
+                                fb_px,
+                                fb_w,
+                                fb_h,
+                                &cursor_bytes,
+                                cursor_w,
+                                cursor_h,
+                                dur.as_secs(),
+                                dur.subsec_nanos(),
+                            );
+                        }
+                    }
+
+                    let refresh_ns = data
+                        .state
+                        .outputs
+                        .first()
+                        .map(|o| u32::try_from(o.refresh_interval().as_nanos()).unwrap_or(u32::MAX))
+                        .unwrap_or(16_666_667);
+                    let shown = crate::render::presented_surfaces(&items);
+                    crate::protocols::feedback::present_frame(
+                        &mut data.state,
+                        &shown,
+                        refresh_ns,
+                        "WINIT-1",
+                    );
+                    if crate::protocols::drm_ext::export_pending(&data.state, "WINIT-1") {
+                        let (pixels, pw, ph) =
+                            renderer.read_pixels_xrgb(app.width, app.height, Transform::Normal);
+                        crate::protocols::drm_ext::finish_exports(
+                            &mut data.state,
+                            "WINIT-1",
+                            Some(&pixels),
+                            pw,
+                            ph,
                         );
                     }
-                }
 
-                let refresh_ns = data
-                    .state
-                    .outputs
-                    .first()
-                    .map(|o| u32::try_from(o.refresh_interval().as_nanos()).unwrap_or(u32::MAX))
-                    .unwrap_or(16_666_667);
-                let shown = crate::render::presented_surfaces(&items);
-                crate::protocols::feedback::present_frame(
-                    &mut data.state,
-                    &shown,
-                    refresh_ns,
-                    "WINIT-1",
-                );
-                if crate::protocols::drm_ext::export_pending(&data.state, "WINIT-1") {
-                    let (pixels, pw, ph) =
-                        renderer.read_pixels_xrgb(app.width, app.height, Transform::Normal);
-                    crate::protocols::drm_ext::finish_exports(
-                        &mut data.state,
-                        "WINIT-1",
-                        Some(&pixels),
-                        pw,
-                        ph,
-                    );
-                }
+                    if let Err(err) = egl.swap_buffers(app.egl_surface) {
+                        warn!("winit eglSwapBuffers error: {err:?}");
+                    }
 
-                if let Err(err) = egl.swap_buffers(app.egl_surface) {
-                    warn!("winit eglSwapBuffers error: {err:?}");
+                    let now_msec = data.state.now_msec();
+                    for s in &shown {
+                        send_surface_frame_callbacks(s, now_msec);
+                    }
+                    if let Some(icon) = data.state.data_device_state.drag_icon() {
+                        send_surface_frame_callbacks(&icon, now_msec);
+                    }
                 }
             }
-        }
-
-        let now_msec = data.state.now_msec();
-        let views: Vec<_> = data.state.views.iter().map(|v| v.toplevel.wl_surface()).collect();
-        for s in views {
-            send_surface_frame_callbacks(&s, now_msec);
-        }
-        let popups: Vec<_> = data
-            .state
-            .xdg_shell_state
-            .popups
-            .iter()
-            .filter(|p| p.wl_surface.is_alive())
-            .map(|p| p.wl_surface.clone())
-            .collect();
-        for s in popups {
-            send_surface_frame_callbacks(&s, now_msec);
-        }
-        if let Some(out) = data.state.outputs.first() {
-            for ls in out.layer_map.layers() {
-                ls.send_frame(now_msec);
-            }
-        }
-        if let Some(icon) = data.state.data_device_state.drag_icon() {
-            send_surface_frame_callbacks(&icon, now_msec);
         }
 
         let _ = data.display.dispatch_clients(&mut data.state);
         let _ = data.display.flush_clients();
-        event_loop.dispatch(Some(Duration::from_millis(8)), &mut data)?;
+        let wait = if data.state.output_needs_redraw(0) {
+            Duration::from_millis(8)
+        } else {
+            data.state
+                .next_timer_wait()
+                .map(|d| d.min(Duration::from_millis(16)))
+                .unwrap_or(Duration::from_millis(16))
+        };
+        event_loop.dispatch(Some(wait), &mut data)?;
     }
 
     Ok(())

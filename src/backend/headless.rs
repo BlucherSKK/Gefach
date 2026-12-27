@@ -137,10 +137,28 @@ pub fn run_headless(
     while data.state.running {
         event_loop.dispatch(Some(Duration::from_millis(16)), &mut data)?;
 
+        if data.state.desktop_state_dirty {
+            data.state.desktop_state_dirty = false;
+            crate::protocols::shell::publish_desktop(&mut data.state);
+        }
+        if data.state.xwayland_sync_dirty {
+            data.state.xwayland_sync_dirty = false;
+            crate::xwayland::sync_views(&mut data.state);
+        }
+
         let out_count = data.state.outputs.len();
         let now_msec = data.state.now_msec();
+        let mut any_rendered = false;
         for oi in 0..out_count {
             let name = data.state.outputs[oi].name.clone();
+            let has_capture = data.state.screencopy.pending.iter().any(|p| p.output_name == name)
+                || data.state.image_copy.pending.iter().any(|p| p.output_name == name)
+                || crate::protocols::drm_ext::export_pending(&data.state, &name);
+            if !data.state.output_needs_redraw(oi) && !has_capture {
+                continue;
+            }
+            any_rendered = true;
+            data.state.clear_output_redraw(oi);
             let geo = data.state.outputs[oi].logical_geometry();
             let bg = backdrop_color(oi);
             let clear = Color32F::new(bg[0], bg[1], bg[2], bg[3]);
@@ -172,15 +190,6 @@ pub fn run_headless(
                 }
             }
 
-            let icon = data.state.cursor_icon;
-            let (cursor_bytes, cursor_w, cursor_h) = {
-                let img = data.state.cursor_manager.get(icon);
-                (
-                    img.buffer.bytes.clone(),
-                    img.buffer.width.max(1) as u32,
-                    img.buffer.height.max(1) as u32,
-                )
-            };
             let mut ic_keep = Vec::new();
             let mut ic_take = Vec::new();
             for p in data.state.image_copy.pending.drain(..) {
@@ -192,6 +201,15 @@ pub fn run_headless(
             }
             data.state.image_copy.pending = ic_keep;
             if !ic_take.is_empty() {
+                let icon = data.state.cursor_icon;
+                let (cursor_bytes, cursor_w, cursor_h) = {
+                    let img = data.state.cursor_manager.get(icon);
+                    (
+                        img.buffer.bytes.clone(),
+                        img.buffer.width.max(1) as u32,
+                        img.buffer.height.max(1) as u32,
+                    )
+                };
                 let dur = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
                 for copy in ic_take {
                     finish_image_copy(
@@ -226,19 +244,14 @@ pub fn run_headless(
                 );
             }
 
-            // Send frame callbacks to layer surfaces on this output.
-            let layers: Vec<_> = data.state.outputs[oi].layer_map.layers().cloned().collect();
-            for ls in layers {
-                ls.send_frame(now_msec);
+            for s in &shown {
+                send_surface_frame_callbacks(s, now_msec);
             }
         }
-        // Send frame callbacks to mapped toplevels.
-        let surfaces: Vec<_> = data.state.views.iter().map(|v| v.toplevel.wl_surface()).collect();
-        for s in surfaces {
-            send_surface_frame_callbacks(&s, now_msec);
-        }
-        if let Some(icon) = data.state.data_device_state.drag_icon() {
-            send_surface_frame_callbacks(&icon, now_msec);
+        if any_rendered {
+            if let Some(icon) = data.state.data_device_state.drag_icon() {
+                send_surface_frame_callbacks(&icon, now_msec);
+            }
         }
         let _ = data.display.flush_clients();
     }

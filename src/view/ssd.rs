@@ -14,7 +14,7 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 //! Server-side window decorations (SSD): geometry, hit-testing, and `tiny-skia` rendering.
 
-use crate::types::{Fourcc, Logical, PixelBuffer, Point, Rectangle, Size, Transform};
+use crate::types::{Logical, PixelBuffer, Point, Rectangle, Size};
 use tiny_skia::Pixmap;
 
 use crate::config::mousebind::MouseContext;
@@ -22,8 +22,7 @@ use crate::config::rcxml::{RcXml, TitlebarButton};
 use crate::theme::Theme;
 use crate::theme::font::FontRenderer;
 use crate::theme::render::{
-    draw_titlebar_button_icon, fill_rect, fill_rounded_rect, pixmap_to_argb8888, stroke_rect,
-    title_bg_paint,
+    draw_titlebar_button_icon, fill_rect, fill_rounded_rect, title_bg_paint,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -155,7 +154,9 @@ impl SsdMetrics {
     }
 }
 
-#[derive(Debug, Clone)]
+const MAX_TITLEBAR_BUTTONS: usize = 16;
+
+#[derive(Debug, Clone, Copy)]
 struct ButtonRect {
     kind: TitlebarButton,
     x: i32,
@@ -164,9 +165,26 @@ struct ButtonRect {
     h: i32,
 }
 
-fn layout_buttons(frame_w: i32, metrics: SsdMetrics, theme: &Theme, rc: &RcXml) -> Vec<ButtonRect> {
+impl ButtonRect {
+    const EMPTY: Self = Self {
+        kind: TitlebarButton::Close,
+        x: 0,
+        y: 0,
+        w: 0,
+        h: 0,
+    };
+}
+
+fn layout_buttons(
+    frame_w: i32,
+    metrics: SsdMetrics,
+    theme: &Theme,
+    rc: &RcXml,
+) -> ([ButtonRect; MAX_TITLEBAR_BUTTONS], usize) {
+    let mut out = [ButtonRect::EMPTY; MAX_TITLEBAR_BUTTONS];
+    let mut count = 0usize;
     if metrics.titlebar_height <= 0 {
-        return Vec::new();
+        return (out, 0);
     }
     let bw = theme.window_button_width;
     let bh = theme.window_button_height.min(metrics.titlebar_height);
@@ -174,36 +192,42 @@ fn layout_buttons(frame_w: i32, metrics: SsdMetrics, theme: &Theme, rc: &RcXml) 
     let pad_x = theme.titlebar_padding_width;
     let by = metrics.border_width + ((metrics.titlebar_height - bh) / 2).max(0);
 
-    let mut out = Vec::new();
-
     // Left buttons
     let mut lx = metrics.border_width + pad_x;
     for &btn in &rc.title_buttons_left {
-        out.push(ButtonRect {
+        if count >= MAX_TITLEBAR_BUTTONS {
+            break;
+        }
+        out[count] = ButtonRect {
             kind: btn,
             x: lx,
             y: by,
             w: bw,
             h: bh,
-        });
+        };
+        count += 1;
         lx += bw + spacing;
     }
 
     // Right buttons (ordered left-to-right from the right edge)
     let mut rx = frame_w - metrics.border_width - pad_x;
     for &btn in rc.title_buttons_right.iter().rev() {
+        if count >= MAX_TITLEBAR_BUTTONS {
+            break;
+        }
         rx -= bw;
-        out.push(ButtonRect {
+        out[count] = ButtonRect {
             kind: btn,
             x: rx,
             y: by,
             w: bw,
             h: bh,
-        });
+        };
+        count += 1;
         rx -= spacing;
     }
 
-    out
+    (out, count)
 }
 
 /// Hit-test a logical point against a decorated view's client geometry.
@@ -251,8 +275,8 @@ pub fn hit_test_ssd(
         && local_y >= metrics.border_width as f64
         && local_y < (metrics.border_width + metrics.titlebar_height) as f64
     {
-        let buttons = layout_buttons(outer.size.w, metrics, theme, rc);
-        for b in &buttons {
+        let (buttons, count) = layout_buttons(outer.size.w, metrics, theme, rc);
+        for b in &buttons[..count] {
             if local_x >= b.x as f64
                 && local_x < (b.x + b.w) as f64
                 && local_y >= b.y as f64
@@ -301,12 +325,10 @@ pub fn hit_test_ssd(
 #[derive(Clone)]
 pub struct CachedSsd {
     pub titlebar: Option<(PixelBuffer, Point<i32, Logical>, Size<i32, Logical>)>,
-    pub left_border: Option<(PixelBuffer, Point<i32, Logical>, Size<i32, Logical>)>,
-    pub right_border: Option<(PixelBuffer, Point<i32, Logical>, Size<i32, Logical>)>,
-    pub bottom_border: Option<(PixelBuffer, Point<i32, Logical>, Size<i32, Logical>)>,
 }
 
-/// Render all SSD parts (titlebar + left/right/bottom borders) into cached `MemoryRenderBuffer`s.
+/// Render the SSD titlebar into a cached zero-copy `PixelBuffer`.
+/// Side and bottom borders are emitted as `RenderItem::Solid` quads without GPU textures.
 #[allow(clippy::too_many_arguments)]
 pub fn render_ssd(
     client_size: Size<i32, Logical>,
@@ -329,7 +351,7 @@ pub fn render_ssd(
         &theme.inactive
     };
 
-    // 1. Titlebar buffer (includes top border + titlebar + side border slices alongside titlebar)
+    // Titlebar buffer (includes top border + titlebar + side border slices alongside titlebar)
     let titlebar = if th > 0 || bw > 0 {
         let tb_h = (th
             + bw
@@ -390,11 +412,11 @@ pub fn render_ssd(
             }
 
             // Titlebar buttons
-            let buttons = layout_buttons(outer_w, metrics, theme, rc);
+            let (buttons, btn_count) = layout_buttons(outer_w, metrics, theme, rc);
             let mut label_left = bw + theme.titlebar_padding_width + 6;
             let mut label_right = outer_w - bw - theme.titlebar_padding_width - 6;
 
-            for b in &buttons {
+            for b in &buttons[..btn_count] {
                 if b.x < outer_w / 2 {
                     label_left = label_left.max(b.x + b.w + 4);
                 } else {
@@ -438,67 +460,13 @@ pub fn render_ssd(
             }
         }
 
-        let bytes = pixmap_to_argb8888(&pixmap);
-        let buf = PixelBuffer::from_slice(
-            &bytes,
-            Fourcc::ARGB8888,
-            (outer_w, tb_h),
-            1,
-            Transform::Normal,
-        );
+        let buf = PixelBuffer::from_pixmap(pixmap);
         Some((buf, Point::from((-bw, -(bw + th))), Size::from((outer_w, tb_h))))
     } else {
         None
     };
 
-    // 2. Side & bottom borders (only when not shaded and border_width > 0)
-    let (left_border, right_border, bottom_border) = if !shaded && bw > 0 && client_size.h > 0 {
-        let side_h = client_size.h.max(1);
-        let mut side_pm = Pixmap::new(bw as u32, side_h as u32).expect("side border pixmap");
-        fill_rect(&mut side_pm, 0.0, 0.0, bw as f32, side_h as f32, wt.border_color);
-        let side_bytes = pixmap_to_argb8888(&side_pm);
-        let left_buf = PixelBuffer::from_slice(
-            &side_bytes,
-            Fourcc::ARGB8888,
-            (bw, side_h),
-            1,
-            Transform::Normal,
-        );
-        let right_buf = PixelBuffer::from_slice(
-            &side_bytes,
-            Fourcc::ARGB8888,
-            (bw, side_h),
-            1,
-            Transform::Normal,
-        );
-
-        let mut bot_pm = Pixmap::new(outer_w as u32, bw as u32).expect("bottom border pixmap");
-        fill_rect(&mut bot_pm, 0.0, 0.0, outer_w as f32, bw as f32, wt.border_color);
-        if bw > 1 {
-            stroke_rect(&mut bot_pm, 0.0, 0.0, outer_w as f32, bw as f32, 1.0, wt.border_color);
-        }
-        let bot_bytes = pixmap_to_argb8888(&bot_pm);
-        let bot_buf = PixelBuffer::from_slice(
-            &bot_bytes,
-            Fourcc::ARGB8888,
-            (outer_w, bw),
-            1,
-            Transform::Normal,
-        );
-
-        (
-            Some((left_buf, Point::from((-bw, 0)), Size::from((bw, side_h)))),
-            Some((right_buf, Point::from((client_size.w, 0)), Size::from((bw, side_h)))),
-            Some((bot_buf, Point::from((-bw, client_size.h)), Size::from((outer_w, bw)))),
-        )
-    } else {
-        (None, None, None)
-    };
-
     CachedSsd {
         titlebar,
-        left_border,
-        right_border,
-        bottom_border,
     }
 }

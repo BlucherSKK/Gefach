@@ -492,6 +492,21 @@ impl PixelBuffer {
         }
     }
 
+    /// Take ownership of a `tiny_skia::Pixmap` (premultiplied RGBA bytes) without copying or swizzling.
+    pub fn from_pixmap(pixmap: tiny_skia::Pixmap) -> Self {
+        let id = NEXT_PIXEL_BUF_ID.fetch_add(1, Ordering::Relaxed);
+        let width = (pixmap.width() as i32).max(1);
+        let height = (pixmap.height() as i32).max(1);
+        Self {
+            id,
+            bytes: Arc::new(pixmap.take()),
+            width,
+            height,
+            format: Fourcc::ABGR8888,
+            scale: 1,
+        }
+    }
+
     pub fn size(&self) -> Size<i32, Logical> {
         Size::new(self.width / self.scale.max(1), self.height / self.scale.max(1))
     }

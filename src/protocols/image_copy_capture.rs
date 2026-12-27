@@ -440,6 +440,7 @@ impl Dispatch<ExtImageCopyCaptureFrameV1, FrameData> for GefachState {
                             buffer,
                             cursor: plan.cursor,
                         });
+                        state.mark_all_outputs_dirty();
                     }
                     Err(reason) => {
                         resource.failed(reason);

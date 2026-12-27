@@ -50,6 +50,18 @@ impl MaximizeState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SsdCacheKey {
+    width: i32,
+    title_serial: u64,
+    active: bool,
+    maximized: bool,
+    shaded: bool,
+    hovered_button: Option<TitlebarButton>,
+    border_width: i32,
+    titlebar_height: i32,
+}
+
 pub struct View {
     pub id: u64,
     pub toplevel: ToplevelHandle,
@@ -81,8 +93,7 @@ pub struct View {
     // Cached rendered SSD
     pub cached_ssd: Option<CachedSsd>,
     ssd_dirty: bool,
-    last_ssd_key:
-        Option<(Size<i32, Logical>, String, bool, bool, bool, Option<TitlebarButton>, bool)>,
+    last_ssd_key: Option<SsdCacheKey>,
 }
 
 impl View {
@@ -195,30 +206,31 @@ impl View {
         let metrics = self.ssd_metrics(theme, rc);
         if metrics.border_width == 0 && metrics.titlebar_height == 0 {
             self.cached_ssd = None;
+            self.last_ssd_key = None;
             return None;
         }
         let client_size = self.client_geometry().size;
-        let title = self.title();
-        let key = (
-            client_size,
-            title.clone(),
+        let key = SsdCacheKey {
+            width: client_size.w,
+            title_serial: self.toplevel.title_serial(),
             active,
-            self.maximized.is_both(),
-            self.shaded,
-            self.hovered_button,
-            true,
-        );
-        if !self.ssd_dirty && self.last_ssd_key.as_ref() == Some(&key) && self.cached_ssd.is_some()
-        {
+            maximized: self.maximized.is_both(),
+            shaded: self.shaded,
+            hovered_button: self.hovered_button,
+            border_width: metrics.border_width,
+            titlebar_height: metrics.titlebar_height,
+        };
+        if !self.ssd_dirty && self.last_ssd_key == Some(key) && self.cached_ssd.is_some() {
             return self.cached_ssd.as_ref();
         }
+        let title = self.title();
         let rendered = render_ssd(
             client_size,
             &title,
             active,
-            self.maximized.is_both(),
-            self.shaded,
-            self.hovered_button,
+            key.maximized,
+            key.shaded,
+            key.hovered_button,
             metrics,
             theme,
             rc,

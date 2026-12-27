@@ -17,7 +17,7 @@
 //! `zwp_relative_pointer_manager_v1`, and `zwp_pointer_constraints_v1`.
 
 use std::io::{Seek, SeekFrom, Write};
-use std::os::unix::io::AsFd;
+use std::os::unix::io::{AsFd, OwnedFd};
 
 use wayland_protocols::wp::cursor_shape::v1::server::{
     wp_cursor_shape_device_v1::{self, Shape, WpCursorShapeDeviceV1},
@@ -69,6 +69,7 @@ pub struct KeyboardState {
     keymap: xkb::Keymap,
     xkb_state: xkb::State,
     keymap_text: String,
+    keymap_fd: Option<(OwnedFd, u32)>,
     repeat_delay: i32,
     repeat_rate: i32,
     /// When an input-method grab is active, keys stay on the grab.
@@ -76,6 +77,32 @@ pub struct KeyboardState {
     active_layout: usize,
     focus: Option<WlSurface>,
     resources: Vec<WlKeyboard>,
+}
+
+fn create_keymap_fd(text: &str) -> Option<(OwnedFd, u32)> {
+    let bytes = text.as_bytes();
+    let total = bytes.len() + 1;
+    let size_u32 = u32::try_from(total).ok()?;
+    let fd: OwnedFd = rustix::fs::memfd_create(
+        c"gefach-keymap",
+        rustix::fs::MemfdFlags::CLOEXEC | rustix::fs::MemfdFlags::ALLOW_SEALING,
+    )
+    .ok()
+    .or_else(|| tempfile::tempfile().ok().map(OwnedFd::from))?;
+    let mut file = std::fs::File::from(fd);
+    file.write_all(bytes).ok()?;
+    file.write_all(&[0u8]).ok()?;
+    file.flush().ok()?;
+    file.seek(SeekFrom::Start(0)).ok()?;
+    let owned = OwnedFd::from(file);
+    let _ = rustix::fs::fcntl_add_seals(
+        &owned,
+        rustix::fs::SealFlags::SHRINK
+            | rustix::fs::SealFlags::GROW
+            | rustix::fs::SealFlags::WRITE
+            | rustix::fs::SealFlags::SEAL,
+    );
+    Some((owned, size_u32))
 }
 
 impl KeyboardState {
@@ -103,12 +130,14 @@ impl KeyboardState {
             .expect("built-in US keymap")
         });
         let keymap_text = keymap.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1);
+        let keymap_fd = create_keymap_fd(&keymap_text);
         let xkb_state = xkb::State::new(&keymap);
         Self {
             xkb_ctx,
             keymap,
             xkb_state,
             keymap_text,
+            keymap_fd,
             repeat_delay: repeat_delay.max(50),
             repeat_rate: repeat_rate.max(1),
             forward_to_focus: true,
@@ -150,6 +179,7 @@ impl KeyboardState {
             return;
         };
         self.keymap_text = km.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1);
+        self.keymap_fd = create_keymap_fd(&self.keymap_text);
         self.xkb_state = xkb::State::new(&km);
         self.keymap = km;
         self.active_layout =
@@ -158,7 +188,7 @@ impl KeyboardState {
 
         self.resources.retain(Resource::is_alive);
         for kb in &self.resources {
-            Self::send_keymap_to(&self.keymap_text, kb);
+            Self::send_keymap_to(self.keymap_fd.as_ref(), kb);
         }
         self.send_modifiers_all(0);
     }
@@ -292,17 +322,12 @@ impl KeyboardState {
         }
     }
 
-    fn send_keymap_to(text: &str, kb: &WlKeyboard) {
+    fn send_keymap_to(keymap_fd: Option<&(OwnedFd, u32)>, kb: &WlKeyboard) {
         if !kb.is_alive() {
             return;
         }
-        if let Ok(mut file) = tempfile::tempfile() {
-            let bytes = text.as_bytes();
-            let _ = file.write_all(bytes);
-            let _ = file.write_all(&[0u8]);
-            let _ = file.flush();
-            let _ = file.seek(SeekFrom::Start(0));
-            kb.keymap(KeymapFormat::XkbV1, file.as_fd(), (bytes.len() + 1) as u32);
+        if let Some((fd, size)) = keymap_fd {
+            kb.keymap(KeymapFormat::XkbV1, fd.as_fd(), *size);
         }
     }
 
@@ -675,7 +700,7 @@ impl Dispatch<WlSeat, ()> for GefachState {
                 id,
             } => {
                 let kb = data_init.init(id, ());
-                KeyboardState::send_keymap_to(&state.seat.keyboard.keymap_text, &kb);
+                KeyboardState::send_keymap_to(state.seat.keyboard.keymap_fd.as_ref(), &kb);
                 if kb.version() >= 4 {
                     kb.repeat_info(
                         state.seat.keyboard.repeat_rate,

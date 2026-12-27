@@ -51,7 +51,7 @@ use crate::input::cursor::CursorManager;
 use crate::ipc::{LayoutIpcServer, LayoutSnapshot};
 use crate::menu::{MenuConfig, OpenMenu};
 use crate::output::OutputState;
-use crate::output::layout::{clamp_pointer_to_outputs, layout_bounding_box, output_index_at};
+use crate::output::layout::layout_bounding_box;
 use crate::output::wlr_output_mgmt::{
     OutputManagementState, PendingHeadConfig, notify_output_managers,
 };
@@ -142,6 +142,7 @@ pub struct InteractiveResize {
     pub edges: ResizeEdge,
     pub start_cursor: Point<f64, Logical>,
     pub start_client: Rectangle<i32, Logical>,
+    pub last_configured_size: Size<i32, Logical>,
 }
 
 const USER_SERIAL_SECS: u64 = 5;
@@ -232,6 +233,11 @@ pub struct GefachState {
     pub pending_vt_switch: Option<i32>,
     pub pending_reconfigure: bool,
     pub pending_output_reconfig: bool,
+
+    // Event-driven redraw & protocol sync flags
+    pub needs_redraw: u64,
+    pub desktop_state_dirty: bool,
+    pub xwayland_sync_dirty: bool,
 
     // Wayland protocol states (custom pure-Rust stack)
     pub compositor_state: CompositorState,
@@ -345,6 +351,9 @@ impl GefachState {
             pending_vt_switch: None,
             pending_reconfigure: false,
             pending_output_reconfig: false,
+            needs_redraw: u64::MAX,
+            desktop_state_dirty: true,
+            xwayland_sync_dirty: true,
             compositor_state,
             xdg_shell_state,
             layer_shell_state,
@@ -363,6 +372,87 @@ impl GefachState {
         }
     }
 
+    #[inline]
+    pub fn mark_all_outputs_dirty(&mut self) {
+        self.needs_redraw = u64::MAX;
+    }
+
+    #[inline]
+    pub fn mark_output_dirty(&mut self, output_index: usize) {
+        if output_index < 64 {
+            self.needs_redraw |= 1u64 << output_index;
+        } else {
+            self.needs_redraw = u64::MAX;
+        }
+    }
+
+    pub fn mark_rect_dirty(&mut self, rect: Rectangle<i32, Logical>) {
+        if self.outputs.is_empty() {
+            self.needs_redraw = u64::MAX;
+            return;
+        }
+        let mut mask = self.needs_redraw;
+        for (i, o) in self.outputs.iter().enumerate() {
+            if !o.enabled {
+                continue;
+            }
+            if o.logical_geometry().intersection(rect).is_some() {
+                if i < 64 {
+                    mask |= 1u64 << i;
+                } else {
+                    mask = u64::MAX;
+                }
+            }
+        }
+        self.needs_redraw = mask;
+    }
+
+    #[inline]
+    pub fn output_needs_redraw(&self, output_index: usize) -> bool {
+        if output_index < 64 {
+            (self.needs_redraw & (1u64 << output_index)) != 0
+        } else {
+            self.needs_redraw != 0
+        }
+    }
+
+    #[inline]
+    pub fn clear_output_redraw(&mut self, output_index: usize) {
+        if output_index < 64 && self.needs_redraw != u64::MAX {
+            self.needs_redraw &= !(1u64 << output_index);
+        } else if output_index < 64 {
+            let n = self.outputs.len().min(64);
+            let mask = if n == 64 {
+                u64::MAX
+            } else {
+                (1u64 << n) - 1
+            };
+            self.needs_redraw = mask & !(1u64 << output_index);
+        }
+    }
+
+    #[inline]
+    pub fn mark_desktop_dirty(&mut self) {
+        self.desktop_state_dirty = true;
+        self.xwayland_sync_dirty = true;
+        self.mark_all_outputs_dirty();
+    }
+
+    pub fn next_timer_wait(&self) -> Option<Duration> {
+        let now = Instant::now();
+        let mut wait: Option<Duration> = None;
+        if let Some(d) = self.workspaces.osd_remaining(now) {
+            wait = Some(wait.map_or(d, |cur| cur.min(d)));
+        }
+        if self.rc.hide_cursor && !self.cursor_hidden {
+            let delay = Duration::from_millis(self.rc.hide_cursor_delay_ms);
+            let rem =
+                delay.saturating_sub(now.saturating_duration_since(self.cursor_last_activity));
+            wait = Some(wait.map_or(rem, |cur| cur.min(rem)));
+        }
+        wait
+    }
+
     pub fn on_surface_commit(&mut self, surface: &WlSurface) {
         crate::xwayland::on_commit(self, surface);
         let scale = self.primary_output_index().map(|i| self.outputs[i].scale).unwrap_or(1.0);
@@ -377,28 +467,35 @@ impl GefachState {
             }
             self.place_view_if_needed(vid);
             if let Some(idx) = self.view_index_by_id(vid) {
-                self.views[idx].mark_ssd_dirty();
+                let outer = self.views[idx].outer_geometry(&self.theme, &self.rc);
+                self.mark_rect_dirty(outer);
+            } else {
+                self.mark_all_outputs_dirty();
             }
             return;
         }
 
-        let mut matched_layer: Option<(LayerSurfaceHandle, Size<i32, Logical>)> = None;
-        for out in &mut self.outputs {
+        let mut matched_layer: Option<(LayerSurfaceHandle, Size<i32, Logical>, usize)> = None;
+        for (oi, out) in self.outputs.iter_mut().enumerate() {
             let out_sz = out.logical_geometry().size;
             if let Some((ls, geo)) = out.layer_map.find_by_surface(surface) {
                 out.layer_map.arrange(out_sz);
                 let sz =
                     out.layer_map.find_by_surface(surface).map(|(_, g)| g.size).unwrap_or(geo.size);
-                matched_layer = Some((ls, sz));
+                matched_layer = Some((ls, sz, oi));
                 break;
             }
         }
-        if let Some((ls, sz)) = matched_layer {
+        if let Some((ls, sz, oi)) = matched_layer {
             if !ls.initial_configure_sent() {
                 ls.send_configure(sz.w.max(0) as u32, sz.h.max(0) as u32);
             }
+            self.mark_output_dirty(oi);
             self.refresh_outputs_and_notify();
+            return;
         }
+
+        self.mark_all_outputs_dirty();
     }
 
     pub fn now_msec(&self) -> u32 {
@@ -414,12 +511,35 @@ impl GefachState {
     }
 
     pub fn output_index_at_point(&self, pt: Point<f64, Logical>) -> Option<usize> {
-        let enabled_indices: Vec<usize> =
-            self.outputs.iter().enumerate().filter(|(_, o)| o.enabled).map(|(i, _)| i).collect();
-        let rects: Vec<Rectangle<i32, Logical>> =
-            enabled_indices.iter().map(|&i| self.outputs[i].logical_geometry()).collect();
-        let rel = output_index_at(pt, &rects)?;
-        enabled_indices.get(rel).copied()
+        let mut best_idx: Option<usize> = None;
+        let mut best_dist_sq = f64::MAX;
+        for (i, o) in self.outputs.iter().enumerate() {
+            if !o.enabled {
+                continue;
+            }
+            let r = o.logical_geometry();
+            if pt.x >= r.loc.x as f64
+                && pt.y >= r.loc.y as f64
+                && pt.x < (r.loc.x + r.size.w) as f64
+                && pt.y < (r.loc.y + r.size.h) as f64
+            {
+                return Some(i);
+            }
+            let min_x = r.loc.x as f64;
+            let min_y = r.loc.y as f64;
+            let max_x = (r.loc.x + r.size.w - 1).max(r.loc.x) as f64;
+            let max_y = (r.loc.y + r.size.h - 1).max(r.loc.y) as f64;
+            let cx = pt.x.clamp(min_x, max_x);
+            let cy = pt.y.clamp(min_y, max_y);
+            let dx = pt.x - cx;
+            let dy = pt.y - cy;
+            let d2 = dx * dx + dy * dy;
+            if d2 < best_dist_sq {
+                best_dist_sq = d2;
+                best_idx = Some(i);
+            }
+        }
+        best_idx
     }
 
     pub fn primary_output_index(&self) -> Option<usize> {
@@ -488,8 +608,47 @@ impl GefachState {
     }
 
     pub fn clamp_cursor(&mut self, proposed: Point<f64, Logical>) -> Point<f64, Logical> {
-        let rects = self.enabled_output_rects();
-        let clamped = clamp_pointer_to_outputs(proposed, &rects);
+        let mut inside = false;
+        let mut has_any = false;
+        let mut best = proposed;
+        let mut best_dist_sq = f64::MAX;
+        for o in &self.outputs {
+            if !o.enabled {
+                continue;
+            }
+            has_any = true;
+            let r = o.logical_geometry();
+            let min_x = r.loc.x as f64;
+            let min_y = r.loc.y as f64;
+            let max_x = (r.loc.x + r.size.w - 1).max(r.loc.x) as f64;
+            let max_y = (r.loc.y + r.size.h - 1).max(r.loc.y) as f64;
+            if proposed.x >= min_x
+                && proposed.x <= max_x
+                && proposed.y >= min_y
+                && proposed.y <= max_y
+            {
+                inside = true;
+                best = proposed;
+                break;
+            }
+            let cx = proposed.x.clamp(min_x, max_x);
+            let cy = proposed.y.clamp(min_y, max_y);
+            let dx = proposed.x - cx;
+            let dy = proposed.y - cy;
+            let d2 = dx * dx + dy * dy;
+            if d2 < best_dist_sq {
+                best_dist_sq = d2;
+                best = Point::from((cx, cy));
+            }
+        }
+        let clamped = if has_any && !inside {
+            best
+        } else {
+            proposed
+        };
+        if self.cursor_pos != clamped || self.cursor_hidden {
+            self.mark_all_outputs_dirty();
+        }
         self.cursor_pos = clamped;
         self.cursor_last_activity = Instant::now();
         self.cursor_hidden = false;
@@ -498,37 +657,48 @@ impl GefachState {
 
     /// Recompute layout bounds & usable area for all outputs, and notify `zwlr_output_manager_v1`.
     pub fn refresh_outputs_and_notify(&mut self) {
-        let rc = self.rc.clone();
-        for out in &mut self.outputs {
-            out.apply_state_to_wayland();
-            let out_sz = out.logical_geometry().size;
-            out.layer_map.arrange(out_sz);
-            let non_excl = out.layer_map.non_exclusive_zone();
+        {
+            let GefachState {
+                outputs,
+                rc,
+                ..
+            } = self;
+            let margins = &rc.margins;
+            for out in outputs {
+                out.apply_state_to_wayland();
+                let out_sz = out.logical_geometry().size;
+                out.layer_map.arrange(out_sz);
+                let non_excl = out.layer_map.non_exclusive_zone();
 
-            let mut usable = if non_excl.size.w > 0 && non_excl.size.h > 0 {
-                Rectangle::new(
-                    Point::from((out.position.x + non_excl.loc.x, out.position.y + non_excl.loc.y)),
-                    non_excl.size,
-                )
-            } else {
-                out.logical_geometry()
-            };
-            for m in &rc.margins {
-                let applies = match &m.output {
-                    None => true,
-                    Some(target) => target.eq_ignore_ascii_case(&out.name),
+                let mut usable = if non_excl.size.w > 0 && non_excl.size.h > 0 {
+                    Rectangle::new(
+                        Point::from((
+                            out.position.x + non_excl.loc.x,
+                            out.position.y + non_excl.loc.y,
+                        )),
+                        non_excl.size,
+                    )
+                } else {
+                    out.logical_geometry()
                 };
-                if applies {
-                    usable.loc.x += m.left;
-                    usable.loc.y += m.top;
-                    usable.size.w = (usable.size.w - m.left - m.right).max(1);
-                    usable.size.h = (usable.size.h - m.top - m.bottom).max(1);
+                for m in margins {
+                    let applies = match &m.output {
+                        None => true,
+                        Some(target) => target.eq_ignore_ascii_case(&out.name),
+                    };
+                    if applies {
+                        usable.loc.x += m.left;
+                        usable.loc.y += m.top;
+                        usable.size.w = (usable.size.w - m.left - m.right).max(1);
+                        usable.size.h = (usable.size.h - m.top - m.bottom).max(1);
+                    }
                 }
+                out.usable_area = usable;
             }
-            out.usable_area = usable;
         }
         let cur = self.cursor_pos;
         let _ = self.clamp_cursor(cur);
+        self.mark_desktop_dirty();
         notify_output_managers(self);
     }
 
@@ -676,6 +846,7 @@ impl GefachState {
         for action in matched_actions {
             self.execute_action(&action, Some(id));
         }
+        self.mark_desktop_dirty();
         id
     }
 
@@ -760,6 +931,7 @@ impl GefachState {
                 self.views.iter().rev().find(|v| v.is_visible_on_workspace(ws)).map(|v| v.id);
             self.focus_view(next);
         }
+        self.mark_desktop_dirty();
         true
     }
 
@@ -835,7 +1007,7 @@ impl GefachState {
         let dh = self.display_handle.clone();
         self.data_device_state.on_keyboard_focus(&dh, focus_client.as_ref(), primary);
         crate::protocols::input_ext::ime_surface_focus(self, focus_surface);
-        crate::xwayland::sync_views(self);
+        self.mark_desktop_dirty();
     }
 
     /// Ask the client to close. An X11 window gets `WM_DELETE_WINDOW`, or `KillClient` when
@@ -1115,12 +1287,14 @@ impl GefachState {
                 self.views.push(v);
             }
         }
+        self.mark_all_outputs_dirty();
     }
 
     pub fn lower_view(&mut self, id: u64) {
         if let Some(idx) = self.view_index_by_id(id) {
             let v = self.views.remove(idx);
             self.views.insert(0, v);
+            self.mark_all_outputs_dirty();
         }
     }
 
@@ -1148,8 +1322,7 @@ impl GefachState {
     }
 
     pub fn has_top_layer_under(&self, pt: Point<f64, Logical>) -> bool {
-        let rects = self.enabled_output_rects();
-        let Some(oi) = output_index_at(pt, &rects) else {
+        let Some(oi) = self.output_index_at_point(pt) else {
             return false;
         };
         let out_state = &self.outputs[oi];
@@ -1248,8 +1421,16 @@ impl GefachState {
         &self,
         pt: Point<f64, Logical>,
     ) -> Option<(WlSurface, Point<f64, Logical>)> {
-        let rects = self.enabled_output_rects();
-        let out_idx = output_index_at(pt, &rects);
+        let hit = self.view_under(pt);
+        self.surface_under_with_hit(pt, hit)
+    }
+
+    pub fn surface_under_with_hit(
+        &self,
+        pt: Point<f64, Logical>,
+        cached_view_hit: Option<(u64, SsdPart)>,
+    ) -> Option<(WlSurface, Point<f64, Logical>)> {
+        let out_idx = self.output_index_at_point(pt);
         if let Some(oi) = out_idx {
             let out_state = &self.outputs[oi];
             let out_loc = out_state.position;
@@ -1286,7 +1467,7 @@ impl GefachState {
             return Some((surf, offset));
         }
 
-        if let Some((vid, SsdPart::Client)) = self.view_under(pt) {
+        if let Some((vid, SsdPart::Client)) = cached_view_hit {
             if let Some(v) = self.views.iter().find(|v| v.id == vid) {
                 let win_geo = v.toplevel.geometry();
                 let surf_origin = Point::<f64, Logical>::from((
@@ -1389,12 +1570,13 @@ impl GefachState {
                 mv.pending_snap = snap_edge;
                 self.snap_preview = snap_edge.map(|e| snap_outer_geometry(e, usable, self.rc.gap));
                 self.cursor_icon = CursorIcon::Grabbing;
+                self.mark_desktop_dirty();
             }
             self.interactive_move = Some(mv);
             return;
         }
 
-        if let Some(rz) = self.interactive_resize.clone() {
+        if let Some(mut rz) = self.interactive_resize.take() {
             if let Some(idx) = self.view_index_by_id(rz.view_id) {
                 let dx = (cursor.x - rz.start_cursor.x).round() as i32;
                 let dy = (cursor.y - rz.start_cursor.y).round() as i32;
@@ -1420,10 +1602,20 @@ impl GefachState {
                     h = (h + dy).max(min_h);
                 }
 
-                self.views[idx].location = Point::from((x, y));
-                self.views[idx].send_configure(true, Some(Size::from((w, h))));
-                self.views[idx].mark_ssd_dirty();
+                let new_loc = Point::from((x, y));
+                let new_size = Size::from((w, h));
+                let loc_changed = self.views[idx].location != new_loc;
+                let size_changed = rz.last_configured_size != new_size;
+                if loc_changed || size_changed {
+                    self.views[idx].location = new_loc;
+                    if size_changed {
+                        self.views[idx].send_configure(true, Some(new_size));
+                        rz.last_configured_size = new_size;
+                    }
+                    self.mark_desktop_dirty();
+                }
             }
+            self.interactive_resize = Some(rz);
             return;
         }
 
@@ -1432,13 +1624,25 @@ impl GefachState {
     }
 
     pub fn update_hover_feedback(&mut self, cursor: Point<f64, Logical>) {
+        let under = self.view_under(cursor);
+        self.update_hover_feedback_with_hit(cursor, under);
+    }
+
+    pub fn update_hover_feedback_with_hit(
+        &mut self,
+        cursor: Point<f64, Logical>,
+        under: Option<(u64, SsdPart)>,
+    ) {
         if let Some(ref mut menu) = self.open_menu {
+            let prev_sel = menu.selected;
             menu.update_hover(cursor, &self.theme, &self.font, self.rc.font_menu_item.size + 1.0);
+            if menu.selected != prev_sel {
+                self.mark_all_outputs_dirty();
+            }
             self.cursor_icon = CursorIcon::Default;
             return;
         }
 
-        let under = self.view_under(cursor);
         let mut new_icon = CursorIcon::Default;
         let mut new_hover_view = None;
         let mut new_hover_btn = None;
@@ -1474,11 +1678,13 @@ impl GefachState {
             }
         }
 
+        let mut redraw = self.cursor_icon != new_icon;
         if let Some(prev_vid) = self.last_hover_view {
             if prev_vid != new_hover_view.unwrap_or(0) {
                 if let Some(idx) = self.view_index_by_id(prev_vid) {
                     if self.views[idx].hovered_button.take().is_some() {
                         self.views[idx].mark_ssd_dirty();
+                        redraw = true;
                     }
                 }
             }
@@ -1488,12 +1694,15 @@ impl GefachState {
                 if self.views[idx].hovered_button != new_hover_btn {
                     self.views[idx].hovered_button = new_hover_btn;
                     self.views[idx].mark_ssd_dirty();
+                    redraw = true;
                 }
             }
         }
         self.last_hover_view = new_hover_view;
         self.cursor_icon = new_icon;
-        crate::xwayland::sync_views(self);
+        if redraw {
+            self.mark_all_outputs_dirty();
+        }
     }
 
     pub fn finish_interactive_grab(&mut self) {
@@ -1503,11 +1712,12 @@ impl GefachState {
             }
             self.snap_preview = None;
             self.cursor_icon = CursorIcon::Default;
+            self.mark_desktop_dirty();
         }
         if self.interactive_resize.take().is_some() {
             self.cursor_icon = CursorIcon::Default;
+            self.mark_desktop_dirty();
         }
-        crate::xwayland::sync_views(self);
     }
 
     /// Position the toplevel attached to the running drag and start moving it.
@@ -1593,11 +1803,13 @@ impl GefachState {
 
     pub fn start_resize(&mut self, view_id: u64, edges: ResizeEdge) {
         if let Some(idx) = self.view_index_by_id(view_id) {
+            let client = self.views[idx].client_geometry();
             self.interactive_resize = Some(InteractiveResize {
                 view_id,
                 edges,
                 start_cursor: self.cursor_pos,
-                start_client: self.views[idx].client_geometry(),
+                start_client: client,
+                last_configured_size: client.size,
             });
         }
     }
@@ -1702,6 +1914,7 @@ impl GefachState {
         self.views[idx].location = client.loc;
         self.views[idx].send_configure(Some(view_id) == self.active_view_id, Some(client.size));
         self.views[idx].mark_ssd_dirty();
+        self.mark_desktop_dirty();
     }
 
     pub fn set_view_fullscreen(&mut self, view_id: u64, fs: bool) {
@@ -1739,6 +1952,7 @@ impl GefachState {
             }
         }
         self.views[idx].mark_ssd_dirty();
+        self.mark_desktop_dirty();
     }
 
     pub fn open_menu_by_id(&mut self, menu_id: &str, at_cursor: bool, target_view_id: Option<u64>) {
@@ -1813,9 +2027,11 @@ impl GefachState {
             self.rc.font_menu_item.size + 1.0,
         );
         self.open_menu = Some(menu);
+        self.mark_all_outputs_dirty();
     }
 
     pub fn execute_action(&mut self, action: &Action, target_view: Option<u64>) {
+        self.mark_desktop_dirty();
         let vid = target_view.or(self.active_view_id);
         match action {
             Action::None => {}
@@ -2671,6 +2887,9 @@ impl GefachState {
         {
             self.cursor_hidden = true;
             redraw = true;
+        }
+        if redraw {
+            self.mark_all_outputs_dirty();
         }
         redraw
     }

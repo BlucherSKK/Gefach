@@ -18,6 +18,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use tiny_skia::{Pixmap, PremultipliedColorU8};
 
@@ -47,7 +48,7 @@ struct ThemeIndex {
 pub struct AppIconCache {
     /// Extra icon roots, searched before the XDG paths. Tests use this.
     pub extra_bases: Vec<PathBuf>,
-    themes: HashMap<PathBuf, ThemeIndex>,
+    themes: HashMap<PathBuf, Arc<ThemeIndex>>,
     decoded: HashMap<(String, String, u32), Option<Pixmap>>,
 }
 
@@ -154,9 +155,9 @@ impl AppIconCache {
             }
             if let Some(root) = find_theme_root(bases, &theme) {
                 let index = self.theme_index(&root);
-                for parent in index.inherits.clone() {
-                    if !queue.iter().any(|q| q.eq_ignore_ascii_case(&parent)) {
-                        queue.push(parent);
+                for parent in &index.inherits {
+                    if !queue.iter().any(|q| q.eq_ignore_ascii_case(parent)) {
+                        queue.push(parent.clone());
                     }
                 }
                 if let Some(path) = file_in_theme(&root, &index.dirs, name, size) {
@@ -175,47 +176,13 @@ impl AppIconCache {
         pixmap_fallback(bases, name)
     }
 
-    fn theme_index(&mut self, root: &Path) -> ThemeIndex {
+    fn theme_index(&mut self, root: &Path) -> Arc<ThemeIndex> {
         if let Some(index) = self.themes.get(root) {
-            return ThemeIndex {
-                inherits: index.inherits.clone(),
-                dirs: index
-                    .dirs
-                    .iter()
-                    .map(|d| IconDir {
-                        name: d.name.clone(),
-                        size: d.size,
-                        scale: d.scale,
-                        min_size: d.min_size,
-                        max_size: d.max_size,
-                        threshold: d.threshold,
-                        typ: d.typ,
-                    })
-                    .collect(),
-            };
+            return Arc::clone(index);
         }
-        let index = parse_index(&root.join("index.theme"));
-        self.themes.insert(root.to_path_buf(), clone_index(&index));
+        let index = Arc::new(parse_index(&root.join("index.theme")));
+        self.themes.insert(root.to_path_buf(), Arc::clone(&index));
         index
-    }
-}
-
-fn clone_index(index: &ThemeIndex) -> ThemeIndex {
-    ThemeIndex {
-        inherits: index.inherits.clone(),
-        dirs: index
-            .dirs
-            .iter()
-            .map(|d| IconDir {
-                name: d.name.clone(),
-                size: d.size,
-                scale: d.scale,
-                min_size: d.min_size,
-                max_size: d.max_size,
-                threshold: d.threshold,
-                typ: d.typ,
-            })
-            .collect(),
     }
 }
 
@@ -395,79 +362,52 @@ fn decode_png(path: &Path, size: u32) -> Option<Pixmap> {
     let mut buf = vec![0; reader.output_buffer_size()];
     let info = reader.next_frame(&mut buf).ok()?;
     let bytes = &buf[..info.buffer_size()];
-    let rgba = to_rgba(info.color_type, bytes)?;
-    let src = pixmap_from_rgba(info.width, info.height, &rgba)?;
-    Some(scale_nearest(&src, size))
-}
-
-fn to_rgba(color: png::ColorType, bytes: &[u8]) -> Option<Vec<u8>> {
-    match color {
-        png::ColorType::Rgba => Some(bytes.to_vec()),
-        png::ColorType::Rgb => {
-            let mut out = Vec::with_capacity(bytes.len() / 3 * 4);
-            for c in bytes.chunks_exact(3) {
-                out.extend_from_slice(&[c[0], c[1], c[2], 255]);
-            }
-            Some(out)
-        }
-        png::ColorType::GrayscaleAlpha => {
-            let mut out = Vec::with_capacity(bytes.len() / 2 * 4);
-            for c in bytes.chunks_exact(2) {
-                out.extend_from_slice(&[c[0], c[0], c[0], c[1]]);
-            }
-            Some(out)
-        }
-        png::ColorType::Grayscale => {
-            let mut out = Vec::with_capacity(bytes.len() * 4);
-            for c in bytes {
-                out.extend_from_slice(&[*c, *c, *c, 255]);
-            }
-            Some(out)
-        }
-        _ => None,
-    }
-}
-
-fn pixmap_from_rgba(w: u32, h: u32, rgba: &[u8]) -> Option<Pixmap> {
-    if w == 0 || h == 0 || rgba.len() < (w as usize) * (h as usize) * 4 {
+    let sw = info.width;
+    let sh = info.height;
+    if sw == 0 || sh == 0 {
         return None;
     }
-    let mut pixmap = Pixmap::new(w, h)?;
-    for (i, px) in pixmap.pixels_mut().iter_mut().enumerate() {
-        let o = i * 4;
-        let a = rgba[o + 3];
-        let r = premultiply(rgba[o], a);
-        let g = premultiply(rgba[o + 1], a);
-        let b = premultiply(rgba[o + 2], a);
-        *px = PremultipliedColorU8::from_rgba(r, g, b, a)
-            .unwrap_or(PremultipliedColorU8::TRANSPARENT);
+    let bpp = match info.color_type {
+        png::ColorType::Rgba => 4usize,
+        png::ColorType::Rgb => 3usize,
+        png::ColorType::GrayscaleAlpha => 2usize,
+        png::ColorType::Grayscale => 1usize,
+        _ => return None,
+    };
+    let row_bytes = (sw as usize).checked_mul(bpp)?;
+    if bytes.len() < row_bytes.checked_mul(sh as usize)? {
+        return None;
     }
-    Some(pixmap)
+    let mut dst = Pixmap::new(size, size)?;
+    let pixels = dst.pixels_mut();
+    for y in 0..size {
+        let sy = (u64::from(y) * u64::from(sh) / u64::from(size)).min(u64::from(sh - 1)) as usize;
+        let row = sy * row_bytes;
+        for x in 0..size {
+            let sx =
+                (u64::from(x) * u64::from(sw) / u64::from(size)).min(u64::from(sw - 1)) as usize;
+            let o = row + sx * bpp;
+            let (r, g, b, a) = match info.color_type {
+                png::ColorType::Rgba => (bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]),
+                png::ColorType::Rgb => (bytes[o], bytes[o + 1], bytes[o + 2], 255),
+                png::ColorType::GrayscaleAlpha => (bytes[o], bytes[o], bytes[o], bytes[o + 1]),
+                png::ColorType::Grayscale => (bytes[o], bytes[o], bytes[o], 255),
+                _ => return None,
+            };
+            pixels[(y * size + x) as usize] = PremultipliedColorU8::from_rgba(
+                premultiply(r, a),
+                premultiply(g, a),
+                premultiply(b, a),
+                a,
+            )
+            .unwrap_or(PremultipliedColorU8::TRANSPARENT);
+        }
+    }
+    Some(dst)
 }
 
 fn premultiply(c: u8, a: u8) -> u8 {
     ((u16::from(c) * u16::from(a) + 127) / 255) as u8
-}
-
-fn scale_nearest(src: &Pixmap, size: u32) -> Pixmap {
-    if src.width() == size && src.height() == size {
-        return src.clone();
-    }
-    let Some(mut dst) = Pixmap::new(size, size) else {
-        return src.clone();
-    };
-    let sw = src.width().max(1);
-    let sh = src.height().max(1);
-    for y in 0..size {
-        for x in 0..size {
-            let sx = (x * sw / size).min(sw - 1);
-            let sy = (y * sh / size).min(sh - 1);
-            if let Some(c) = src.pixel(sx, sy) {
-                dst.pixels_mut()[(y * size + x) as usize] = c;
-            }
-        }
-    }
-    dst
 }
 
 fn decode_svg(path: &Path, size: u32) -> Option<Pixmap> {

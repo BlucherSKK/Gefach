@@ -21,8 +21,8 @@ pub mod keysyms;
 mod layouts;
 
 use std::borrow::Borrow;
-use std::collections::HashMap;
-use std::sync::{Arc, OnceLock};
+use std::cmp::Ordering;
+use std::sync::Arc;
 
 #[cfg(feature = "wayland")]
 use std::os::unix::io::OwnedFd;
@@ -31,7 +31,9 @@ pub use xkeysym::KeyCode as Keycode;
 pub use xkeysym::Keysym;
 
 use self::keymap_gen::generate_keymap_text;
-use self::keysym_names::KEYSYM_NAMES;
+use self::keysym_names::{
+    KEYSYM_ENTRIES, KEYSYM_LOWER_ORDER, KEYSYM_VALUE_ORDER, keysym_entry_name,
+};
 use self::layouts::{BuiltinLayout, COMMON_KEYS, KeyKind, lookup_layout};
 
 pub type LayoutIndex = u32;
@@ -114,45 +116,68 @@ const LED_IDX_SCROLL: LedIndex = 2;
 
 const SCROLL_LOCK_BIT: u32 = 1 << 0;
 
-static LOWER_KEYSYM_MAP: OnceLock<HashMap<String, u32>> = OnceLock::new();
-
-fn lower_keysym_map() -> &'static HashMap<String, u32> {
-    LOWER_KEYSYM_MAP.get_or_init(|| {
-        let mut map = HashMap::with_capacity(KEYSYM_NAMES.len());
-        for &(name, val) in KEYSYM_NAMES {
-            map.entry(name.to_ascii_lowercase()).or_insert(val);
+#[inline]
+fn cmp_ignore_ascii_case(a: &str, b: &str) -> Ordering {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let n = ab.len().min(bb.len());
+    for i in 0..n {
+        match ab[i].to_ascii_lowercase().cmp(&bb[i].to_ascii_lowercase()) {
+            Ordering::Equal => {}
+            other => return other,
         }
-        map
-    })
+    }
+    ab.len().cmp(&bb.len())
 }
 
-/// Return the XKB name for a keysym using pure-Rust `xkeysym` metadata.
+/// Return the XKB name for a keysym using the packed pure-Rust table (no `xkeysym` name table).
 pub fn keysym_get_name(keysym: Keysym) -> String {
-    if keysym.raw() == 0 {
+    let raw = keysym.raw();
+    if raw == 0 {
         return "NoSymbol".to_string();
     }
-    if let Some(name) = keysym.name() {
-        return name.strip_prefix("XK_").unwrap_or(name).to_string();
+    if let Ok(pos) =
+        KEYSYM_VALUE_ORDER.binary_search_by_key(&raw, |&idx| KEYSYM_ENTRIES[idx as usize].1)
+    {
+        let mut first = pos;
+        while first > 0 && KEYSYM_ENTRIES[KEYSYM_VALUE_ORDER[first - 1] as usize].1 == raw {
+            first -= 1;
+        }
+        return keysym_entry_name(KEYSYM_ENTRIES[KEYSYM_VALUE_ORDER[first] as usize].0).to_string();
     }
-    let raw = keysym.raw();
     if (0x0100_0000..=0x0110_ffff).contains(&raw) {
         return format!("U{:04X}", raw - 0x0100_0000);
     }
     format!("0x{raw:08x}")
 }
 
-/// Look up a keysym by XKB name (pure Rust, zero `libxkbcommon`).
+/// Look up a keysym by XKB name (zero heap allocation, zero `libxkbcommon`).
 pub fn keysym_from_name(name: &str, flags: KeysymFlags) -> Keysym {
     let trimmed = name.trim();
     if trimmed.is_empty() {
         return Keysym::new(0);
     }
-    if let Ok(idx) = KEYSYM_NAMES.binary_search_by_key(&trimmed, |&(n, _)| n) {
-        return Keysym::new(KEYSYM_NAMES[idx].1);
+    if let Ok(idx) =
+        KEYSYM_ENTRIES.binary_search_by(|&(packed, _)| keysym_entry_name(packed).cmp(trimmed))
+    {
+        return Keysym::new(KEYSYM_ENTRIES[idx].1);
     }
     if (flags & KEYSYM_CASE_INSENSITIVE) != 0 {
-        if let Some(&val) = lower_keysym_map().get(&trimmed.to_ascii_lowercase()) {
-            return Keysym::new(val);
+        if let Ok(pos) = KEYSYM_LOWER_ORDER.binary_search_by(|&idx| {
+            cmp_ignore_ascii_case(keysym_entry_name(KEYSYM_ENTRIES[idx as usize].0), trimmed)
+        }) {
+            let mut first = pos;
+            while first > 0 {
+                let prev_idx = KEYSYM_LOWER_ORDER[first - 1] as usize;
+                if cmp_ignore_ascii_case(keysym_entry_name(KEYSYM_ENTRIES[prev_idx].0), trimmed)
+                    == Ordering::Equal
+                {
+                    first -= 1;
+                } else {
+                    break;
+                }
+            }
+            return Keysym::new(KEYSYM_ENTRIES[KEYSYM_LOWER_ORDER[first] as usize].1);
         }
     }
     if let Some(hex) = trimmed.strip_prefix('U').or_else(|| trimmed.strip_prefix("u")) {
@@ -775,4 +800,48 @@ fn parse_minimal_layouts(text: &str) -> Vec<LayoutData> {
             data
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packed_keysym_lookup_exact_case_insensitive_and_reverse() {
+        assert_eq!(keysym_from_name("Return", KEYSYM_NO_FLAGS).raw(), keysyms::KEY_Return);
+        assert_eq!(keysym_from_name("return", KEYSYM_CASE_INSENSITIVE).raw(), keysyms::KEY_Return);
+        assert_eq!(
+            keysym_from_name("cyrillic_ef", KEYSYM_CASE_INSENSITIVE).raw(),
+            keysyms::KEY_Cyrillic_EF
+        );
+        assert_eq!(
+            keysym_from_name("Cyrillic_ef", KEYSYM_NO_FLAGS).raw(),
+            keysyms::KEY_Cyrillic_ef
+        );
+        assert_eq!(
+            keysym_from_name("Cyrillic_EF", KEYSYM_NO_FLAGS).raw(),
+            keysyms::KEY_Cyrillic_EF
+        );
+        assert_eq!(keysym_from_name("U00E4", KEYSYM_NO_FLAGS).raw(), 0x0000_00e4);
+        assert_eq!(keysym_from_name("0xff0d", KEYSYM_NO_FLAGS).raw(), keysyms::KEY_Return);
+        assert_eq!(keysym_from_name("Tab", KEYSYM_NO_FLAGS).raw(), keysyms::KEY_Tab);
+        assert_eq!(keysym_from_name("Alt_L", KEYSYM_NO_FLAGS).raw(), keysyms::KEY_Alt_L);
+        assert_eq!(keysym_get_name(Keysym::new(0)), "NoSymbol");
+        assert_eq!(keysym_get_name(Keysym::new(keysyms::KEY_Return)), "Return");
+        assert_eq!(keysym_get_name(Keysym::new(keysyms::KEY_Escape)), "Escape");
+        assert_eq!(keysym_get_name(Keysym::new(0x0100_1234)), "U1234");
+    }
+
+    #[test]
+    fn packed_keysym_table_roundtrips_all_entries() {
+        for &(packed, val) in KEYSYM_ENTRIES {
+            let name = keysym_entry_name(packed);
+            assert_eq!(keysym_from_name(name, KEYSYM_NO_FLAGS).raw(), val);
+            if val != 0 {
+                let lower = name.to_ascii_lowercase();
+                let ci = keysym_from_name(&lower, KEYSYM_CASE_INSENSITIVE).raw();
+                assert!(ci != 0, "case-insensitive lookup failed for {name}");
+            }
+        }
+    }
 }

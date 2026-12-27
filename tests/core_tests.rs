@@ -2591,9 +2591,18 @@ fn classic_osd_draws_app_icon_and_fallback() {
     state.rc.switcher_osd_style = gefach::config::rcxml::WindowSwitcherOsdStyle::Classic;
     state.focus_view(Some(_ids[0]));
     state.execute_action(&Action::NextWindow, None);
-    let bytes = &state.cycle.as_ref().unwrap().osd_buffer.as_ref().unwrap().0.bytes;
+    let buf = &state.cycle.as_ref().unwrap().osd_buffer.as_ref().unwrap().0;
+    let swizzle_rb =
+        matches!(buf.format, gefach::types::Fourcc::ABGR8888 | gefach::types::Fourcc::XBGR8888);
     let has = |r: u8, g: u8, b: u8| {
-        bytes.chunks_exact(4).any(|px| px[2] == r && px[1] == g && px[0] == b && px[3] == 255)
+        buf.bytes.chunks_exact(4).any(|px| {
+            let (pr, pg, pb) = if swizzle_rb {
+                (px[0], px[1], px[2])
+            } else {
+                (px[2], px[1], px[0])
+            };
+            pr == r && pg == g && pb == b && px[3] == 255
+        })
     };
     assert!(has(255, 0, 0), "app id foot draws its icon");
     assert!(has(0, 255, 0), "a missing app id draws fallbackAppIcon");
@@ -3667,4 +3676,163 @@ fn xwayland_shell_is_visible_only_to_its_client() {
     let hidden = seen(&mut off_display, &mut off, GefachClientState::xwayland());
     assert!(!hidden.iter().any(|name| name == "xwayland_shell_v1"));
     assert!(!hidden.iter().any(|name| name == "zwp_xwayland_keyboard_grab_manager_v1"));
+}
+
+#[test]
+fn ssd_cache_survives_surface_commits_without_rerasterizing() {
+    use gefach::output::{OutputModeInfo, OutputState};
+    use gefach::state::GefachState;
+    use gefach::types::Subpixel;
+    use gefach::wayland::xdg_shell::{ToplevelHandle, ToplevelInner};
+    use std::sync::{Arc, Mutex};
+    use wayland_server::Display;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let display: Display<GefachState> = Display::new().unwrap();
+    let dh = display.handle();
+    let mut state = GefachState::new(
+        dh.clone(),
+        "ssd-cache".into(),
+        None,
+        Some(tmp.path().to_path_buf()),
+        false,
+    );
+    let mode = OutputModeInfo {
+        width: 1280,
+        height: 720,
+        refresh_mhz: 60_000,
+        preferred: true,
+    };
+    state.outputs.push(OutputState::new(
+        &dh,
+        "TEST-1".into(),
+        "test".into(),
+        (320, 180),
+        Subpixel::Unknown,
+        vec![mode],
+        mode,
+        Point::new(0, 0),
+        Transform::Normal,
+        1.0,
+        true,
+    ));
+
+    let handle = ToplevelHandle {
+        inner: Arc::new(Mutex::new(ToplevelInner {
+            title: "Hello".into(),
+            title_serial: 1,
+            geometry: Some(Rectangle::new(Point::new(0, 0), Size::new(400, 300))),
+            ..ToplevelInner::default()
+        })),
+    };
+    let vid = state.register_new_view(handle, true);
+    let idx = state.view_index_by_id(vid).unwrap();
+    let first_id = {
+        let GefachState {
+            views,
+            theme,
+            rc,
+            font,
+            ..
+        } = &mut state;
+        views[idx].ensure_ssd_cache(true, theme, rc, font).unwrap().titlebar.as_ref().unwrap().0.id
+    };
+
+    // Calling ensure_ssd_cache again with identical key and no title_serial bump reuses buffer.
+    let second_id = {
+        let GefachState {
+            views,
+            theme,
+            rc,
+            font,
+            ..
+        } = &mut state;
+        views[idx].ensure_ssd_cache(true, theme, rc, font).unwrap().titlebar.as_ref().unwrap().0.id
+    };
+    assert_eq!(first_id, second_id);
+
+    // Changing title_serial forces a fresh titlebar buffer.
+    state.views[idx].toplevel.inner.lock().unwrap().title = "World".into();
+    state.views[idx].toplevel.inner.lock().unwrap().title_serial = 2;
+    let third_id = {
+        let GefachState {
+            views,
+            theme,
+            rc,
+            font,
+            ..
+        } = &mut state;
+        views[idx].ensure_ssd_cache(true, theme, rc, font).unwrap().titlebar.as_ref().unwrap().0.id
+    };
+    assert_ne!(first_id, third_id);
+}
+
+#[test]
+fn needs_redraw_clears_and_marks_only_affected_output() {
+    use gefach::output::{OutputModeInfo, OutputState};
+    use gefach::state::GefachState;
+    use gefach::types::Subpixel;
+    use wayland_server::Display;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let display: Display<GefachState> = Display::new().unwrap();
+    let dh = display.handle();
+    let mut state =
+        GefachState::new(dh.clone(), "dirty".into(), None, Some(tmp.path().to_path_buf()), false);
+    let mode = OutputModeInfo {
+        width: 800,
+        height: 600,
+        refresh_mhz: 60_000,
+        preferred: true,
+    };
+    state.outputs.push(OutputState::new(
+        &dh,
+        "OUT-0".into(),
+        "out0".into(),
+        (200, 150),
+        Subpixel::Unknown,
+        vec![mode],
+        mode,
+        Point::new(0, 0),
+        Transform::Normal,
+        1.0,
+        true,
+    ));
+    state.outputs.push(OutputState::new(
+        &dh,
+        "OUT-1".into(),
+        "out1".into(),
+        (200, 150),
+        Subpixel::Unknown,
+        vec![mode],
+        mode,
+        Point::new(800, 0),
+        Transform::Normal,
+        1.0,
+        false,
+    ));
+
+    state.clear_output_redraw(0);
+    state.clear_output_redraw(1);
+    assert!(!state.output_needs_redraw(0));
+    assert!(!state.output_needs_redraw(1));
+    assert!(!state.tick_timers());
+    assert!(!state.output_needs_redraw(0));
+    assert!(!state.output_needs_redraw(1));
+
+    state.mark_rect_dirty(Rectangle::new(Point::new(900, 50), Size::new(100, 100)));
+    assert!(!state.output_needs_redraw(0));
+    assert!(state.output_needs_redraw(1));
+}
+
+#[test]
+fn font_ellipsize_linear_pass_ascii_and_cyrillic() {
+    use gefach::theme::font::FontRenderer;
+    use std::borrow::Cow;
+
+    let font = FontRenderer::without_system_font();
+    assert!(matches!(font.ellipsize_cow("Hi", 10.0, 200.0), Cow::Borrowed("Hi")));
+    let cut = font.ellipsize("Привет мир и все окна", 10.0, 60.0);
+    assert!(cut.ends_with("..."), "expected ellipsis, got {cut:?}");
+    assert!(font.ellipsize("Привет", 10.0, 10.0).is_empty());
 }

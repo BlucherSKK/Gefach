@@ -348,6 +348,7 @@ impl Dispatch<ZwlrGammaControlV1, WlOutput> for GefachState {
         state.outputs[idx].gamma_ramp =
             Some((r[..size].to_vec(), g[..size].to_vec(), b[..size].to_vec()));
         state.outputs[idx].gamma_dirty = true;
+        state.mark_output_dirty(idx);
     }
 }
 
@@ -397,6 +398,7 @@ impl Dispatch<ZwlrExportDmabufManagerV1, ()> for GefachState {
             frame,
             output_name,
         });
+        state.mark_all_outputs_dirty();
     }
 }
 

@@ -12,15 +12,23 @@
 //
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
-//! Pure-Rust system font discovery (`fontdb`) and antialiased text rasterizer (`ab_glyph`).
+//! Pure-Rust system font discovery (direct TTF/OTF scan, zero `fontdb`) and
+//! antialiased text rasterizer (`ab_glyph`) with bounded glyph alpha caching.
 
-use std::sync::Arc;
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
-use ab_glyph::{Font, FontArc, PxScale, ScaleFont};
+use ab_glyph::{Font, FontArc, GlyphId, PxScale, ScaleFont};
 use tiny_skia::{Pixmap, PremultipliedColorU8};
 use tracing::{debug, warn};
 
 use crate::theme::color::Rgba;
+
+const MAX_GLYPH_CACHE: usize = 512;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Justification {
@@ -40,9 +48,18 @@ impl Justification {
     }
 }
 
+struct CachedGlyph {
+    min_x: i32,
+    min_y: i32,
+    width: i32,
+    height: i32,
+    alpha: Box<[u8]>,
+}
+
 #[derive(Clone)]
 pub struct FontRenderer {
     font: Option<FontArc>,
+    glyph_cache: Arc<Mutex<HashMap<(GlyphId, u16), CachedGlyph>>>,
 }
 
 impl FontRenderer {
@@ -50,14 +67,12 @@ impl FontRenderer {
     pub fn without_system_font() -> Self {
         Self {
             font: None,
+            glyph_cache: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
-    /// Discover a clean sans-serif font on the system (DejaVu / Noto / Liberation / fallback).
+    /// Discover a clean sans-serif font on the system without scanning/mapping every font file.
     pub fn load(preferred_family: Option<&str>) -> Self {
-        let mut db = fontdb::Database::new();
-        db.load_system_fonts();
-
         const DEFAULT_CANDIDATES: &[&str] = &[
             "DejaVu Sans",
             "Noto Sans",
@@ -82,52 +97,14 @@ impl FontRenderer {
         }
         candidates.extend_from_slice(DEFAULT_CANDIDATES);
 
-        let mut loaded = None;
-        for name in &candidates {
-            let query = fontdb::Query {
-                families: &[fontdb::Family::Name(name)],
-                ..Default::default()
-            };
-            if let Some(id) = db.query(&query) {
-                loaded = load_face(&db, id);
-                if loaded.is_some() {
-                    debug!("Loaded font family '{}'", name);
-                    break;
-                }
-            }
-        }
-
-        if loaded.is_none() {
-            for fam in [fontdb::Family::SansSerif, fontdb::Family::Monospace] {
-                let query = fontdb::Query {
-                    families: &[fam],
-                    ..Default::default()
-                };
-                if let Some(id) = db.query(&query) {
-                    loaded = load_face(&db, id);
-                    if loaded.is_some() {
-                        break;
-                    }
-                }
-            }
-        }
-
-        if loaded.is_none() {
-            for face in db.faces() {
-                if let Some(f) = load_face(&db, face.id) {
-                    debug!("Loaded fallback font face '{:?}'", face.post_script_name);
-                    loaded = Some(f);
-                    break;
-                }
-            }
-        }
-
+        let loaded = find_system_font(&candidates);
         if loaded.is_none() {
             warn!("No usable TTF/OTF system font found; using built-in bitmap fallback font");
         }
 
         Self {
             font: loaded,
+            glyph_cache: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -161,30 +138,63 @@ impl FontRenderer {
         width
     }
 
-    /// Truncate text with `"..."` if wider than `max_width`.
-    pub fn ellipsize(&self, text: &str, px_size: f32, max_width: f32) -> String {
+    /// Truncate text with `"..."` if wider than `max_width` in a single O(N) pass,
+    /// returning `Cow::Borrowed` with zero allocations when it already fits.
+    pub fn ellipsize_cow<'a>(&self, text: &'a str, px_size: f32, max_width: f32) -> Cow<'a, str> {
         if max_width <= 4.0 {
-            return String::new();
-        }
-        if self.measure_text(text, px_size) <= max_width {
-            return text.to_string();
+            return Cow::Borrowed("");
         }
         let ellipsis = "...";
         let ell_w = self.measure_text(ellipsis, px_size);
-        if ell_w >= max_width {
-            return String::new();
-        }
-        let mut out = String::new();
-        for ch in text.chars() {
-            let mut candidate = out.clone();
-            candidate.push(ch);
-            if self.measure_text(&candidate, px_size) + ell_w > max_width {
-                break;
+        let mut total_w = 0.0f32;
+        let mut cut_byte = 0usize;
+        let mut exceeded = false;
+
+        if let Some(ref font) = self.font {
+            let scaled = font.as_scaled(PxScale::from(px_size));
+            let mut prev = None;
+            for (byte_idx, ch) in text.char_indices() {
+                let gid = font.glyph_id(ch);
+                let adv = prev.map_or(0.0, |p| scaled.kern(p, gid)) + scaled.h_advance(gid);
+                if total_w + adv + ell_w <= max_width {
+                    cut_byte = byte_idx + ch.len_utf8();
+                }
+                total_w += adv;
+                if total_w > max_width {
+                    exceeded = true;
+                    break;
+                }
+                prev = Some(gid);
             }
-            out.push(ch);
+        } else {
+            let adv = (px_size * 0.625).max(6.0);
+            for (byte_idx, ch) in text.char_indices() {
+                if total_w + adv + ell_w <= max_width {
+                    cut_byte = byte_idx + ch.len_utf8();
+                }
+                total_w += adv;
+                if total_w > max_width {
+                    exceeded = true;
+                    break;
+                }
+            }
         }
+
+        if !exceeded {
+            return Cow::Borrowed(text);
+        }
+        if ell_w >= max_width {
+            return Cow::Borrowed("");
+        }
+        let mut out = String::with_capacity(cut_byte + ellipsis.len());
+        out.push_str(&text[..cut_byte]);
         out.push_str(ellipsis);
-        out
+        Cow::Owned(out)
+    }
+
+    /// Truncate text with `"..."` if wider than `max_width`.
+    pub fn ellipsize(&self, text: &str, px_size: f32, max_width: f32) -> String {
+        self.ellipsize_cow(text, px_size, max_width).into_owned()
     }
 
     /// Render single-line text onto a `tiny_skia::Pixmap`, clipped inside `[x, x + max_width)`.
@@ -204,7 +214,10 @@ impl FontRenderer {
         if text.is_empty() || max_width <= 1.0 {
             return;
         }
-        let display_text = self.ellipsize(text, px_size, max_width);
+        let display_text = self.ellipsize_cow(text, px_size, max_width);
+        if display_text.is_empty() {
+            return;
+        }
         let text_w = self.measure_text(&display_text, px_size);
         let start_x = match justify {
             Justification::Left => x,
@@ -227,17 +240,22 @@ impl FontRenderer {
             return;
         };
 
-        let scaled = font.as_scaled(PxScale::from(px_size));
+        let scale = PxScale::from(px_size);
+        let scaled = font.as_scaled(scale);
         let ascent = scaled.ascent();
         let descent = scaled.descent();
         let baseline_y = y + (height - (ascent - descent)) * 0.5 + ascent;
+        let base_y_i = baseline_y.round() as i32;
+        let size_key = (px_size.clamp(4.0, 256.0) * 4.0).round() as u16;
 
         let pm_w = pixmap.width() as i32;
         let pm_h = pixmap.height() as i32;
         let clip_min_x = x.floor().max(0.0) as i32;
         let clip_max_x = (x + max_width).ceil().min(pm_w as f32) as i32;
+        let color_alpha = color.a as f32 / 255.0;
         let pixels = pixmap.pixels_mut();
 
+        let mut cache = self.glyph_cache.lock().unwrap();
         let mut cursor_x = start_x;
         let mut prev = None;
         for ch in display_text.chars() {
@@ -245,26 +263,71 @@ impl FontRenderer {
             if let Some(p) = prev {
                 cursor_x += scaled.kern(p, gid);
             }
-            let glyph = gid.with_scale_and_position(
-                PxScale::from(px_size),
-                ab_glyph::point(cursor_x, baseline_y),
-            );
-            if let Some(outlined) = font.outline_glyph(glyph) {
-                let bounds = outlined.px_bounds();
-                let bx0 = bounds.min.x as i32;
-                let by0 = bounds.min.y as i32;
-                outlined.draw(|gx, gy, cov| {
-                    let px = bx0 + gx as i32;
-                    let py = by0 + gy as i32;
-                    if px < clip_min_x || px >= clip_max_x || py < 0 || py >= pm_h {
-                        return;
+            let pen_x = cursor_x.round() as i32;
+            let key = (gid, size_key);
+            if !cache.contains_key(&key) {
+                if cache.len() >= MAX_GLYPH_CACHE {
+                    cache.clear();
+                }
+                let glyph = gid.with_scale_and_position(scale, ab_glyph::point(0.0, 0.0));
+                let entry = if let Some(outlined) = font.outline_glyph(glyph) {
+                    let b = outlined.px_bounds();
+                    let min_x = b.min.x.floor() as i32;
+                    let min_y = b.min.y.floor() as i32;
+                    let w = (b.max.x.ceil() as i32 - min_x).max(0);
+                    let h = (b.max.y.ceil() as i32 - min_y).max(0);
+                    let mut alpha = vec![0u8; (w as usize) * (h as usize)];
+                    if w > 0 && h > 0 {
+                        outlined.draw(|gx, gy, cov| {
+                            let idx = (gy as usize) * (w as usize) + (gx as usize);
+                            if idx < alpha.len() {
+                                alpha[idx] = (cov.clamp(0.0, 1.0) * 255.0).round() as u8;
+                            }
+                        });
                     }
-                    let alpha = (cov * (color.a as f32 / 255.0)).clamp(0.0, 1.0);
-                    if alpha <= 0.002 {
-                        return;
+                    CachedGlyph {
+                        min_x,
+                        min_y,
+                        width: w,
+                        height: h,
+                        alpha: alpha.into_boxed_slice(),
                     }
-                    blend_pixel(pixels, pm_w, px, py, color, alpha);
-                });
+                } else {
+                    CachedGlyph {
+                        min_x: 0,
+                        min_y: 0,
+                        width: 0,
+                        height: 0,
+                        alpha: Box::new([]),
+                    }
+                };
+                cache.insert(key, entry);
+            }
+            if let Some(cg) = cache.get(&key) {
+                let bx0 = pen_x + cg.min_x;
+                let by0 = base_y_i + cg.min_y;
+                for gy in 0..cg.height {
+                    let py = by0 + gy;
+                    if py < 0 || py >= pm_h {
+                        continue;
+                    }
+                    let row = (gy as usize) * (cg.width as usize);
+                    for gx in 0..cg.width {
+                        let cov_u8 = cg.alpha[row + gx as usize];
+                        if cov_u8 == 0 {
+                            continue;
+                        }
+                        let px = bx0 + gx;
+                        if px < clip_min_x || px >= clip_max_x {
+                            continue;
+                        }
+                        let alpha = ((cov_u8 as f32 / 255.0) * color_alpha).clamp(0.0, 1.0);
+                        if alpha <= 0.002 {
+                            continue;
+                        }
+                        blend_pixel(pixels, pm_w, px, py, color, alpha);
+                    }
+                }
             }
             cursor_x += scaled.h_advance(gid);
             prev = Some(gid);
@@ -279,15 +342,227 @@ fn has_basic_latin_outlines(font: &FontArc) -> bool {
     })
 }
 
-fn load_face(db: &fontdb::Database, id: fontdb::ID) -> Option<FontArc> {
-    db.with_face_data(id, |data, face_index| {
-        let owned: Arc<[u8]> = Arc::from(data);
-        ab_glyph::FontVec::try_from_vec_and_index(owned.to_vec(), face_index)
-            .ok()
-            .map(FontArc::from)
-            .filter(has_basic_latin_outlines)
-    })
-    .flatten()
+fn font_search_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
+        if !xdg.is_empty() {
+            dirs.push(PathBuf::from(xdg).join("fonts"));
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        if !home.is_empty() {
+            dirs.push(PathBuf::from(&home).join(".local/share/fonts"));
+            dirs.push(PathBuf::from(&home).join(".fonts"));
+        }
+    }
+    dirs.push(PathBuf::from("/usr/local/share/fonts"));
+    dirs.push(PathBuf::from("/usr/share/fonts"));
+    dirs
+}
+
+fn collect_font_files(dir: &Path, depth: u8, out: &mut Vec<PathBuf>) {
+    if depth == 0 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_font_files(&path, depth - 1, out);
+        } else if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+            if ext.eq_ignore_ascii_case("ttf") || ext.eq_ignore_ascii_case("otf") {
+                out.push(path);
+            }
+        }
+    }
+}
+
+fn normalize_font_key(s: &str) -> String {
+    s.bytes()
+        .filter(|b| b.is_ascii_alphanumeric())
+        .map(|b| (b.to_ascii_lowercase()) as char)
+        .collect()
+}
+
+fn is_regular_style_name(stem_lower: &str) -> i32 {
+    let mut penalty = 0;
+    for bad in ["bold", "italic", "oblique", "condensed", "narrow", "light", "thin", "black"] {
+        if stem_lower.contains(bad) {
+            penalty += 2;
+        }
+    }
+    if stem_lower.contains("regular") {
+        penalty -= 1;
+    }
+    penalty
+}
+
+fn read_sfnt_family_name(path: &Path) -> Option<String> {
+    let mut file = File::open(path).ok()?;
+    let mut header = [0u8; 12];
+    file.read_exact(&mut header).ok()?;
+    let tag = &header[0..4];
+    if tag != [0, 1, 0, 0] && tag != b"OTTO" && tag != b"true" {
+        return None;
+    }
+    let num_tables = u16::from_be_bytes([header[4], header[5]]) as usize;
+    let mut table_dir = vec![0u8; num_tables.min(64) * 16];
+    file.read_exact(&mut table_dir).ok()?;
+    let mut name_offset = None;
+    let mut name_len = 0usize;
+    for chunk in table_dir.chunks_exact(16) {
+        if &chunk[0..4] == b"name" {
+            name_offset = Some(u32::from_be_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]));
+            name_len = u32::from_be_bytes([chunk[12], chunk[13], chunk[14], chunk[15]]) as usize;
+            break;
+        }
+    }
+    let offset = name_offset?;
+    if name_len < 6 || name_len > 256 * 1024 {
+        return None;
+    }
+    file.seek(SeekFrom::Start(u64::from(offset))).ok()?;
+    let mut data = vec![0u8; name_len];
+    file.read_exact(&mut data).ok()?;
+    let count = u16::from_be_bytes([data[2], data[3]]) as usize;
+    let str_offset = u16::from_be_bytes([data[4], data[5]]) as usize;
+    let mut family_1 = None;
+    for i in 0..count {
+        let rec = 6 + i * 12;
+        if rec + 12 > data.len() {
+            break;
+        }
+        let platform = u16::from_be_bytes([data[rec], data[rec + 1]]);
+        let name_id = u16::from_be_bytes([data[rec + 6], data[rec + 7]]);
+        if name_id != 1 && name_id != 16 {
+            continue;
+        }
+        let len = u16::from_be_bytes([data[rec + 8], data[rec + 9]]) as usize;
+        let off = u16::from_be_bytes([data[rec + 10], data[rec + 11]]) as usize;
+        let start = str_offset.checked_add(off)?;
+        let end = start.checked_add(len)?;
+        if end > data.len() {
+            continue;
+        }
+        let decoded = if platform == 3 || platform == 0 {
+            let units: Vec<u16> = data[start..end]
+                .chunks_exact(2)
+                .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                .collect();
+            String::from_utf16(&units).ok()
+        } else if platform == 1 {
+            Some(String::from_utf8_lossy(&data[start..end]).into_owned())
+        } else {
+            None
+        };
+        if let Some(name) = decoded {
+            if !name.trim().is_empty() {
+                if name_id == 16 {
+                    return Some(name);
+                }
+                if family_1.is_none() {
+                    family_1 = Some(name);
+                }
+            }
+        }
+    }
+    family_1
+}
+
+fn load_font_file(path: &Path) -> Option<FontArc> {
+    let data = fs::read(path).ok()?;
+    ab_glyph::FontVec::try_from_vec(data).ok().map(FontArc::from).filter(has_basic_latin_outlines)
+}
+
+fn find_system_font(candidates: &[&str]) -> Option<FontArc> {
+    let mut files = Vec::new();
+    for dir in font_search_dirs() {
+        collect_font_files(&dir, 5, &mut files);
+    }
+    if files.is_empty() {
+        return None;
+    }
+
+    // Build normalized filename metadata once (no full file reads).
+    let indexed: Vec<(usize, String, i32)> = files
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, path)| {
+            let stem = path.file_stem()?.to_str()?;
+            let lower = stem.to_ascii_lowercase();
+            let norm = normalize_font_key(&lower);
+            Some((idx, norm, is_regular_style_name(&lower)))
+        })
+        .collect();
+
+    // Pass 1: fast filename match for candidates in preference order.
+    for &fam in candidates {
+        let key = normalize_font_key(fam);
+        if key.is_empty() {
+            continue;
+        }
+        let mut matches: Vec<(i32, usize, usize)> = indexed
+            .iter()
+            .filter(|(_, norm, _)| norm.starts_with(&key))
+            .map(|&(idx, ref norm, pen)| (pen, norm.len(), idx))
+            .collect();
+        matches.sort_unstable();
+        for (_, _, idx) in matches {
+            if let Some(font) = load_font_file(&files[idx]) {
+                debug!("Loaded font family '{}' from {}", fam, files[idx].display());
+                return Some(font);
+            }
+        }
+    }
+
+    // Pass 2: SFNT `name` table check for preferred family (first candidate only) when filename differed.
+    if let Some(&preferred) = candidates.first() {
+        let key = normalize_font_key(preferred);
+        if !key.is_empty() {
+            for (idx, _, pen) in &indexed {
+                if *pen > 1 {
+                    continue;
+                }
+                if let Some(name) = read_sfnt_family_name(&files[*idx]) {
+                    if normalize_font_key(&name) == key {
+                        if let Some(font) = load_font_file(&files[*idx]) {
+                            debug!(
+                                "Loaded font family '{}' (SFNT) from {}",
+                                preferred,
+                                files[*idx].display()
+                            );
+                            return Some(font);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Pass 3: first usable non-emoji/non-symbol regular font.
+    let mut fallback: Vec<(i32, usize)> = indexed
+        .iter()
+        .filter(|(idx, norm, _)| {
+            let p = files[*idx].to_string_lossy().to_ascii_lowercase();
+            !norm.contains("emoji")
+                && !norm.contains("symbol")
+                && !norm.contains("icons")
+                && !p.contains("noto-color-emoji")
+                && !p.contains("math")
+        })
+        .map(|&(idx, _, pen)| (pen, idx))
+        .collect();
+    fallback.sort_unstable();
+    for (_, idx) in fallback.into_iter().take(16) {
+        if let Some(font) = load_font_file(&files[idx]) {
+            debug!("Loaded fallback font from {}", files[idx].display());
+            return Some(font);
+        }
+    }
+
+    None
 }
 
 #[inline]

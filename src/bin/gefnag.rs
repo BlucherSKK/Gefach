@@ -14,15 +14,13 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 //! Layer-shell notification & prompt bar for Gefach.
 
-use std::io::Write;
-use std::os::unix::io::AsFd;
+use std::os::unix::io::{AsFd, AsRawFd, OwnedFd};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
-use clap::Parser;
 use gefach::theme::color::Rgba;
 use gefach::theme::font::{FontRenderer, Justification};
-use gefach::theme::render::{fill_rect, pixmap_to_argb8888, stroke_rect};
+use gefach::theme::render::{fill_rect, stroke_rect};
 use tiny_skia::Pixmap;
 use wayland_client::protocol::{
     wl_buffer::WlBuffer, wl_compositor::WlCompositor, wl_pointer, wl_seat::WlSeat, wl_shm,
@@ -34,28 +32,102 @@ use wayland_protocols_wlr::layer_shell::v1::client::{
     zwlr_layer_surface_v1::{Anchor, ZwlrLayerSurfaceV1},
 };
 
-#[derive(Parser, Debug)]
-#[command(name = "gefnag", about = "Layer-shell message/prompt bar for gefach (Rust)")]
+const HELP_TEXT: &str = "\
+Layer-shell message/prompt bar for gefach (Rust)
+
+Usage: gefnag [OPTIONS]
+
+Options:
+  -m, --message <TEXT>  Message to display [default: gefach notification]
+  -b, --button <LABEL>  Button specification as \"Label\" (repeatable)
+  -t, --type <TYPE>     Bar type: warning or error [default: warning]
+  -e, --edge <EDGE>     Anchor edge: top or bottom [default: top]
+      --timeout <SECS>  Auto-dismiss timeout in seconds (0 = stay open) [default: 0]
+  -h, --help            Print help
+";
+
+#[derive(Debug)]
 struct Args {
-    /// Message to display
-    #[arg(short = 'm', long = "message", default_value = "gefach notification")]
     message: String,
-
-    /// Button specification as "Label" (repeatable)
-    #[arg(short = 'b', long = "button")]
     buttons: Vec<String>,
-
-    /// Bar type: warning or error
-    #[arg(short = 't', long = "type", default_value = "warning")]
     bar_type: String,
-
-    /// Anchor edge: top or bottom
-    #[arg(short = 'e', long = "edge", default_value = "top")]
     edge: String,
-
-    /// Auto-dismiss timeout in seconds (0 = stay open)
-    #[arg(long = "timeout", default_value_t = 0)]
     timeout: u64,
+}
+
+impl Default for Args {
+    fn default() -> Self {
+        Self {
+            message: "gefach notification".to_string(),
+            buttons: Vec::new(),
+            bar_type: "warning".to_string(),
+            edge: "top".to_string(),
+            timeout: 0,
+        }
+    }
+}
+
+fn next_val(
+    flag: &str,
+    inline: Option<&str>,
+    iter: &mut std::vec::IntoIter<String>,
+) -> Result<String> {
+    if let Some(v) = inline {
+        return Ok(v.to_string());
+    }
+    iter.next().ok_or_else(|| anyhow::anyhow!("option '{flag}' requires a value"))
+}
+
+fn parse_args() -> Result<Args> {
+    let mut args = Args::default();
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    let mut iter = raw.into_iter();
+    while let Some(arg) = iter.next() {
+        if let Some(long) = arg.strip_prefix("--") {
+            let (name, inline) = match long.split_once('=') {
+                Some((n, v)) => (n, Some(v)),
+                None => (long, None),
+            };
+            match name {
+                "help" => {
+                    print!("{HELP_TEXT}");
+                    std::process::exit(0);
+                }
+                "message" => args.message = next_val(&arg, inline, &mut iter)?,
+                "button" => args.buttons.push(next_val(&arg, inline, &mut iter)?),
+                "type" => args.bar_type = next_val(&arg, inline, &mut iter)?,
+                "edge" => args.edge = next_val(&arg, inline, &mut iter)?,
+                "timeout" => {
+                    let s = next_val(&arg, inline, &mut iter)?;
+                    args.timeout =
+                        s.parse::<u64>().with_context(|| format!("invalid --timeout: {s}"))?;
+                }
+                other => anyhow::bail!("unknown option '--{other}'. Use --help for usage."),
+            }
+            continue;
+        }
+        if let Some(short) = arg.strip_prefix('-') {
+            let mut chars = short.chars();
+            if let Some(ch) = chars.next() {
+                let rest = chars.as_str();
+                let val_inline = (!rest.is_empty()).then_some(rest);
+                match ch {
+                    'h' => {
+                        print!("{HELP_TEXT}");
+                        std::process::exit(0);
+                    }
+                    'm' => args.message = next_val("-m", val_inline, &mut iter)?,
+                    'b' => args.buttons.push(next_val("-b", val_inline, &mut iter)?),
+                    't' => args.bar_type = next_val("-t", val_inline, &mut iter)?,
+                    'e' => args.edge = next_val("-e", val_inline, &mut iter)?,
+                    other => anyhow::bail!("unknown option '-{other}'. Use --help for usage."),
+                }
+            }
+            continue;
+        }
+        anyhow::bail!("unexpected argument '{arg}'. Use --help for usage.");
+    }
+    Ok(args)
 }
 
 #[derive(Default)]
@@ -76,8 +148,8 @@ struct NagState {
     surface: Option<WlSurface>,
     layer_surface: Option<ZwlrLayerSurfaceV1>,
     buffer: Option<WlBuffer>,
-    _pool: Option<WlShmPool>,
-    _file: Option<std::fs::File>,
+    pool: Option<WlShmPool>,
+    _shm_fd: Option<OwnedFd>,
     width: u32,
     height: u32,
     configured: bool,
@@ -296,6 +368,13 @@ impl Dispatch<wl_pointer::WlPointer, ()> for NagState {
     }
 }
 
+fn create_shm_fd(len: usize) -> Result<OwnedFd> {
+    let fd = rustix::fs::memfd_create(c"gefnag-shm", rustix::fs::MemfdFlags::CLOEXEC)
+        .context("memfd_create failed")?;
+    rustix::fs::ftruncate(&fd, len as u64).context("ftruncate failed")?;
+    Ok(fd)
+}
+
 impl NagState {
     fn render(&mut self, qh: &QueueHandle<Self>) -> Result<()> {
         let (Some(shm), Some(surface)) = (&self.shm, &self.surface) else {
@@ -367,34 +446,62 @@ impl NagState {
             Justification::Left,
         );
 
-        let bytes = pixmap_to_argb8888(&pixmap);
-        let mut file = tempfile::tempfile()?;
-        file.write_all(&bytes)?;
-        file.flush()?;
+        let src = pixmap.data();
+        let len = src.len();
+        let fd = create_shm_fd(len)?;
+        unsafe {
+            let ptr = libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd.as_raw_fd(),
+                0,
+            );
+            if ptr == libc::MAP_FAILED {
+                anyhow::bail!("mmap failed for gefnag shm buffer");
+            }
+            let dst = std::slice::from_raw_parts_mut(ptr.cast::<u8>(), len);
+            for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+                // tiny-skia premultiplied RGBA -> little-endian ARGB8888 (B, G, R, A)
+                d[0] = s[2];
+                d[1] = s[1];
+                d[2] = s[0];
+                d[3] = s[3];
+            }
+            libc::munmap(ptr, len);
+        }
+
+        if let Some(old_buf) = self.buffer.take() {
+            old_buf.destroy();
+        }
+        if let Some(old_pool) = self.pool.take() {
+            old_pool.destroy();
+        }
 
         let stride = (w * 4) as i32;
-        let pool = shm.create_pool(file.as_fd(), bytes.len() as i32, qh, ());
+        let pool = shm.create_pool(fd.as_fd(), len as i32, qh, ());
         let buffer =
             pool.create_buffer(0, w as i32, h as i32, stride, wl_shm::Format::Argb8888, qh, ());
         surface.attach(Some(&buffer), 0, 0);
         surface.damage_buffer(0, 0, w as i32, h as i32);
         surface.commit();
 
-        self._file = Some(file);
-        self._pool = Some(pool);
+        self._shm_fd = Some(fd);
+        self.pool = Some(pool);
         self.buffer = Some(buffer);
         Ok(())
     }
 }
 
 fn main() -> Result<()> {
-    let args = Args::parse();
+    let args = parse_args()?;
     let conn = Connection::connect_to_env().context("Failed to connect to Wayland display")?;
     let display = conn.display();
     let mut event_queue = conn.new_event_queue();
     let qh = event_queue.handle();
 
-    let mut buttons: Vec<BtnRect> = if args.buttons.is_empty() {
+    let buttons: Vec<BtnRect> = if args.buttons.is_empty() {
         vec![BtnRect {
             label: "X".to_string(),
             exit_code: 0,
@@ -411,7 +518,6 @@ fn main() -> Result<()> {
             })
             .collect()
     };
-    let _ = &mut buttons;
 
     let mut state = NagState {
         compositor: None,
@@ -421,8 +527,8 @@ fn main() -> Result<()> {
         surface: None,
         layer_surface: None,
         buffer: None,
-        _pool: None,
-        _file: None,
+        pool: None,
+        _shm_fd: None,
         width: 800,
         height: 36,
         configured: false,

@@ -17,13 +17,13 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use crate::types::{Fourcc, Logical, PixelBuffer, Size, Transform};
+use crate::types::{Logical, PixelBuffer, Size};
 use tiny_skia::Pixmap;
 
 use crate::config::RcXml;
 use crate::theme::Theme;
 use crate::theme::font::{FontRenderer, Justification};
-use crate::theme::render::{fill_rect, pixmap_to_argb8888, stroke_rect};
+use crate::theme::render::{fill_rect, stroke_rect};
 
 #[derive(Debug)]
 pub struct WorkspaceManager {
@@ -190,6 +190,10 @@ impl WorkspaceManager {
         }
         false
     }
+
+    pub fn osd_remaining(&self, now: Instant) -> Option<Duration> {
+        self.osd_visible_until.map(|until| until.saturating_duration_since(now))
+    }
 }
 
 fn render_workspace_osd(
@@ -254,13 +258,6 @@ fn render_workspace_osd(
         }
     }
 
-    let bytes = pixmap_to_argb8888(&pixmap);
-    let buf = PixelBuffer::from_slice(
-        &bytes,
-        Fourcc::ARGB8888,
-        (w as i32, h as i32),
-        1,
-        Transform::Normal,
-    );
+    let buf = PixelBuffer::from_pixmap(pixmap);
     (buf, Size::from((w as i32, h as i32)))
 }

@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
-use crate::types::{Fourcc, Logical, PixelBuffer, Point, Rectangle, Size, Transform};
+use crate::types::{Logical, PixelBuffer, Point, Rectangle, Size};
 use roxmltree::{Document, Node};
 use tiny_skia::Pixmap;
 use tracing::{debug, warn};
@@ -27,7 +27,7 @@ use crate::actions::Action;
 use crate::config::rcxml::parse_actions;
 use crate::theme::Theme;
 use crate::theme::font::{FontRenderer, Justification};
-use crate::theme::render::{fill_rect, pixmap_to_argb8888, stroke_rect};
+use crate::theme::render::{fill_rect, stroke_rect};
 
 #[derive(Debug, Clone)]
 pub enum MenuItem {
@@ -528,6 +528,5 @@ fn render_menu_buffer(
         stroke_rect(&mut pixmap, 0.0, 0.0, w as f32, h as f32, bw, theme.menu_border_color);
     }
 
-    let bytes = pixmap_to_argb8888(&pixmap);
-    PixelBuffer::from_slice(&bytes, Fourcc::ARGB8888, (w as i32, h as i32), 1, Transform::Normal)
+    PixelBuffer::from_pixmap(pixmap)
 }

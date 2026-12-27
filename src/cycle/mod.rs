@@ -16,12 +16,12 @@
 
 use crate::config::keybind::Modifiers;
 use crate::config::rcxml::WindowSwitcherOsdStyle;
-use crate::types::{Fourcc, Logical, PixelBuffer, Point, Rectangle, Size, Transform};
+use crate::types::{Logical, PixelBuffer, Point, Rectangle, Size};
 use tiny_skia::{Pixmap, PixmapPaint, Transform as SkiaTransform};
 
 use crate::theme::Theme;
 use crate::theme::font::{FontRenderer, Justification};
-use crate::theme::render::{fill_rect, pixmap_to_argb8888, stroke_rect};
+use crate::theme::render::{fill_rect, stroke_rect};
 
 #[derive(Clone)]
 pub struct CycleEntry {
@@ -226,14 +226,7 @@ impl CycleState {
             );
         }
 
-        let bytes = pixmap_to_argb8888(&pixmap);
-        let buf = PixelBuffer::from_slice(
-            &bytes,
-            Fourcc::ARGB8888,
-            (w as i32, h as i32),
-            1,
-            Transform::Normal,
-        );
+        let buf = PixelBuffer::from_pixmap(pixmap);
         self.osd_buffer = Some((buf, Size::from((w as i32, h as i32))));
     }
 
@@ -322,14 +315,7 @@ impl CycleState {
             });
         }
 
-        let bytes = pixmap_to_argb8888(&pixmap);
-        let buf = PixelBuffer::from_slice(
-            &bytes,
-            Fourcc::ARGB8888,
-            (w as i32, h as i32),
-            1,
-            Transform::Normal,
-        );
+        let buf = PixelBuffer::from_pixmap(pixmap);
         self.osd_buffer = Some((buf, Size::from((w as i32, h as i32))));
     }
 }

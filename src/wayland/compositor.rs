@@ -220,8 +220,16 @@ pub fn surface_hit_test(
     pt: Point<f64, Logical>,
 ) -> Option<(WlSurface, Point<f64, Logical>)> {
     let data = SurfaceData::of(surface)?;
-    let (size, input_region, subs) = {
+    let (self_hit, subs) = {
         let st = data.inner.lock().unwrap();
+        let size = st.logical_size();
+        let hit = size.w > 0
+            && size.h > 0
+            && Rectangle::from_size(size).contains_f64(pt)
+            && st.input_region.as_ref().is_none_or(|r| r.contains(pt));
+        if st.subsurfaces.is_empty() {
+            return hit.then(|| (surface.clone(), pt));
+        }
         let list: Vec<(WlSurface, Point<i32, Logical>)> = st
             .subsurfaces
             .iter()
@@ -231,7 +239,7 @@ pub fn surface_hit_test(
                 Some((s.clone(), pos))
             })
             .collect();
-        (st.logical_size(), st.input_region.clone(), list)
+        (hit, list)
     };
 
     for (sub, pos) in subs.into_iter().rev() {
@@ -241,14 +249,7 @@ pub fn surface_hit_test(
         }
     }
 
-    if size.w > 0
-        && size.h > 0
-        && Rectangle::from_size(size).contains_f64(pt)
-        && input_region.as_ref().is_none_or(|r| r.contains(pt))
-    {
-        return Some((surface.clone(), pt));
-    }
-    None
+    self_hit.then(|| (surface.clone(), pt))
 }
 
 pub struct CompositorState {
@@ -502,6 +503,7 @@ impl Dispatch<WlSurface, SurfaceData> for GefachState {
                     }
                 }
                 crate::xwayland::on_destroy(state, resource);
+                state.mark_all_outputs_dirty();
             }
             _ => {}
         }

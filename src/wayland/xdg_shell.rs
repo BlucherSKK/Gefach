@@ -121,6 +121,7 @@ pub struct ToplevelInner {
     pub xdg_toplevel: Option<XdgToplevel>,
     pub decoration: Option<ZxdgToplevelDecorationV1>,
     pub title: String,
+    pub title_serial: u64,
     pub app_id: String,
     pub pending_size: Option<(i32, i32)>,
     pub maximized: bool,
@@ -156,6 +157,10 @@ impl ToplevelHandle {
 
     pub fn title(&self) -> String {
         self.inner.lock().unwrap().title.clone()
+    }
+
+    pub fn title_serial(&self) -> u64 {
+        self.inner.lock().unwrap().title_serial
     }
 
     pub fn app_id(&self) -> String {
@@ -456,6 +461,7 @@ impl Dispatch<XdgSurface, Arc<Mutex<XdgSurfaceData>>> for GefachState {
                         xdg_toplevel: None,
                         decoration: None,
                         title: String::new(),
+                        title_serial: 0,
                         app_id: String::new(),
                         pending_size: None,
                         maximized: false,
@@ -538,20 +544,43 @@ impl Dispatch<XdgToplevel, ToplevelHandle> for GefachState {
             xdg_toplevel::Request::SetTitle {
                 title,
             } => {
-                data.inner.lock().unwrap().title = title;
-                if let Some(idx) = state.view_index_by_surface(&wl) {
-                    state.views[idx].mark_ssd_dirty();
-                    let id = state.views[idx].id;
-                    sync_foreign_toplevel(state, id);
+                let changed = {
+                    let mut inner = data.inner.lock().unwrap();
+                    if inner.title != title {
+                        inner.title = title;
+                        inner.title_serial = inner.title_serial.wrapping_add(1);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if changed {
+                    if let Some(idx) = state.view_index_by_surface(&wl) {
+                        state.views[idx].mark_ssd_dirty();
+                        let id = state.views[idx].id;
+                        sync_foreign_toplevel(state, id);
+                    }
+                    state.mark_desktop_dirty();
                 }
             }
             xdg_toplevel::Request::SetAppId {
                 app_id,
             } => {
-                data.inner.lock().unwrap().app_id = app_id;
-                if let Some(idx) = state.view_index_by_surface(&wl) {
-                    let id = state.views[idx].id;
-                    sync_foreign_toplevel(state, id);
+                let changed = {
+                    let mut inner = data.inner.lock().unwrap();
+                    if inner.app_id != app_id {
+                        inner.app_id = app_id;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if changed {
+                    if let Some(idx) = state.view_index_by_surface(&wl) {
+                        let id = state.views[idx].id;
+                        sync_foreign_toplevel(state, id);
+                    }
+                    state.desktop_state_dirty = true;
                 }
             }
             xdg_toplevel::Request::Move {
@@ -642,6 +671,7 @@ impl Dispatch<XdgToplevel, ToplevelHandle> for GefachState {
                         state.active_view_id = None;
                         state.focus_view(next);
                     }
+                    state.mark_desktop_dirty();
                 }
             }
             _ => {}
@@ -685,6 +715,7 @@ impl Dispatch<XdgPopup, WlSurface> for GefachState {
             }
             xdg_popup::Request::Destroy => {
                 state.xdg_shell_state.popups.retain(|p| p.wl_surface != *wl);
+                state.mark_all_outputs_dirty();
             }
             _ => {}
         }

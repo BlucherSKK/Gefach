@@ -227,9 +227,9 @@ fn handle_keyboard(state: &mut GefachState, keycode: u32, key_state: KeyState, t
     let menu_active = state.open_menu.is_some();
     let session_locked = state.session_locked;
     let keybinds_inhibited = state.keybinds_inhibited;
-    let keybinds = state.rc.keybinds.clone();
 
-    let mut pending_actions = Vec::new();
+    let mut matched_bind_idx: Option<usize> = None;
+    let mut matched_chord_idx: Option<usize> = None;
     let mut vt_switch = None;
     let mut cancel_cycle = false;
     let mut commit_cycle = false;
@@ -243,145 +243,156 @@ fn handle_keyboard(state: &mut GefachState, keycode: u32, key_state: KeyState, t
         dirty: state.mod_chord_dirty,
     };
 
-    state.seat.keyboard.process_key(keycode, !is_release, serial, time, |mods, info| {
-        let raw_sym = info.modified_sym;
-        let base_sym = info.base_sym;
-        let latin_sym = info.latin_sym;
-        let lab_mods = Modifiers::from_state(&mods);
-        let norm_mods = lab_mods.normalized();
-        let mod_bit = modifier_bit_for_keysym(base_sym).or_else(|| evdev_modifier_bit(keycode));
+    {
+        let keybinds = &state.rc.keybinds;
+        state.seat.keyboard.process_key(keycode, !is_release, serial, time, |mods, info| {
+            let raw_sym = info.modified_sym;
+            let base_sym = info.base_sym;
+            let latin_sym = info.latin_sym;
+            let lab_mods = Modifiers::from_state(&mods);
+            let norm_mods = lab_mods.normalized();
+            let mod_bit = modifier_bit_for_keysym(base_sym).or_else(|| evdev_modifier_bit(keycode));
 
-        if !is_release {
-            chord.on_key_press(mod_bit, norm_mods);
-        }
+            if !is_release {
+                chord.on_key_press(mod_bit, norm_mods);
+            }
 
-        if drag_grabbing && !is_release && raw_sym.raw() == keysyms::KEY_Escape {
-            cancel_drag = true;
-            return KeyFilterResult::Intercept;
-        }
-
-        // Ctrl+Alt+F1..F12 VT switch
-        if !is_release && lab_mods.contains(Modifiers::CTRL | Modifiers::ALT) {
-            if let Some(vt) = vt_from_keysym(base_sym) {
-                vt_switch = Some(vt);
+            if drag_grabbing && !is_release && raw_sym.raw() == keysyms::KEY_Escape {
+                cancel_drag = true;
                 return KeyFilterResult::Intercept;
             }
-        }
 
-        // Commit when the modifier that opened the cycle (Alt or Super) is released.
-        if cycle_active {
-            if is_release {
-                let still = Modifiers::from_state(&mods).normalized();
-                if !cycle_open_mods.is_empty() && (still & cycle_open_mods).is_empty() {
-                    chord.finish_modifier_release(true, norm_mods);
-                    commit_cycle = true;
+            // Ctrl+Alt+F1..F12 VT switch
+            if !is_release && lab_mods.contains(Modifiers::CTRL | Modifiers::ALT) {
+                if let Some(vt) = vt_from_keysym(base_sym) {
+                    vt_switch = Some(vt);
                     return KeyFilterResult::Intercept;
                 }
             }
-            if !is_release {
+
+            // Commit when the modifier that opened the cycle (Alt or Super) is released.
+            if cycle_active {
+                if is_release {
+                    let still = Modifiers::from_state(&mods).normalized();
+                    if !cycle_open_mods.is_empty() && (still & cycle_open_mods).is_empty() {
+                        chord.finish_modifier_release(true, norm_mods);
+                        commit_cycle = true;
+                        return KeyFilterResult::Intercept;
+                    }
+                }
+                if !is_release {
+                    match raw_sym.raw() {
+                        keysyms::KEY_Escape => {
+                            cancel_cycle = true;
+                        }
+                        keysyms::KEY_Return | keysyms::KEY_KP_Enter => {
+                            commit_cycle = true;
+                        }
+                        keysyms::KEY_Tab | keysyms::KEY_ISO_Left_Tab => {
+                            step_cycle = Some(!mods.shift);
+                        }
+                        keysyms::KEY_Down | keysyms::KEY_Right => {
+                            step_cycle = Some(true);
+                        }
+                        keysyms::KEY_Up | keysyms::KEY_Left => {
+                            step_cycle = Some(false);
+                        }
+                        _ => {}
+                    }
+                }
+                if is_release {
+                    chord.finish_modifier_release(false, norm_mods);
+                }
+                return KeyFilterResult::Intercept;
+            }
+
+            if menu_active && !is_release {
                 match raw_sym.raw() {
                     keysyms::KEY_Escape => {
-                        cancel_cycle = true;
+                        menu_nav = Some(MenuNav::Close);
+                        return KeyFilterResult::Intercept;
                     }
-                    keysyms::KEY_Return | keysyms::KEY_KP_Enter => {
-                        commit_cycle = true;
+                    keysyms::KEY_Up => {
+                        menu_nav = Some(MenuNav::Move(-1));
+                        return KeyFilterResult::Intercept;
                     }
-                    keysyms::KEY_Tab | keysyms::KEY_ISO_Left_Tab => {
-                        step_cycle = Some(!mods.shift);
+                    keysyms::KEY_Down => {
+                        menu_nav = Some(MenuNav::Move(1));
+                        return KeyFilterResult::Intercept;
                     }
-                    keysyms::KEY_Down | keysyms::KEY_Right => {
-                        step_cycle = Some(true);
-                    }
-                    keysyms::KEY_Up | keysyms::KEY_Left => {
-                        step_cycle = Some(false);
+                    keysyms::KEY_Return => {
+                        menu_nav = Some(MenuNav::Activate);
+                        return KeyFilterResult::Intercept;
                     }
                     _ => {}
                 }
             }
-            if is_release {
+
+            // Fire pure modifier chord binds (e.g. Alt+Shift) cleanly on release.
+            if is_release && mod_bit.is_some() {
+                if let Some(peak) = chord.candidate_on_modifier_release(cycle_active, menu_active) {
+                    for (idx, kb) in keybinds.iter().enumerate() {
+                        if !matches!(kb.trigger, KeybindTrigger::ModifierChord(_)) {
+                            continue;
+                        }
+                        if session_locked && !kb.allow_when_locked {
+                            continue;
+                        }
+                        if keybinds_inhibited
+                            && !kb
+                                .actions
+                                .iter()
+                                .any(|a| matches!(a, crate::actions::Action::ToggleKeybinds))
+                        {
+                            continue;
+                        }
+                        if kb.matches_modifier_chord(peak) {
+                            matched_chord_idx = Some(idx);
+                            chord.finish_modifier_release(true, norm_mods);
+                            return KeyFilterResult::Forward;
+                        }
+                    }
+                }
                 chord.finish_modifier_release(false, norm_mods);
             }
-            return KeyFilterResult::Intercept;
-        }
 
-        if menu_active && !is_release {
-            match raw_sym.raw() {
-                keysyms::KEY_Escape => {
-                    menu_nav = Some(MenuNav::Close);
+            let mods_for_match = if is_release {
+                lab_mods | mod_bit.unwrap_or_default()
+            } else {
+                lab_mods
+            };
+            for (idx, kb) in keybinds.iter().enumerate() {
+                if matches!(kb.trigger, KeybindTrigger::ModifierChord(_)) {
+                    continue;
+                }
+                if kb.on_release != is_release {
+                    continue;
+                }
+                if session_locked && !kb.allow_when_locked {
+                    continue;
+                }
+                if keybinds_inhibited
+                    && !kb
+                        .actions
+                        .iter()
+                        .any(|a| matches!(a, crate::actions::Action::ToggleKeybinds))
+                {
+                    continue;
+                }
+                if kb.matches_key(mods_for_match, raw_sym, base_sym, latin_sym) {
+                    matched_bind_idx = Some(idx);
                     return KeyFilterResult::Intercept;
                 }
-                keysyms::KEY_Up => {
-                    menu_nav = Some(MenuNav::Move(-1));
-                    return KeyFilterResult::Intercept;
-                }
-                keysyms::KEY_Down => {
-                    menu_nav = Some(MenuNav::Move(1));
-                    return KeyFilterResult::Intercept;
-                }
-                keysyms::KEY_Return => {
-                    menu_nav = Some(MenuNav::Activate);
-                    return KeyFilterResult::Intercept;
-                }
-                _ => {}
             }
-        }
 
-        // Fire pure modifier chord binds (e.g. Alt+Shift) cleanly on release.
-        if is_release && mod_bit.is_some() {
-            if let Some(peak) = chord.candidate_on_modifier_release(cycle_active, menu_active) {
-                for kb in &keybinds {
-                    if !matches!(kb.trigger, KeybindTrigger::ModifierChord(_)) {
-                        continue;
-                    }
-                    if session_locked && !kb.allow_when_locked {
-                        continue;
-                    }
-                    if keybinds_inhibited
-                        && !kb
-                            .actions
-                            .iter()
-                            .any(|a| matches!(a, crate::actions::Action::ToggleKeybinds))
-                    {
-                        continue;
-                    }
-                    if kb.matches_modifier_chord(peak) {
-                        pending_actions = kb.actions.clone();
-                        chord.finish_modifier_release(true, norm_mods);
-                        return KeyFilterResult::Forward;
-                    }
-                }
-            }
-            chord.finish_modifier_release(false, norm_mods);
-        }
+            KeyFilterResult::Forward
+        });
+    }
 
-        let mods_for_match = if is_release {
-            lab_mods | mod_bit.unwrap_or_default()
-        } else {
-            lab_mods
-        };
-        for kb in &keybinds {
-            if matches!(kb.trigger, KeybindTrigger::ModifierChord(_)) {
-                continue;
-            }
-            if kb.on_release != is_release {
-                continue;
-            }
-            if session_locked && !kb.allow_when_locked {
-                continue;
-            }
-            if keybinds_inhibited
-                && !kb.actions.iter().any(|a| matches!(a, crate::actions::Action::ToggleKeybinds))
-            {
-                continue;
-            }
-            if kb.matches_key(mods_for_match, raw_sym, base_sym, latin_sym) {
-                pending_actions = kb.actions.clone();
-                return KeyFilterResult::Intercept;
-            }
-        }
-
-        KeyFilterResult::Forward
-    });
+    let pending_actions = matched_bind_idx
+        .or(matched_chord_idx)
+        .map(|idx| state.rc.keybinds[idx].actions.clone())
+        .unwrap_or_default();
 
     if crate::protocols::input_ext::ime_grabbed(state) {
         crate::protocols::input_ext::forward_grab_key(state, keycode, !is_release, serial, time);
@@ -394,6 +405,7 @@ fn handle_keyboard(state: &mut GefachState, keycode: u32, key_state: KeyState, t
         let dh = state.display_handle.clone();
         state.data_device_state.cancel_drag(&dh);
         state.settle_toplevel_drag(false);
+        state.mark_all_outputs_dirty();
         return;
     }
     if state.data_device_state.drag_grabbing() {
@@ -407,10 +419,12 @@ fn handle_keyboard(state: &mut GefachState, keycode: u32, key_state: KeyState, t
     }
     if cancel_cycle {
         state.dismiss_switcher(true);
+        state.mark_all_outputs_dirty();
         return;
     }
     if commit_cycle {
         state.commit_switcher();
+        state.mark_all_outputs_dirty();
         return;
     }
     if let Some(fwd) = step_cycle {
@@ -421,10 +435,12 @@ fn handle_keyboard(state: &mut GefachState, keycode: u32, key_state: KeyState, t
             c.step(fwd, &theme, &font, font_sz);
         }
         state.sync_switcher_visuals();
+        state.mark_all_outputs_dirty();
         return;
     }
     if let Some(nav) = menu_nav {
         handle_menu_nav(state, nav);
+        state.mark_all_outputs_dirty();
         return;
     }
     let active = state.active_view_id;
@@ -496,6 +512,7 @@ fn handle_pointer_motion(state: &mut GefachState, pos: Point<f64, Logical>, time
     state.cursor_pos = pos;
     state.cursor_last_activity = Instant::now();
     state.cursor_hidden = false;
+    state.mark_all_outputs_dirty();
 
     if state.data_device_state.drag_grabbing() {
         state.sync_toplevel_drag_window();
@@ -553,9 +570,10 @@ fn handle_pointer_motion(state: &mut GefachState, pos: Point<f64, Logical>, time
         }
     }
 
-    state.update_hover_feedback(pos);
+    let view_hit = state.view_under(pos);
+    state.update_hover_feedback_with_hit(pos, view_hit);
 
-    let under = state.surface_under(pos);
+    let under = state.surface_under_with_hit(pos, view_hit);
     let serial = next_serial();
     state.seat.pointer.motion(under, serial, time_msec);
     state.seat.pointer.frame();

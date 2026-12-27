@@ -41,6 +41,7 @@ use input::{Libinput, LibinputInterface};
 use libseat::{Device as SeatDevice, Seat, SeatEvent};
 use tracing::{debug, error, info, warn};
 use wayland_server::backend::ObjectId;
+use wayland_server::protocol::wl_surface::WlSurface;
 use wayland_server::{Display, Resource};
 
 use crate::config::rcxml::OutputConfig;
@@ -114,8 +115,8 @@ impl LibinputInterface for SeatLibinputInterface {
 }
 
 struct FrontBuffer {
-    bo: BufferObject<()>,
-    fb: framebuffer::Handle,
+    _bo: BufferObject<()>,
+    _fb: framebuffer::Handle,
 }
 
 struct CrtcSurface {
@@ -130,6 +131,7 @@ struct CrtcSurface {
     width: i32,
     height: i32,
     transform: Transform,
+    fb_cache: HashMap<usize, framebuffer::Handle>,
     current_front: Option<FrontBuffer>,
     pending_front: Option<FrontBuffer>,
     pending_vblank: bool,
@@ -149,14 +151,18 @@ struct GpuBackend {
 
 impl Drop for GpuBackend {
     fn drop(&mut self) {
-        for surf in self.surfaces.values_mut() {
-            if let Some(fb) = surf.pending_front.take() {
-                let _ = self.card.destroy_framebuffer(fb.fb);
-                drop(fb.bo);
+        if let Some(egl_surf) = self.surfaces.values().next().map(|s| s.egl_surface) {
+            if self.egl.make_current(egl_surf).is_ok() {
+                self.renderer.cleanup(&self.egl);
             }
-            if let Some(fb) = surf.current_front.take() {
-                let _ = self.card.destroy_framebuffer(fb.fb);
-                drop(fb.bo);
+        }
+        for surf in self.surfaces.values_mut() {
+            let cur_fb = surf.current_front.take();
+            let pend_fb = surf.pending_front.take();
+            drop(pend_fb);
+            drop(cur_fb);
+            for (_, fb) in surf.fb_cache.drain() {
+                let _ = self.card.destroy_framebuffer(fb);
             }
             self.egl.destroy_surface(surf.egl_surface);
         }
@@ -640,6 +646,7 @@ fn open_gpu(
                 width: st.selected_info.width,
                 height: st.selected_info.height,
                 transform: st.transform,
+                fb_cache: HashMap::new(),
                 current_front: None,
                 pending_front: None,
                 pending_vblank: false,
@@ -697,11 +704,10 @@ fn handle_pending_output_reconfig(data: &mut UdevData) {
                         create_gbm_and_egl_surface(&gpu.gbm, &gpu.egl, w as u32, h as u32)
                     {
                         let _ = gpu.egl.make_current(new_egl);
-                        if let Some(fb) = surf.pending_front.take() {
-                            let _ = gpu.card.destroy_framebuffer(fb.fb);
-                        }
-                        if let Some(fb) = surf.current_front.take() {
-                            let _ = gpu.card.destroy_framebuffer(fb.fb);
+                        drop(surf.pending_front.take());
+                        drop(surf.current_front.take());
+                        for (_, fb) in surf.fb_cache.drain() {
+                            let _ = gpu.card.destroy_framebuffer(fb);
                         }
                         gpu.egl.destroy_surface(surf.egl_surface);
                         surf.gbm_surface = new_gbm;
@@ -729,7 +735,7 @@ fn prepare_secondary_gpu_dmabufs(
     items: &[RenderItem],
 ) -> bool {
     let mut seen: HashSet<ObjectId> = HashSet::new();
-    let mut need_primary: Vec<(ObjectId, u64, Arc<DmabufData>)> = Vec::new();
+    let mut need_primary: Vec<(WlSurface, u64, Arc<DmabufData>)> = Vec::new();
 
     {
         let secondary = &mut gpus[gpu_idx];
@@ -761,11 +767,11 @@ fn prepare_secondary_gpu_dmabufs(
             if let Some(BufferData::Dmabuf(dmabuf)) = buf.data::<BufferData>() {
                 if !secondary.renderer.try_import_dmabuf_surface(
                     &secondary.egl,
-                    &sid,
+                    surface,
                     serial,
                     dmabuf,
                 ) {
-                    need_primary.push((sid, serial, dmabuf.clone()));
+                    need_primary.push((surface.clone(), serial, dmabuf.clone()));
                 }
             }
         }
@@ -779,14 +785,14 @@ fn prepare_secondary_gpu_dmabufs(
     let primary = &mut first[0];
     let secondary = &mut rest[gpu_idx - 1];
 
-    let mut copied: Vec<(ObjectId, u64, Vec<u8>, i32, i32, bool)> = Vec::new();
+    let mut copied: Vec<(WlSurface, u64, Vec<u8>, i32, i32, bool)> = Vec::new();
     if let Some(p_surf) = primary.surfaces.values().next().map(|s| s.egl_surface) {
         if primary.egl.make_current(p_surf).is_ok() {
-            for (sid, serial, dmabuf) in need_primary {
+            for (surface, serial, dmabuf) in need_primary {
                 if let Some((rgba, w, h, force_opaque)) =
                     primary.renderer.read_dmabuf_rgba(&primary.egl, &dmabuf)
                 {
-                    copied.push((sid, serial, rgba, w, h, force_opaque));
+                    copied.push((surface, serial, rgba, w, h, force_opaque));
                 }
             }
         }
@@ -800,10 +806,10 @@ fn prepare_secondary_gpu_dmabufs(
         return false;
     }
 
-    for (sid, serial, rgba, w, h, force_opaque) in copied {
+    for (surface, serial, rgba, w, h, force_opaque) in copied {
         secondary.renderer.cache_rgba_surface(
             &secondary.egl,
-            &sid,
+            &surface,
             serial,
             &rgba,
             w,
@@ -826,8 +832,17 @@ fn render_output_surface(data: &mut UdevData, gpu_idx: usize, crtc_h: crtc::Hand
         let Some(surf) = gpu.surfaces.get(&crtc_h) else {
             return;
         };
+        let has_capture =
+            data.state.screencopy.pending.iter().any(|p| p.output_name == surf.output_name)
+                || data.state.image_copy.pending.iter().any(|p| p.output_name == surf.output_name)
+                || crate::protocols::drm_ext::export_pending(&data.state, &surf.output_name);
+        let gamma_dirty = data.state.outputs.get(surf.output_index).is_some_and(|o| o.gamma_dirty);
+        let dirty = data.state.output_needs_redraw(surf.output_index)
+            || surf.needs_modeset
+            || has_capture
+            || gamma_dirty;
         let tear = crate::protocols::feedback::output_wants_tearing(&data.state, &surf.output_name);
-        if surf.pending_vblank || (!tear && now < surf.next_frame_due) {
+        if !dirty || surf.pending_vblank || (!tear && now < surf.next_frame_due) {
             return;
         }
         (
@@ -839,6 +854,7 @@ fn render_output_surface(data: &mut UdevData, gpu_idx: usize, crtc_h: crtc::Hand
             surf.transform,
         )
     };
+    data.state.clear_output_redraw(out_idx);
 
     let interval = data
         .state
@@ -912,11 +928,6 @@ fn render_output_surface(data: &mut UdevData, gpu_idx: usize, crtc_h: crtc::Hand
         }
     }
 
-    let icon = data.state.cursor_icon;
-    let (cursor_bytes, cursor_w, cursor_h) = {
-        let img = data.state.cursor_manager.get(icon);
-        (img.buffer.bytes.clone(), img.buffer.width.max(1) as u32, img.buffer.height.max(1) as u32)
-    };
     let mut ic_keep = Vec::new();
     let mut ic_take = Vec::new();
     for p in data.state.image_copy.pending.drain(..) {
@@ -928,6 +939,15 @@ fn render_output_surface(data: &mut UdevData, gpu_idx: usize, crtc_h: crtc::Hand
     }
     data.state.image_copy.pending = ic_keep;
     if !ic_take.is_empty() {
+        let icon = data.state.cursor_icon;
+        let (cursor_bytes, cursor_w, cursor_h) = {
+            let img = data.state.cursor_manager.get(icon);
+            (
+                img.buffer.bytes.clone(),
+                img.buffer.width.max(1) as u32,
+                img.buffer.height.max(1) as u32,
+            )
+        };
         let dur = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
         let fb = if ic_take.iter().any(|p| !p.cursor) {
             Some(gpu.renderer.read_pixels_xrgb(width, height, transform))
@@ -986,24 +1006,32 @@ fn render_output_surface(data: &mut UdevData, gpu_idx: usize, crtc_h: crtc::Hand
         }
     };
 
-    let depth = if gpu.egl.gbm_format == GbmFormat::Argb8888 {
-        32
+    let bo_key = bo.as_raw() as usize;
+    let fb = if let Some(&cached_fb) = surf.fb_cache.get(&bo_key) {
+        cached_fb
     } else {
-        24
-    };
-    let fb = match gpu.card.add_framebuffer(&bo, depth, 32).or_else(|e| {
-        if depth == 32 {
-            gpu.card.add_framebuffer(&bo, 24, 32)
+        let depth = if gpu.egl.gbm_format == GbmFormat::Argb8888 {
+            32
         } else {
-            Err(e)
-        }
-    }) {
-        Ok(h) => h,
-        Err(err) => {
-            warn!("add_framebuffer failed on {}: {err:?}", out_name);
-            drop(bo);
-            surf.next_frame_due = now + Duration::from_millis(50);
-            return;
+            24
+        };
+        match gpu.card.add_framebuffer(&bo, depth, 32).or_else(|e| {
+            if depth == 32 {
+                gpu.card.add_framebuffer(&bo, 24, 32)
+            } else {
+                Err(e)
+            }
+        }) {
+            Ok(h) => {
+                surf.fb_cache.insert(bo_key, h);
+                h
+            }
+            Err(err) => {
+                warn!("add_framebuffer failed on {}: {err:?}", out_name);
+                drop(bo);
+                surf.next_frame_due = now + Duration::from_millis(50);
+                return;
+            }
         }
     };
 
@@ -1016,18 +1044,15 @@ fn render_output_surface(data: &mut UdevData, gpu_idx: usize, crtc_h: crtc::Hand
             Some(surf.current_mode),
         ) {
             Ok(()) => {
-                if let Some(old) = surf.current_front.replace(FrontBuffer {
-                    bo,
-                    fb,
-                }) {
-                    let _ = gpu.card.destroy_framebuffer(old.fb);
-                }
+                surf.current_front = Some(FrontBuffer {
+                    _bo: bo,
+                    _fb: fb,
+                });
                 surf.needs_modeset = false;
                 surf.next_frame_due = now + interval;
             }
             Err(err) => {
                 warn!("set_crtc failed on {}: {err:?}", out_name);
-                let _ = gpu.card.destroy_framebuffer(fb);
                 drop(bo);
                 surf.next_frame_due = now + Duration::from_millis(100);
             }
@@ -1036,15 +1061,14 @@ fn render_output_surface(data: &mut UdevData, gpu_idx: usize, crtc_h: crtc::Hand
         match gpu.card.page_flip(surf.crtc, fb, PageFlipFlags::EVENT, None) {
             Ok(()) => {
                 surf.pending_front = Some(FrontBuffer {
-                    bo,
-                    fb,
+                    _bo: bo,
+                    _fb: fb,
                 });
                 surf.pending_vblank = true;
                 surf.next_frame_due = now + interval;
             }
             Err(err) => {
                 debug!("page_flip failed on {}: {err:?}", out_name);
-                let _ = gpu.card.destroy_framebuffer(fb);
                 drop(bo);
                 surf.next_frame_due = now + interval;
             }
@@ -1052,28 +1076,16 @@ fn render_output_surface(data: &mut UdevData, gpu_idx: usize, crtc_h: crtc::Hand
     }
 
     let now_msec = data.state.now_msec();
-    let views: Vec<_> = data.state.views.iter().map(|v| v.toplevel.wl_surface()).collect();
-    for s in views {
-        send_surface_frame_callbacks(&s, now_msec);
-    }
-    let popups: Vec<_> = data
-        .state
-        .xdg_shell_state
-        .popups
-        .iter()
-        .filter(|p| p.wl_surface.is_alive())
-        .map(|p| p.wl_surface.clone())
-        .collect();
-    for s in popups {
-        send_surface_frame_callbacks(&s, now_msec);
-    }
-    if let Some(out) = data.state.outputs.get(out_idx) {
-        for ls in out.layer_map.layers() {
-            ls.send_frame(now_msec);
+    let mut sent_ids: HashSet<ObjectId> = HashSet::with_capacity(shown.len());
+    for s in &shown {
+        if sent_ids.insert(s.id()) {
+            send_surface_frame_callbacks(s, now_msec);
         }
     }
     if let Some(icon) = data.state.data_device_state.drag_icon() {
-        send_surface_frame_callbacks(&icon, now_msec);
+        if sent_ids.insert(icon.id()) {
+            send_surface_frame_callbacks(&icon, now_msec);
+        }
     }
 }
 
@@ -1503,11 +1515,8 @@ pub fn run_udev(
                                         if let Some(surf) = gpu.surfaces.get_mut(&pf.crtc) {
                                             surf.pending_vblank = false;
                                             if let Some(new_front) = surf.pending_front.take() {
-                                                if let Some(old) =
-                                                    surf.current_front.replace(new_front)
-                                                {
-                                                    let _ = gpu.card.destroy_framebuffer(old.fb);
-                                                }
+                                                let _old = surf.current_front.replace(new_front);
+                                                drop(_old);
                                             }
                                         }
                                     }
@@ -1566,6 +1575,15 @@ pub fn run_udev(
 
         let _ = data.display.dispatch_clients(&mut data.state);
 
+        if data.state.desktop_state_dirty {
+            data.state.desktop_state_dirty = false;
+            crate::protocols::shell::publish_desktop(&mut data.state);
+        }
+        if data.state.xwayland_sync_dirty {
+            data.state.xwayland_sync_dirty = false;
+            crate::xwayland::sync_views(&mut data.state);
+        }
+
         let targets: Vec<(usize, crtc::Handle)> = data
             .gpus
             .iter()
@@ -1581,16 +1599,26 @@ pub fn run_udev(
         let _ = data.display.flush_clients();
 
         let now = Instant::now();
-        let next_wait = data
+        let redraw_wait = data
             .gpus
             .iter()
             .flat_map(|g| g.surfaces.values())
+            .filter(|s| {
+                !s.pending_vblank
+                    && (data.state.output_needs_redraw(s.output_index) || s.needs_modeset)
+            })
             .map(|s| s.next_frame_due.saturating_duration_since(now))
             .min()
-            .unwrap_or_else(|| Duration::from_millis(8))
-            .clamp(Duration::from_millis(1), Duration::from_millis(16));
+            .map(|d| d.clamp(Duration::from_millis(1), Duration::from_millis(16)));
+        let timer_wait = data.state.next_timer_wait();
+        let next_wait = match (redraw_wait, timer_wait) {
+            (Some(r), Some(t)) => Some(r.min(t)),
+            (Some(r), None) => Some(r),
+            (None, Some(t)) => Some(t),
+            (None, None) => None,
+        };
 
-        event_loop.dispatch(Some(next_wait), &mut data)?;
+        event_loop.dispatch(next_wait, &mut data)?;
     }
 
     Ok(())
