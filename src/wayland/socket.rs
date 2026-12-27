@@ -64,7 +64,9 @@ impl ListeningSocketSource {
 
         // Borrow raw fd via duplicated UnixListener so calloop can poll readiness cleanly.
         use std::os::unix::io::{AsFd, BorrowedFd, FromRawFd};
-        let raw_dup = unsafe { libc::dup(std::os::unix::io::AsRawFd::as_raw_fd(&socket)) };
+        let raw_dup = unsafe {
+            libc::fcntl(std::os::unix::io::AsRawFd::as_raw_fd(&socket), libc::F_DUPFD_CLOEXEC, 0)
+        };
         if raw_dup < 0 {
             return Err(io::Error::last_os_error());
         }

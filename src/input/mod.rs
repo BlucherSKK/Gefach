@@ -402,7 +402,9 @@ fn handle_keyboard(state: &mut GefachState, keycode: u32, key_state: KeyState, t
         .map(|idx| state.rc.keybinds[idx].actions.clone())
         .unwrap_or_default();
 
-    if crate::protocols::input_ext::ime_grabbed(state) {
+    if matches!(key_result, KeyFilterResult::Forward)
+        && crate::protocols::input_ext::ime_grabbed(state)
+    {
         crate::protocols::input_ext::forward_grab_key(state, keycode, !is_release, serial, time);
     }
 

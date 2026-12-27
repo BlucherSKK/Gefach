@@ -47,7 +47,7 @@ use wayland_server::{
 };
 use xkbcommon::xkb;
 
-use crate::config::keybind::ModifiersState;
+use crate::config::keybind::{ModifiersState, modifier_bit_for_keysym};
 use crate::state::GefachState;
 use crate::types::{CursorIcon, Logical, Point};
 
@@ -69,6 +69,7 @@ pub struct KeyboardState {
     keymap: xkb::Keymap,
     xkb_state: xkb::State,
     keymap_text: String,
+    layout_str: String,
     keymap_fd: Option<(OwnedFd, u32)>,
     repeat_delay: i32,
     repeat_rate: i32,
@@ -137,6 +138,7 @@ impl KeyboardState {
             keymap,
             xkb_state,
             keymap_text,
+            layout_str: layout_str.to_string(),
             keymap_fd,
             repeat_delay: repeat_delay.max(50),
             repeat_rate: repeat_rate.max(1),
@@ -166,7 +168,13 @@ impl KeyboardState {
         }
     }
 
-    pub fn reload_keymap(&mut self, layout_str: &str) {
+    /// Install `layout_str` when it changed. Returns whether the XKB state was reset.
+    /// An unchanged map is left alone so Reconfigure does not drop Super and Shift
+    /// that are still physically held.
+    pub fn reload_keymap(&mut self, layout_str: &str) -> bool {
+        if self.layout_str == layout_str {
+            return false;
+        }
         let Some(km) = xkb::Keymap::new_from_names(
             &self.xkb_ctx,
             "",
@@ -176,8 +184,9 @@ impl KeyboardState {
             None,
             xkb::KEYMAP_COMPILE_NO_FLAGS,
         ) else {
-            return;
+            return false;
         };
+        self.layout_str = layout_str.to_string();
         self.keymap_text = km.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1);
         self.keymap_fd = create_keymap_fd(&self.keymap_text);
         self.xkb_state = xkb::State::new(&km);
@@ -190,7 +199,25 @@ impl KeyboardState {
         for kb in &self.resources {
             Self::send_keymap_to(self.keymap_fd.as_ref(), kb);
         }
-        self.send_modifiers_all(0);
+        true
+    }
+
+    /// Press modifier keys that are still down after [`Self::reload_keymap`] cleared XKB.
+    pub fn replay_held_modifiers(&mut self, keycodes: &std::collections::HashSet<u32>) {
+        let mut codes: Vec<u32> = keycodes.iter().copied().collect();
+        codes.sort_unstable();
+        for code in codes {
+            let xkb_code = xkb::Keycode::new(code.saturating_add(8));
+            let sym = self
+                .keymap
+                .key_get_syms_by_level(xkb_code, 0, 0)
+                .first()
+                .copied()
+                .unwrap_or(xkb::Keysym::new(0));
+            if modifier_bit_for_keysym(sym).is_some() {
+                self.xkb_state.update_key(xkb_code, xkb::KeyDirection::Down);
+            }
+        }
     }
 
     pub fn set_layout(&mut self, index: usize, serial: u32) {

@@ -223,6 +223,7 @@ pub fn spawn_held(
         .stderr(Stdio::inherit());
     unsafe {
         cmd.pre_exec(move || {
+            crate::config::session::cloexec_above_stdio();
             for fd in &listen_fds {
                 clear_cloexec_raw(*fd);
             }
@@ -252,7 +253,7 @@ pub fn spawn_held(
 
 /// Duplicate a listen fd for a thread or event loop source that only polls it.
 pub fn dup_raw(fd: &OwnedFd) -> Option<OwnedFd> {
-    let raw = unsafe { libc::dup(fd.as_raw_fd()) };
+    let raw = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
     if raw < 0 {
         return None;
     }

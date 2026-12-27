@@ -5419,9 +5419,21 @@ fn keybind_hides_press_and_release_from_the_client() {
     );
 
     client.keys.clear();
+    state.rc.keyboard_layouts = vec![
+        gefach::config::KeyboardLayoutConfig::from_code("us"),
+        gefach::config::KeyboardLayoutConfig::from_code("ru"),
+    ];
+    state.seat.keyboard.reload_keymap("us,ru");
+    state.set_layout_index(1);
+    pump(&mut display, &mut state, &conn, &mut eq, &mut client);
+    client.keys.clear();
+
     tap(&mut state, 125, true, 1);
     tap(&mut state, 42, true, 2);
     tap(&mut state, 19, true, 3);
+    assert!(state.consumed_keys.contains(&19), "press is remembered across reconfigure");
+    state.reconfigure();
+    assert!(state.consumed_keys.contains(&19), "reconfigure keeps the swallowed press");
     tap(&mut state, 19, false, 4);
     tap(&mut state, 42, false, 5);
     tap(&mut state, 125, false, 6);

@@ -14,6 +14,7 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 //! Session helpers: `rc.xml` environment & autostart execution, shutdown, and process spawning.
 
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 
@@ -21,6 +22,41 @@ use tracing::{debug, error, warn};
 
 use crate::config::find_config_files_for_merge;
 use crate::config::rcxml::{AutostartEntry, EnvVarConfig};
+
+/// Mark every fd above stderr close-on-exec. Runs in the forked child before `exec`.
+///
+/// Libinput, DRM and the Wayland listen socket are duplicated without `CLOEXEC`. A client
+/// that inherits them keeps the compositor's listen socket and input devices open.
+pub(crate) fn cloexec_above_stdio() {
+    // Linux 5.11: `CLOSE_RANGE_CLOEXEC`.
+    const CLOSE_RANGE_CLOEXEC: usize = 4;
+    unsafe {
+        let rc = libc::syscall(libc::SYS_close_range, 3u32, u32::MAX, CLOSE_RANGE_CLOEXEC);
+        if rc == 0 {
+            return;
+        }
+        for fd in 3..4096 {
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+            if flags >= 0 {
+                libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+            }
+        }
+    }
+}
+
+fn spawn_cloexec(cmd: &mut Command) {
+    unsafe {
+        cmd.pre_exec(|| {
+            cloexec_above_stdio();
+            Ok(())
+        });
+    }
+}
+
+fn with_cloexec(mut cmd: Command) -> Command {
+    spawn_cloexec(&mut cmd);
+    cmd
+}
 
 /// Apply environment variables declared in `rc.xml` (`<environment>`).
 pub fn apply_environment(entries: &[EnvVarConfig]) {
@@ -107,6 +143,39 @@ fn expand_env_vars(input: &str) -> String {
     out
 }
 
+/// Post a notification where mako reads it: `org.freedesktop.Notifications` on the session bus.
+///
+/// `expire_timeout` is `-1`, so the daemon uses its own timeout. The call does not wait.
+pub fn notify_session(summary: &str) {
+    let summary = summary.trim();
+    if summary.is_empty() {
+        return;
+    }
+    if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none_or(|v| v.is_empty()) {
+        debug!("Skipping notification: DBUS_SESSION_BUS_ADDRESS is not set");
+        return;
+    }
+    let mut cmd = with_cloexec(Command::new("dbus-send"));
+    cmd.arg("--session")
+        .arg("--dest=org.freedesktop.Notifications")
+        .arg("--type=method_call")
+        .arg("/org/freedesktop/Notifications")
+        .arg("org.freedesktop.Notifications.Notify")
+        .arg("string:gefach")
+        .arg("uint32:0")
+        .arg("string:")
+        .arg(format!("string:{summary}"))
+        .arg("string:")
+        .arg("array:string:")
+        .arg("dict:string:variant:")
+        .arg("int32:-1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null());
+    if let Err(err) = cmd.spawn() {
+        warn!("Failed to send notification '{summary}': {err}");
+    }
+}
+
 /// Spawn a shell command asynchronously (used for Execute action, autostart, startup).
 pub fn spawn_async(command: &str) {
     let trimmed = command.trim();
@@ -114,7 +183,9 @@ pub fn spawn_async(command: &str) {
         return;
     }
     debug!("Spawning command: {}", trimmed);
-    let result = Command::new("/bin/sh").arg("-c").arg(trimmed).stdin(Stdio::null()).spawn();
+    let mut cmd = with_cloexec(Command::new("/bin/sh"));
+    cmd.arg("-c").arg(trimmed).stdin(Stdio::null());
+    let result = cmd.spawn();
     if let Err(err) = result {
         warn!("Failed to spawn '{}': {}", trimmed, err);
     }
@@ -126,7 +197,9 @@ pub fn spawn_primary_client(command: &str) -> Option<Child> {
     if trimmed.is_empty() {
         return None;
     }
-    match Command::new("/bin/sh").arg("-c").arg(trimmed).stdin(Stdio::null()).spawn() {
+    let mut cmd = with_cloexec(Command::new("/bin/sh"));
+    cmd.arg("-c").arg(trimmed).stdin(Stdio::null());
+    match cmd.spawn() {
         Ok(child) => Some(child),
         Err(err) => {
             error!("Failed to spawn primary client '{}': {}", trimmed, err);
@@ -166,7 +239,7 @@ pub fn sync_activation_environment() {
         return;
     }
 
-    let dbus_systemd_ok = Command::new("dbus-update-activation-environment")
+    let dbus_systemd_ok = with_cloexec(Command::new("dbus-update-activation-environment"))
         .arg("--systemd")
         .args(&vars)
         .stdin(Stdio::null())
@@ -180,7 +253,7 @@ pub fn sync_activation_environment() {
         debug!(
             "dbus-update-activation-environment --systemd failed; falling back to separate calls"
         );
-        if let Err(err) = Command::new("dbus-update-activation-environment")
+        if let Err(err) = with_cloexec(Command::new("dbus-update-activation-environment"))
             .args(&vars)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -189,7 +262,7 @@ pub fn sync_activation_environment() {
         {
             debug!("dbus-update-activation-environment failed: {err}");
         }
-        if let Err(err) = Command::new("systemctl")
+        if let Err(err) = with_cloexec(Command::new("systemctl"))
             .args(["--user", "import-environment"])
             .args(&vars)
             .stdin(Stdio::null())
@@ -203,14 +276,14 @@ pub fn sync_activation_environment() {
 
     // Clear any prior failed state for xdg-desktop-portal-wlr, then activate the session
     // target and refresh portals asynchronously so they cannot deadlock before the loop runs.
-    let _ = Command::new("systemctl")
+    let _ = with_cloexec(Command::new("systemctl"))
         .args(["--user", "reset-failed", "xdg-desktop-portal-wlr.service"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status();
 
-    if let Err(err) = Command::new("systemctl")
+    if let Err(err) = with_cloexec(Command::new("systemctl"))
         .args(["--user", "start", "--no-block", "gefach-session.target"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -220,7 +293,7 @@ pub fn sync_activation_environment() {
         debug!("Failed to start gefach-session.target: {err}");
     }
 
-    if let Err(err) = Command::new("systemctl")
+    if let Err(err) = with_cloexec(Command::new("systemctl"))
         .args([
             "--user",
             "try-restart",
@@ -242,7 +315,7 @@ pub fn stop_systemd_session_target() {
     if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none_or(|v| v.is_empty()) {
         return;
     }
-    let _ = Command::new("systemctl")
+    let _ = with_cloexec(Command::new("systemctl"))
         .args(["--user", "stop", "--no-block", "gefach-session.target"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -255,6 +328,6 @@ pub fn run_shutdown(explicit_dir: Option<&Path>, merge_config: bool) {
     let files = find_config_files_for_merge("shutdown", explicit_dir, merge_config);
     for path in files {
         debug!("Running shutdown: {}", path.display());
-        let _ = Command::new("/bin/sh").arg(&path).stdin(Stdio::null()).status();
+        let _ = with_cloexec(Command::new("/bin/sh")).arg(&path).stdin(Stdio::null()).status();
     }
 }

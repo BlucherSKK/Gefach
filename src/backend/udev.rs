@@ -67,7 +67,7 @@ struct Card {
 
 impl Card {
     fn from_seat_device(dev: &SeatDevice) -> Result<Self> {
-        let dup_fd = unsafe { libc::dup(dev.as_fd().as_raw_fd()) };
+        let dup_fd = dup_cloexec(dev.as_fd().as_raw_fd());
         if dup_fd < 0 {
             return Err(std::io::Error::last_os_error()).context("dup DRM fd");
         }
@@ -86,6 +86,10 @@ impl AsFd for Card {
 impl DrmDeviceTrait for Card {}
 impl ControlDevice for Card {}
 
+fn dup_cloexec(fd: i32) -> i32 {
+    unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) }
+}
+
 #[derive(Clone)]
 struct SeatLibinputInterface {
     seat: Arc<Mutex<Seat>>,
@@ -96,7 +100,7 @@ impl LibinputInterface for SeatLibinputInterface {
     fn open_restricted(&mut self, path: &Path, _flags: i32) -> Result<OwnedFd, i32> {
         let dev = self.seat.lock().unwrap().open_device(&path).map_err(|e| e.0)?;
         let raw = dev.as_fd().as_raw_fd();
-        let dup = unsafe { libc::dup(raw) };
+        let dup = dup_cloexec(raw);
         if dup < 0 {
             return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(libc::EIO));
         }
@@ -1467,7 +1471,7 @@ pub fn run_udev(
 
     let mut drm_poll_files: Vec<(usize, File)> = Vec::with_capacity(gpus.len());
     for (gpu_idx, gpu) in gpus.iter().enumerate() {
-        let drm_dup = unsafe { libc::dup(gpu.card.as_fd().as_raw_fd()) };
+        let drm_dup = dup_cloexec(gpu.card.as_fd().as_raw_fd());
         if drm_dup < 0 {
             return Err(std::io::Error::last_os_error())
                 .with_context(|| format!("dup DRM event fd for {}", gpu.path.display()));
@@ -1475,7 +1479,7 @@ pub fn run_udev(
         drm_poll_files.push((gpu_idx, unsafe { File::from_raw_fd(drm_dup) }));
     }
 
-    let li_dup = unsafe { libc::dup(libinput.as_raw_fd()) };
+    let li_dup = dup_cloexec(libinput.as_raw_fd());
     if li_dup < 0 {
         return Err(std::io::Error::last_os_error()).context("dup libinput fd");
     }
@@ -1569,6 +1573,7 @@ pub fn run_udev(
         if data.state.pending_reconfigure {
             data.state.pending_reconfigure = false;
             data.state.reconfigure();
+            crate::config::session::notify_session("Reconfigured");
         }
         handle_pending_output_reconfig(&mut data);
         data.state.tick_timers();

@@ -350,6 +350,7 @@ pub fn run_winit(
         if data.state.pending_reconfigure {
             data.state.pending_reconfigure = false;
             data.state.reconfigure();
+            crate::config::session::notify_session("Reconfigured");
         }
 
         if data.state.desktop_state_dirty {

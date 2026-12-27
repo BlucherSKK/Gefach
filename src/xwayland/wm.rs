@@ -56,6 +56,8 @@ struct Atoms {
     gefach_sel: Atom,
     plain: Atom,
     plain_utf8: Atom,
+    /// `WM_S0`. Xwayland calls `ListenOnOpenFD` only after a client owns this selection.
+    wm_sn: Atom,
 }
 
 struct WinFlags {
@@ -204,6 +206,20 @@ impl Wm {
             let _ = xfixes::select_selection_input(&conn, wm_window, atoms.clipboard, mask);
             let _ = xfixes::select_selection_input(&conn, wm_window, atoms.primary, mask);
         }
+        // Xwayland keeps the listen sockets open but does not accept on them until some
+        // client owns WM_S0. Without that, xprop (xdg-mime, wl-copy, Kate) sits in the
+        // accept queue forever.
+        let _ = conn.change_property32(
+            PropMode::REPLACE,
+            wm_window,
+            atoms.wm_sn,
+            AtomEnum::WINDOW,
+            &[wm_window],
+        );
+        conn.set_selection_owner(wm_window, atoms.wm_sn, CURRENT_TIME)
+            .map_err(|err| err.to_string())?
+            .check()
+            .map_err(|err| format!("WM_S0 selection: {err}"))?;
         conn.flush().map_err(|err| err.to_string())?;
         Ok(Self {
             conn,
@@ -517,6 +533,16 @@ impl Wm {
             Event::SelectionRequest(ev) => {
                 self.note_time(ev.time);
                 self.on_selection_request(ev);
+            }
+            Event::SelectionClear(ev) => {
+                self.note_time(ev.time);
+                if ev.selection == self.atoms.wm_sn {
+                    let _ = self.conn.set_selection_owner(
+                        self.wm_window,
+                        self.atoms.wm_sn,
+                        self.stamp(),
+                    );
+                }
             }
             Event::SelectionNotify(ev) => {
                 self.note_time(ev.time);
@@ -1117,6 +1143,7 @@ fn intern_all(
         gefach_sel: one(b"_GEFACH_SELECTION")?,
         plain: one(b"text/plain")?,
         plain_utf8: one(b"text/plain;charset=utf-8")?,
+        wm_sn: one(b"WM_S0")?,
     })
 }
 

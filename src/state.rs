@@ -773,7 +773,9 @@ impl GefachState {
         let layout_str = build_xkb_layout_string(&self.rc.keyboard_layouts);
         let repeat_rate = self.rc.repeat_rate.max(1);
         let repeat_delay = self.rc.repeat_delay.max(50);
-        self.seat.keyboard.reload_keymap(&layout_str);
+        if self.seat.keyboard.reload_keymap(&layout_str) {
+            self.seat.keyboard.replay_held_modifiers(&self.keys_down);
+        }
         self.seat.keyboard.set_repeat_info(repeat_rate, repeat_delay);
         let max_idx = self.rc.keyboard_layouts.len().max(1);
         let clamped_idx = self.active_layout_index % max_idx;
