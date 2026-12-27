@@ -449,6 +449,9 @@ impl Dispatch<ZwlrLayerSurfaceV1, LayerSurfaceHandle> for GefachState {
         _resource: &ZwlrLayerSurfaceV1,
         data: &LayerSurfaceHandle,
     ) {
+        // The resource's user data holds this handle, and the handle held the
+        // resource. Drop that clone or the surface and its shm pool never unmap.
+        data.inner.lock().unwrap().layer_surface = None;
         let wl = data.wl_surface();
         state.on_layer_surface_removed(&wl);
     }

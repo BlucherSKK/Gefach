@@ -432,6 +432,7 @@ impl Dispatch<ExtImageCopyCaptureFrameV1, FrameData> for GefachState {
                 };
                 match plan_copy(state, &data.source, data.width, data.height) {
                     Ok(plan) => {
+                        state.mark_output_named_dirty(&plan.output_name);
                         state.image_copy.pending.push(PendingImageCopy {
                             frame: resource.clone(),
                             output_name: plan.output_name,
@@ -440,7 +441,6 @@ impl Dispatch<ExtImageCopyCaptureFrameV1, FrameData> for GefachState {
                             buffer,
                             cursor: plan.cursor,
                         });
-                        state.mark_all_outputs_dirty();
                     }
                     Err(reason) => {
                         resource.failed(reason);
@@ -671,8 +671,18 @@ pub fn finish_image_copy(
         if dst_stride < spec.width as usize * 4 || dst.len() < dst_stride * spec.height as usize {
             return false;
         }
-        for px in dst.iter_mut() {
-            *px = 0;
+        let covers = copy.dest.x <= 0
+            && copy.dest.y <= 0
+            && copy.region.loc.x <= 0
+            && copy.region.loc.y <= 0
+            && copy.region.size.w >= spec.width
+            && copy.region.size.h >= spec.height
+            && src_w as i32 >= spec.width
+            && src_h as i32 >= spec.height;
+        if !covers {
+            for px in dst.iter_mut() {
+                *px = 0;
+            }
         }
         blit(
             dst,

@@ -267,7 +267,11 @@ impl FontRenderer {
             let key = (gid, size_key);
             if !cache.contains_key(&key) {
                 if cache.len() >= MAX_GLYPH_CACHE {
-                    cache.clear();
+                    let drop_n = cache.len() / 2;
+                    let stale: Vec<_> = cache.keys().copied().take(drop_n).collect();
+                    for key in stale {
+                        cache.remove(&key);
+                    }
                 }
                 let glyph = gid.with_scale_and_position(scale, ab_glyph::point(0.0, 0.0));
                 let entry = if let Some(outlined) = font.outline_glyph(glyph) {

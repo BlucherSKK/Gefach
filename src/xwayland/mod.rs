@@ -535,6 +535,16 @@ pub fn dispatch(state: &mut GefachState, event: HostEvent) {
             id,
         } => {
             hide_window(state, id);
+            let serials: Vec<u64> = state
+                .xwayland
+                .serial_windows
+                .iter()
+                .filter(|(_, window)| **window == id)
+                .map(|(serial, _)| *serial)
+                .collect();
+            for serial in serials {
+                state.xwayland.serial_surfaces.remove(&serial);
+            }
             state.xwayland.windows.remove(&id);
             state.xwayland.serial_windows.retain(|_, window| *window != id);
         }

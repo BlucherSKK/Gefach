@@ -24,6 +24,7 @@ use glow::HasContext;
 use wayland_server::Resource;
 use wayland_server::backend::ObjectId;
 use wayland_server::protocol::wl_buffer::WlBuffer;
+use wayland_server::protocol::wl_output::Transform as WlTransform;
 use wayland_server::protocol::wl_shm::Format as ShmFormat;
 use wayland_server::protocol::wl_surface::WlSurface;
 
@@ -88,6 +89,8 @@ void main() {
 const INITIAL_VBO_BYTES: i32 = 64 * 6 * 6 * 4;
 const SURFACE_IDLE_EVICT_FRAMES: u64 = 120;
 const SURFACE_CACHE_SOFT_CAP: usize = 512;
+/// `GL_BGRA`. GLES2 does not require it; a failed read falls back to `GL_RGBA`.
+const GL_BGRA: u32 = 0x80E1;
 
 struct CachedTexture {
     tex: glow::Texture,
@@ -130,6 +133,10 @@ pub struct GlesRenderer {
     u_tex_opaque: glow::UniformLocation,
     u_tex_alpha: glow::UniformLocation,
     u_solid_proj: glow::UniformLocation,
+    /// Reused `glReadPixels` storage. Capture used to allocate two full-frame
+    /// buffers on every screencopy.
+    readback_src: Vec<u8>,
+    readback_dst: Vec<u8>,
 }
 
 impl GlesRenderer {
@@ -193,6 +200,8 @@ impl GlesRenderer {
                 u_tex_opaque,
                 u_tex_alpha,
                 u_solid_proj,
+                readback_src: Vec::new(),
+                readback_dst: Vec::new(),
             })
         }
     }
@@ -277,26 +286,50 @@ impl GlesRenderer {
                     let Some(sd) = SurfaceData::of(surface) else {
                         continue;
                     };
-                    let (maybe_buf, serial, alpha) = {
+                    let (maybe_buf, serial, alpha, viewport, buffer_tf, buffer_px) = {
                         let st = sd.inner.lock().unwrap();
-                        (st.buffer.clone(), st.commit_serial, st.alpha)
+                        (
+                            st.buffer.clone(),
+                            st.commit_serial,
+                            st.alpha,
+                            st.viewport_src,
+                            st.buffer_transform,
+                            st.buffer_px,
+                        )
                     };
-                    let Some(buf) = maybe_buf else {
-                        continue;
-                    };
-                    self.draw_wl_buffer(
-                        egl,
-                        surface,
-                        serial,
-                        &buf,
-                        &proj,
-                        &mut active_program,
-                        pos.x as f32,
-                        pos.y as f32,
-                        size.w as f32,
-                        size.h as f32,
-                        alpha,
-                    );
+                    let uv = surface_sample_uvs(viewport, buffer_px, buffer_tf);
+                    if let Some(buf) = maybe_buf {
+                        self.draw_wl_buffer(
+                            egl,
+                            surface,
+                            serial,
+                            &buf,
+                            &proj,
+                            &mut active_program,
+                            pos.x as f32,
+                            pos.y as f32,
+                            size.w as f32,
+                            size.h as f32,
+                            alpha,
+                            uv,
+                        );
+                    } else if self
+                        .surface_cache
+                        .get(&surface.id())
+                        .is_some_and(|c| c.commit_serial == serial)
+                    {
+                        self.draw_cached_surface(
+                            &proj,
+                            &mut active_program,
+                            surface,
+                            pos.x as f32,
+                            pos.y as f32,
+                            size.w as f32,
+                            size.h as f32,
+                            alpha,
+                            uv,
+                        );
+                    }
                 }
             }
         }
@@ -385,52 +418,63 @@ impl GlesRenderer {
 
     /// Capture the current framebuffer into XRGB8888 (BGRX LE, top-to-bottom) bytes,
     /// un-transforming rotated/flipped outputs into logical upright orientation for `zwlr_screencopy`.
+    /// The returned slice aliases `readback_dst` and is invalid after the next call.
     pub fn read_pixels_xrgb(
-        &self,
+        &mut self,
         fb_width: i32,
         fb_height: i32,
         transform: Transform,
-    ) -> (Vec<u8>, u32, u32) {
-        let fw = fb_width.max(1) as usize;
-        let fh = fb_height.max(1) as usize;
-        let mut rgba = vec![0u8; fw * fh * 4];
-        unsafe {
-            self.gl.read_pixels(
+    ) -> (&[u8], u32, u32) {
+        let fw_i = fb_width.max(1);
+        let fh_i = fb_height.max(1);
+        let fw = fw_i as usize;
+        let fh = fh_i as usize;
+        let src_bytes = fw * fh * 4;
+        grow_bytes(&mut self.readback_src, src_bytes);
+        let bgra = unsafe {
+            let gl = &self.gl;
+            let src = &mut self.readback_src[..src_bytes];
+            while gl.get_error() != glow::NO_ERROR {}
+            gl.read_pixels(
                 0,
                 0,
-                fb_width.max(1),
-                fb_height.max(1),
-                glow::RGBA,
+                fw_i,
+                fh_i,
+                GL_BGRA,
                 glow::UNSIGNED_BYTE,
-                glow::PixelPackData::Slice(Some(&mut rgba)),
+                glow::PixelPackData::Slice(Some(src)),
             );
-        }
-        let (lw_i, lh_i) = transform.transform_size(fb_width.max(1), fb_height.max(1));
-        let lw = lw_i as usize;
-        let lh = lh_i as usize;
-        let mut out = vec![0u8; lw * lh * 4];
-        // Map each logical upright pixel (lx, ly) (top-left origin) to its GL bottom-up pixel (fx, fy).
-        for ly in 0..lh {
-            for lx in 0..lw {
-                let (fx, fy) = match transform {
-                    Transform::Normal => (lx, fh - 1 - ly),
-                    Transform::_90 => (ly, lx),
-                    Transform::_180 => (fw - 1 - lx, ly),
-                    Transform::_270 => (fw - 1 - ly, fh - 1 - lx),
-                    Transform::Flipped => (fw - 1 - lx, fh - 1 - ly),
-                    Transform::Flipped90 => (ly, fh - 1 - lx),
-                    Transform::Flipped180 => (lx, ly),
-                    Transform::Flipped270 => (fw - 1 - ly, lx),
-                };
-                let src_i = (fy * fw + fx) * 4;
-                let dst_i = (ly * lw + lx) * 4;
-                out[dst_i] = rgba[src_i + 2]; // B
-                out[dst_i + 1] = rgba[src_i + 1]; // G
-                out[dst_i + 2] = rgba[src_i]; // R
-                out[dst_i + 3] = 255; // X
+            let ok = gl.get_error() == glow::NO_ERROR;
+            if !ok {
+                while gl.get_error() != glow::NO_ERROR {}
+                gl.read_pixels(
+                    0,
+                    0,
+                    fw_i,
+                    fh_i,
+                    glow::RGBA,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelPackData::Slice(Some(src)),
+                );
             }
-        }
-        (out, lw as u32, lh as u32)
+            ok
+        };
+        let (lw_i, lh_i) = transform.transform_size(fw_i, fh_i);
+        let lw = lw_i.max(1) as usize;
+        let lh = lh_i.max(1) as usize;
+        let dst_bytes = lw * lh * 4;
+        grow_bytes(&mut self.readback_dst, dst_bytes);
+        swizzle_readback(
+            &self.readback_src[..src_bytes],
+            &mut self.readback_dst[..dst_bytes],
+            fw,
+            fh,
+            lw,
+            lh,
+            transform,
+            bgra,
+        );
+        (&self.readback_dst[..dst_bytes], lw as u32, lh as u32)
     }
 
     /// Return whether `surface_id` already has a cached texture for `commit_serial`.
@@ -595,6 +639,7 @@ impl GlesRenderer {
                     0.0,
                     opaque,
                     1.0,
+                    FULL_UV,
                 );
                 let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
                 self.gl.read_pixels(
@@ -728,7 +773,7 @@ impl GlesRenderer {
             } else {
                 0.0
             };
-            self.draw_texture(proj, active_program, tex, x, y, w, h, swizzle, opaque, 1.0);
+            self.draw_texture(proj, active_program, tex, x, y, w, h, swizzle, opaque, 1.0, FULL_UV);
         }
     }
 
@@ -746,6 +791,7 @@ impl GlesRenderer {
         w: f32,
         h: f32,
         alpha: f32,
+        uv: [(f32, f32); 4],
     ) {
         if let Some(BufferData::SinglePixel {
             r,
@@ -882,8 +928,41 @@ impl GlesRenderer {
             } else {
                 0.0
             };
-            self.draw_texture(proj, active_program, tex, x, y, w, h, swizzle, opaque, alpha);
+            self.draw_texture(proj, active_program, tex, x, y, w, h, swizzle, opaque, alpha, uv);
         }
+    }
+
+    /// Paint a surface whose shm buffer was released after the upload.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_cached_surface(
+        &mut self,
+        proj: &[f32; 9],
+        active_program: &mut Option<glow::Program>,
+        surface: &WlSurface,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        alpha: f32,
+        uv: [(f32, f32); 4],
+    ) {
+        let Some(cached) = self.surface_cache.get_mut(&surface.id()) else {
+            return;
+        };
+        cached.last_used_gen = self.frame_gen;
+        let e = &cached.entry;
+        let tex = e.tex;
+        let swizzle = if e.swizzle_rb {
+            1.0
+        } else {
+            0.0
+        };
+        let opaque = if e.force_opaque {
+            1.0
+        } else {
+            0.0
+        };
+        self.draw_texture(proj, active_program, tex, x, y, w, h, swizzle, opaque, alpha, uv);
     }
 
     fn upload_rgba_texture(
@@ -954,8 +1033,9 @@ impl GlesRenderer {
         swizzle_rb: f32,
         force_opaque: f32,
         alpha: f32,
+        uv: [(f32, f32); 4],
     ) {
-        let verts = quad_vertices(x, y, w, h);
+        let verts = quad_vertices(x, y, w, h, uv);
         unsafe {
             if *active_program != Some(self.tex_program) {
                 self.gl.use_program(Some(self.tex_program));
@@ -993,6 +1073,76 @@ impl GlesRenderer {
     }
 }
 
+fn grow_bytes(buf: &mut Vec<u8>, n: usize) {
+    if buf.len() < n {
+        buf.resize(n, 0);
+    }
+}
+
+fn fb_pixel(transform: Transform, lx: usize, ly: usize, fw: usize, fh: usize) -> (usize, usize) {
+    match transform {
+        Transform::Normal => (lx, fh - 1 - ly),
+        Transform::_90 => (ly, lx),
+        Transform::_180 => (fw - 1 - lx, ly),
+        Transform::_270 => (fw - 1 - ly, fh - 1 - lx),
+        Transform::Flipped => (fw - 1 - lx, fh - 1 - ly),
+        Transform::Flipped90 => (ly, fh - 1 - lx),
+        Transform::Flipped180 => (lx, ly),
+        Transform::Flipped270 => (fw - 1 - ly, lx),
+    }
+}
+
+fn swizzle_readback(
+    src: &[u8],
+    dst: &mut [u8],
+    fw: usize,
+    fh: usize,
+    lw: usize,
+    lh: usize,
+    transform: Transform,
+    bgra: bool,
+) {
+    if matches!(transform, Transform::Normal) {
+        for ly in 0..lh {
+            let src_off = (fh - 1 - ly) * fw * 4;
+            let dst_off = ly * lw * 4;
+            let src_row = &src[src_off..src_off + lw * 4];
+            let dst_row = &mut dst[dst_off..dst_off + lw * 4];
+            if bgra {
+                dst_row.copy_from_slice(src_row);
+                for px in dst_row.chunks_exact_mut(4) {
+                    px[3] = 255;
+                }
+            } else {
+                for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+                    d[0] = s[2];
+                    d[1] = s[1];
+                    d[2] = s[0];
+                    d[3] = 255;
+                }
+            }
+        }
+        return;
+    }
+    for ly in 0..lh {
+        for lx in 0..lw {
+            let (fx, fy) = fb_pixel(transform, lx, ly, fw, fh);
+            let src_i = (fy * fw + fx) * 4;
+            let dst_i = (ly * lw + lx) * 4;
+            if bgra {
+                dst[dst_i] = src[src_i];
+                dst[dst_i + 1] = src[src_i + 1];
+                dst[dst_i + 2] = src[src_i + 2];
+            } else {
+                dst[dst_i] = src[src_i + 2];
+                dst[dst_i + 1] = src[src_i + 1];
+                dst[dst_i + 2] = src[src_i];
+            }
+            dst[dst_i + 3] = 255;
+        }
+    }
+}
+
 fn push_solid_quad(batch: &mut Vec<f32>, x: f32, y: f32, w: f32, h: f32, color: Color32F) {
     let x2 = x + w;
     let y2 = y + h;
@@ -1022,12 +1172,58 @@ fn pack_rows<'a>(src: &'a [u8], width: i32, height: i32, stride: i32) -> Cow<'a,
     Cow::Owned(out)
 }
 
-fn quad_vertices(x: f32, y: f32, w: f32, h: f32) -> [f32; 24] {
+const FULL_UV: [(f32, f32); 4] = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
+
+fn quad_vertices(x: f32, y: f32, w: f32, h: f32, uv: [(f32, f32); 4]) -> [f32; 24] {
     let x2 = x + w;
     let y2 = y + h;
+    let (tl, tr, br, bl) = (uv[0], uv[1], uv[2], uv[3]);
     [
-        x, y, 0.0, 0.0, x2, y, 1.0, 0.0, x2, y2, 1.0, 1.0, x, y, 0.0, 0.0, x2, y2, 1.0, 1.0, x, y2,
-        0.0, 1.0,
+        x, y, tl.0, tl.1, x2, y, tr.0, tr.1, x2, y2, br.0, br.1, x, y, tl.0, tl.1, x2, y2, br.0,
+        br.1, x, y2, bl.0, bl.1,
+    ]
+}
+
+/// `wp_viewport` source mapped through `wl_surface.buffer_transform`.
+/// Corners are top-left, top-right, bottom-right, bottom-left. `(0, 0)` is the
+/// top-left of the uploaded buffer, matching an untransformed surface.
+pub fn surface_sample_uvs(
+    viewport: Option<(f64, f64, f64, f64)>,
+    buffer_px: (i32, i32),
+    transform: WlTransform,
+) -> [(f32, f32); 4] {
+    let (bw, bh) = buffer_px;
+    let (u0, v0, u1, v1) = if bw > 0 && bh > 0 {
+        if let Some((x, y, w, h)) = viewport {
+            (
+                (x / f64::from(bw)) as f32,
+                (y / f64::from(bh)) as f32,
+                ((x + w) / f64::from(bw)) as f32,
+                ((y + h) / f64::from(bh)) as f32,
+            )
+        } else {
+            (0.0, 0.0, 1.0, 1.0)
+        }
+    } else {
+        (0.0, 0.0, 1.0, 1.0)
+    };
+    let unit = match transform {
+        WlTransform::Normal => [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)],
+        WlTransform::_90 => [(1.0, 0.0), (1.0, 1.0), (0.0, 1.0), (0.0, 0.0)],
+        WlTransform::_180 => [(1.0, 1.0), (0.0, 1.0), (0.0, 0.0), (1.0, 0.0)],
+        WlTransform::_270 => [(0.0, 1.0), (0.0, 0.0), (1.0, 0.0), (1.0, 1.0)],
+        WlTransform::Flipped => [(1.0, 0.0), (0.0, 0.0), (0.0, 1.0), (1.0, 1.0)],
+        WlTransform::Flipped90 => [(1.0, 1.0), (1.0, 0.0), (0.0, 0.0), (0.0, 1.0)],
+        WlTransform::Flipped180 => [(0.0, 1.0), (1.0, 1.0), (1.0, 0.0), (0.0, 0.0)],
+        WlTransform::Flipped270 => [(0.0, 0.0), (0.0, 1.0), (1.0, 1.0), (1.0, 0.0)],
+        _ => [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)],
+    };
+    let lerp = |t: f32, a: f32, b: f32| a + t * (b - a);
+    [
+        (lerp(unit[0].0, u0, u1), lerp(unit[0].1, v0, v1)),
+        (lerp(unit[1].0, u0, u1), lerp(unit[1].1, v0, v1)),
+        (lerp(unit[2].0, u0, u1), lerp(unit[2].1, v0, v1)),
+        (lerp(unit[3].0, u0, u1), lerp(unit[3].1, v0, v1)),
     ]
 }
 
@@ -1089,5 +1285,44 @@ unsafe fn compile_shader(gl: &glow::Context, kind: u32, src: &str) -> Result<glo
             return Err(anyhow!("GLES2 shader compile failed: {log}"));
         }
         Ok(shader)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{WlTransform, surface_sample_uvs, swizzle_readback};
+    use crate::types::Transform;
+
+    #[test]
+    fn normal_uv_covers_the_buffer() {
+        let uv = surface_sample_uvs(None, (100, 50), WlTransform::Normal);
+        assert_eq!(uv[0], (0.0, 0.0));
+        assert_eq!(uv[1], (1.0, 0.0));
+        assert_eq!(uv[2], (1.0, 1.0));
+        assert_eq!(uv[3], (0.0, 1.0));
+    }
+
+    #[test]
+    fn rotate90_samples_the_buffer_top_right_as_top_left() {
+        let uv = surface_sample_uvs(None, (80, 40), WlTransform::_90);
+        assert_eq!(uv[0], (1.0, 0.0));
+        assert_eq!(uv[2], (0.0, 1.0));
+    }
+
+    #[test]
+    fn viewport_source_shrinks_normal_uv() {
+        let uv = surface_sample_uvs(Some((10.0, 0.0, 10.0, 20.0)), (40, 20), WlTransform::Normal);
+        assert!((uv[0].0 - 0.25).abs() < 1e-5);
+        assert!((uv[1].0 - 0.5).abs() < 1e-5);
+        assert!((uv[2].1 - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn normal_bgra_readback_flips_to_top_left() {
+        let src = [0, 0, 255, 1, 255, 0, 0, 1];
+        let mut dst = [0u8; 8];
+        swizzle_readback(&src, &mut dst, 1, 2, 1, 2, Transform::Normal, true);
+        assert_eq!(&dst[0..4], &[255, 0, 0, 255]);
+        assert_eq!(&dst[4..8], &[0, 0, 255, 255]);
     }
 }

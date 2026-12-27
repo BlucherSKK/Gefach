@@ -118,6 +118,10 @@ pub struct SurfaceState {
     /// so this point sits on the pointer: clients send the hotspot as a negative delta.
     pub buffer_origin: (i32, i32),
     pub buffer_scale: i32,
+    /// Pixel size of the attached buffer. Kept after the shm buffer is released
+    /// so a cached texture can still honor `wp_viewport` source rectangles.
+    pub buffer_px: (i32, i32),
+    pub buffer_transform: wayland_server::protocol::wl_output::Transform,
     pub commit_serial: u64,
     pub viewport_src: Option<(f64, f64, f64, f64)>,
     pub viewport_dst: Option<(i32, i32)>,
@@ -135,6 +139,9 @@ pub struct SurfaceState {
     /// The current shm buffer was already `release`d after the GLES upload.
     /// A second release is a protocol error.
     pub shm_released: bool,
+    /// Last attached buffer had no alpha. Kept after the shm buffer is released
+    /// so a fullscreen surface can still occlude what is behind it.
+    pub buffer_opaque: bool,
 }
 
 impl Default for SurfaceState {
@@ -145,6 +152,8 @@ impl Default for SurfaceState {
             buffer_size: Size::new(0, 0),
             buffer_origin: (0, 0),
             buffer_scale: 1,
+            buffer_px: (0, 0),
+            buffer_transform: wayland_server::protocol::wl_output::Transform::Normal,
             commit_serial: 0,
             viewport_src: None,
             viewport_dst: None,
@@ -158,7 +167,41 @@ impl Default for SurfaceState {
             alpha: 1.0,
             tearing_async: false,
             shm_released: false,
+            buffer_opaque: false,
         }
+    }
+}
+
+fn oriented_buffer_size(
+    bw: i32,
+    bh: i32,
+    scale: i32,
+    transform: wayland_server::protocol::wl_output::Transform,
+) -> Size<i32, Logical> {
+    use wayland_server::protocol::wl_output::Transform;
+    let (w, h) = match transform {
+        Transform::_90 | Transform::_270 | Transform::Flipped90 | Transform::Flipped270 => (bh, bw),
+        _ => (bw, bh),
+    };
+    let sc = scale.max(1);
+    Size::new(w / sc, h / sc)
+}
+
+fn buffer_is_opaque(buf: &WlBuffer) -> bool {
+    use wayland_server::protocol::wl_shm::Format as ShmFormat;
+    match buf.data::<BufferData>() {
+        Some(BufferData::Shm(spec)) => {
+            matches!(spec.format, ShmFormat::Xrgb8888 | ShmFormat::Xbgr8888)
+        }
+        Some(BufferData::SinglePixel {
+            a,
+            ..
+        }) => *a == u32::MAX,
+        Some(BufferData::Dmabuf(d)) => {
+            d.format == crate::types::Fourcc::XRGB8888.0
+                || d.format == crate::types::Fourcc::XBGR8888.0
+        }
+        None => false,
     }
 }
 
@@ -209,7 +252,7 @@ impl SurfaceData {
             if st.shm_released {
                 return;
             }
-            let Some(buf) = st.buffer.clone() else {
+            let Some(buf) = st.buffer.take() else {
                 return;
             };
             st.shm_released = true;
@@ -463,8 +506,12 @@ impl Dispatch<WlSurface, SurfaceData> for GefachState {
                     let mut st = data.inner.lock().unwrap();
                     let pending = std::mem::take(&mut st.pending);
                     let scale_changed = pending.buffer_scale.is_some();
+                    let transform_changed = pending.buffer_transform.is_some();
                     if let Some(sc) = pending.buffer_scale {
                         st.buffer_scale = sc.max(1);
+                    }
+                    if let Some(tf) = pending.buffer_transform {
+                        st.buffer_transform = tf;
                     }
                     if let Some(vs) = pending.viewport_src {
                         st.viewport_src = vs;
@@ -498,21 +545,29 @@ impl Dispatch<WlSurface, SurfaceData> for GefachState {
                                 .data::<BufferData>()
                                 .map(BufferData::dimensions)
                                 .unwrap_or((0, 0));
-                            let sc = st.buffer_scale.max(1);
-                            st.buffer_size = Size::new(bw / sc, bh / sc);
+                            st.buffer_px = (bw, bh);
+                            st.buffer_size =
+                                oriented_buffer_size(bw, bh, st.buffer_scale, st.buffer_transform);
+                            st.buffer_opaque = buffer_is_opaque(b);
                         } else {
+                            st.buffer_px = (0, 0);
                             st.buffer_size = Size::new(0, 0);
+                            st.buffer_opaque = false;
                         }
                         st.buffer = maybe_buf;
                         st.commit_serial = st.commit_serial.wrapping_add(1);
-                    } else if scale_changed {
-                        if let Some(ref b) = st.buffer {
-                            let (bw, bh) = b
-                                .data::<BufferData>()
-                                .map(BufferData::dimensions)
-                                .unwrap_or((0, 0));
-                            let sc = st.buffer_scale.max(1);
-                            st.buffer_size = Size::new(bw / sc, bh / sc);
+                    } else if scale_changed || transform_changed {
+                        let (bw, bh) = if st.buffer_px.0 > 0 && st.buffer_px.1 > 0 {
+                            st.buffer_px
+                        } else if let Some(ref b) = st.buffer {
+                            b.data::<BufferData>().map(BufferData::dimensions).unwrap_or((0, 0))
+                        } else {
+                            (0, 0)
+                        };
+                        if bw > 0 && bh > 0 {
+                            st.buffer_px = (bw, bh);
+                            st.buffer_size =
+                                oriented_buffer_size(bw, bh, st.buffer_scale, st.buffer_transform);
                         }
                     }
                     (released, queued_frame)
@@ -529,6 +584,7 @@ impl Dispatch<WlSurface, SurfaceData> for GefachState {
                 crate::protocols::drm_ext::wait_acquire(state, resource);
             }
             wl_surface::Request::Destroy => {
+                data.inner.lock().unwrap().buffer = None;
                 let parent = data.inner.lock().unwrap().subsurface_parent.take();
                 if let Some(p) = parent {
                     if let Some(pd) = SurfaceData::of(&p) {

@@ -286,6 +286,15 @@ impl Dispatch<WlOutput, OutputHandle> for GefachState {
             data.inner.lock().unwrap().resources.retain(|r| r != resource && r.is_alive());
         }
     }
+
+    fn destroyed(
+        _state: &mut Self,
+        _client: wayland_server::backend::ClientId,
+        resource: &WlOutput,
+        data: &OutputHandle,
+    ) {
+        data.inner.lock().unwrap().resources.retain(|r| r != resource && r.is_alive());
+    }
 }
 
 impl GlobalDispatch<ZxdgOutputManagerV1, ()> for GefachState {
@@ -348,6 +357,17 @@ impl Dispatch<ZxdgOutputV1, Option<OutputHandle>> for GefachState {
             if let Some(h) = data {
                 h.inner.lock().unwrap().xdg_outputs.retain(|r| r != resource && r.is_alive());
             }
+        }
+    }
+
+    fn destroyed(
+        _state: &mut Self,
+        _client: wayland_server::backend::ClientId,
+        resource: &ZxdgOutputV1,
+        data: &Option<OutputHandle>,
+    ) {
+        if let Some(h) = data {
+            h.inner.lock().unwrap().xdg_outputs.retain(|r| r != resource && r.is_alive());
         }
     }
 }

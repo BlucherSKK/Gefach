@@ -519,10 +519,12 @@ fn vt_from_keysym(sym: Keysym) -> Option<i32> {
 }
 
 fn handle_pointer_motion(state: &mut GefachState, pos: Point<f64, Logical>, time_msec: u32) {
+    let old = state.cursor_pos;
     state.cursor_pos = pos;
     state.cursor_last_activity = Instant::now();
     state.cursor_hidden = false;
-    state.mark_all_outputs_dirty();
+    state.mark_cursor_dirty_at(old);
+    state.mark_cursor_dirty_at(pos);
 
     if state.data_device_state.drag_grabbing() {
         state.sync_toplevel_drag_window();

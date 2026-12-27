@@ -958,7 +958,7 @@ fn render_output_surface(data: &mut UdevData, gpu_idx: usize, crtc_h: crtc::Hand
         let (pixels, out_w, out_h) = gpu.renderer.read_pixels_xrgb(width, height, transform);
         let dur = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
         for copy in take {
-            finish_screencopy(copy, &pixels, out_w, out_h, dur.as_secs(), dur.subsec_nanos());
+            finish_screencopy(copy, pixels, out_w, out_h, dur.as_secs(), dur.subsec_nanos());
         }
     }
 
@@ -988,9 +988,10 @@ fn render_output_surface(data: &mut UdevData, gpu_idx: usize, crtc_h: crtc::Hand
         } else {
             None
         };
-        let empty = Vec::new();
-        let (fb_px, fb_w, fb_h) =
-            fb.as_ref().map(|(p, w, h)| (p.as_slice(), *w, *h)).unwrap_or((empty.as_slice(), 0, 0));
+        let (fb_px, fb_w, fb_h) = match fb.as_ref() {
+            Some((pixels, w, h)) => (*pixels, *w, *h),
+            None => (&[][..], 0, 0),
+        };
         for copy in ic_take {
             finish_image_copy(
                 copy,
@@ -1016,13 +1017,7 @@ fn render_output_surface(data: &mut UdevData, gpu_idx: usize, crtc_h: crtc::Hand
     crate::protocols::feedback::present_frame(&mut data.state, &shown, refresh_ns, &out_name);
     if crate::protocols::drm_ext::export_pending(&data.state, &out_name) {
         let (pixels, pw, ph) = gpu.renderer.read_pixels_xrgb(width, height, transform);
-        crate::protocols::drm_ext::finish_exports(
-            &mut data.state,
-            &out_name,
-            Some(&pixels),
-            pw,
-            ph,
-        );
+        crate::protocols::drm_ext::finish_exports(&mut data.state, &out_name, Some(pixels), pw, ph);
     }
 
     if let Err(err) = gpu.egl.swap_buffers(egl_surface) {
@@ -1095,7 +1090,8 @@ fn render_output_surface(data: &mut UdevData, gpu_idx: usize, crtc_h: crtc::Hand
             }
         }
     } else {
-        match gpu.card.page_flip(surf.crtc, fb, PageFlipFlags::EVENT, None) {
+        let flip_flags = page_flip_flags(&data.state, &out_name);
+        match gpu.card.page_flip(surf.crtc, fb, flip_flags, None) {
             Ok(()) => {
                 surf.pending_front = Some(FrontBuffer {
                     _bo: bo,
@@ -1127,6 +1123,91 @@ fn render_output_surface(data: &mut UdevData, gpu_idx: usize, crtc_h: crtc::Hand
     }
     data.state.send_layer_frame_callbacks(out_idx, now_msec);
     data.state.send_queued_frame_callbacks(now_msec);
+}
+
+fn page_flip_flags(state: &GefachState, output_name: &str) -> PageFlipFlags {
+    use crate::config::rcxml::TearingMode;
+    use crate::protocols::feedback::output_wants_tearing;
+    let mut flags = PageFlipFlags::EVENT;
+    let tear = match state.rc.allow_tearing {
+        TearingMode::Disabled => false,
+        TearingMode::FullscreenForced => {
+            output_wants_tearing(state, output_name) || output_has_fullscreen(state, output_name)
+        }
+        TearingMode::Enabled | TearingMode::Fullscreen => output_wants_tearing(state, output_name),
+    };
+    if tear {
+        flags |= PageFlipFlags::ASYNC;
+    }
+    flags
+}
+
+fn output_has_fullscreen(state: &GefachState, output_name: &str) -> bool {
+    let Some(out) = state.outputs.iter().find(|o| o.name == output_name) else {
+        return false;
+    };
+    let geo = out.logical_geometry();
+    state.views.iter().any(|v| {
+        if !v.fullscreen || v.minimized {
+            return false;
+        }
+        let rect = v.client_geometry();
+        rect.loc.x < geo.loc.x + geo.size.w
+            && rect.loc.x + rect.size.w > geo.loc.x
+            && rect.loc.y < geo.loc.y + geo.size.h
+            && rect.loc.y + rect.size.h > geo.loc.y
+    })
+}
+
+fn apply_libinput_config(state: &GefachState, dev: &mut input::Device) {
+    use input::{AccelProfile, ScrollMethod};
+    let name = dev.name();
+    let cat = state
+        .rc
+        .libinput_categories
+        .iter()
+        .find(|c| c.name == name)
+        .or_else(|| state.rc.libinput_categories.iter().find(|c| c.name == "default"));
+    let Some(cat) = cat else {
+        return;
+    };
+    if let Some(enabled) = cat.tap {
+        let _ = dev.config_tap_set_enabled(enabled);
+    }
+    if let Some(enabled) = cat.natural_scroll {
+        let _ = dev.config_scroll_set_natural_scroll_enabled(enabled);
+    }
+    if let Some(speed) = cat.accel_speed {
+        let _ = dev.config_accel_set_speed(f64::from(speed) / 1000.0);
+    }
+    if let Some(enabled) = cat.left_handed {
+        let _ = dev.config_left_handed_set(enabled);
+    }
+    if let Some(enabled) = cat.middle_emulation {
+        let _ = dev.config_middle_emulation_set_enabled(enabled);
+    }
+    if let Some(method) = cat.scroll_method.as_deref() {
+        let parsed = match method.trim().to_ascii_lowercase().as_str() {
+            "none" | "noscroll" | "no-scroll" => Some(ScrollMethod::NoScroll),
+            "twofinger" | "two-finger" | "two_finger" => Some(ScrollMethod::TwoFinger),
+            "edge" => Some(ScrollMethod::Edge),
+            "onbutton" | "on-button" | "on_button" | "button" => Some(ScrollMethod::OnButtonDown),
+            _ => None,
+        };
+        if let Some(parsed) = parsed {
+            let _ = dev.config_scroll_set_method(parsed);
+        }
+    }
+    if let Some(profile) = cat.accel_profile.as_deref() {
+        let parsed = match profile.trim().to_ascii_lowercase().as_str() {
+            "flat" => Some(AccelProfile::Flat),
+            "adaptive" => Some(AccelProfile::Adaptive),
+            _ => None,
+        };
+        if let Some(parsed) = parsed {
+            let _ = dev.config_accel_set_profile(parsed);
+        }
+    }
 }
 
 fn dispatch_libinput_events(data: &mut UdevData) {
@@ -1414,6 +1495,10 @@ fn dispatch_extra_input(data: &mut UdevData, ev: LiEvent) {
                 ev.time(),
             );
         }
+        LiEvent::Device(input::event::device::DeviceEvent::Added(ev)) => {
+            let mut dev = input::event::EventTrait::device(&ev);
+            apply_libinput_config(&data.state, &mut dev);
+        }
         LiEvent::TabletPad(TabletPadEvent::Ring(ev)) => {
             let dev = ev.device();
             let pos = ev.position();
@@ -1615,7 +1700,8 @@ pub fn run_udev(
         handle_pending_output_reconfig(&mut data);
         data.state.tick_timers();
 
-        let _ = data.display.dispatch_clients(&mut data.state);
+        // Wayland clients are dispatched by the calloop source. A second
+        // dispatch here read the same socket again and doubled the work.
         finish_image_info(&mut data.state);
 
         if data.state.desktop_state_dirty {
@@ -1625,6 +1711,10 @@ pub fn run_udev(
         if data.state.xwayland_sync_dirty {
             data.state.xwayland_sync_dirty = false;
             crate::xwayland::sync_views(&mut data.state);
+        }
+
+        if data.state.boot_splash {
+            data.state.advance_boot_splash();
         }
 
         let targets: Vec<(usize, crtc::Handle)> = data
@@ -1637,6 +1727,9 @@ pub fn run_udev(
             .collect();
         for (gpu_idx, crtc_h) in targets {
             render_output_surface(&mut data, gpu_idx, crtc_h);
+        }
+        if data.state.boot_splash {
+            data.state.mark_all_outputs_dirty();
         }
 
         let _ = data.display.flush_clients();

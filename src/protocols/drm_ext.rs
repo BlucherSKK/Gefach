@@ -57,6 +57,7 @@ use wayland_protocols_wlr::gamma_control::v1::server::{
     zwlr_gamma_control_v1::{self, ZwlrGammaControlV1},
 };
 use wayland_server::backend::GlobalId;
+use wayland_server::backend::ObjectId;
 use wayland_server::protocol::wl_output::WlOutput;
 use wayland_server::protocol::wl_surface::WlSurface;
 use wayland_server::{
@@ -86,8 +87,8 @@ struct ExportJob {
 
 struct SyncSurface {
     surface: WlSurface,
-    acquire: Option<(u32, u64)>,
-    release: Option<(u32, u64)>,
+    acquire: Option<(ObjectId, u64)>,
+    release: Option<(ObjectId, u64)>,
 }
 
 #[derive(Default)]
@@ -102,7 +103,7 @@ struct Params {
 pub struct DrmExtState {
     card: Option<DrmFd>,
     node_path: Option<PathBuf>,
-    timelines: HashMap<u32, syncobj::Handle>,
+    timelines: HashMap<ObjectId, syncobj::Handle>,
     surfaces: Vec<SyncSurface>,
     releases: Vec<(syncobj::Handle, u64)>,
     exports: Vec<ExportJob>,
@@ -187,9 +188,9 @@ pub fn wait_acquire(state: &mut GefachState, surface: &WlSurface) {
     let Some(handle) = state.labwc.drm.timelines.get(&id).copied() else {
         return;
     };
-    if let Some(release) = slot.release {
-        if let Some(rel) = state.labwc.drm.timelines.get(&release.0).copied() {
-            state.labwc.drm.releases.push((rel, release.1));
+    if let Some((id, point)) = slot.release.as_ref() {
+        if let Some(rel) = state.labwc.drm.timelines.get(id).copied() {
+            state.labwc.drm.releases.push((rel, *point));
         }
     }
     if let Some(card) = state.labwc.drm.card.as_ref() {
@@ -757,7 +758,7 @@ impl Dispatch<WpLinuxDrmSyncobjManagerV1, ()> for GefachState {
                 fd,
             } => {
                 let timeline = data_init.init(id, 0u32);
-                let id = timeline.id().protocol_id();
+                let id = timeline.id();
                 if let Some(card) = state.labwc.drm.card.as_ref() {
                     if let Ok(handle) = card.fd_to_syncobj(fd.as_fd(), false) {
                         state.labwc.drm.timelines.insert(id, handle);
@@ -779,7 +780,7 @@ impl Dispatch<WpLinuxDrmSyncobjTimelineV1, u32> for GefachState {
         _: &DisplayHandle,
         _: &mut DataInit<'_, Self>,
     ) {
-        state.labwc.drm.timelines.remove(&resource.id().protocol_id());
+        state.labwc.drm.timelines.remove(&resource.id());
     }
 }
 
@@ -803,7 +804,7 @@ impl Dispatch<WpLinuxDrmSyncobjSurfaceV1, WlSurface> for GefachState {
                 point_lo,
             } => {
                 let point = ((point_hi as u64) << 32) | u64::from(point_lo);
-                slot.acquire = Some((timeline.id().protocol_id(), point));
+                slot.acquire = Some((timeline.id(), point));
             }
             wp_linux_drm_syncobj_surface_v1::Request::SetReleasePoint {
                 timeline,
@@ -811,7 +812,7 @@ impl Dispatch<WpLinuxDrmSyncobjSurfaceV1, WlSurface> for GefachState {
                 point_lo,
             } => {
                 let point = ((point_hi as u64) << 32) | u64::from(point_lo);
-                slot.release = Some((timeline.id().protocol_id(), point));
+                slot.release = Some((timeline.id(), point));
             }
             _ => {}
         }

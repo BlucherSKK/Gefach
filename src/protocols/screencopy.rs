@@ -198,7 +198,7 @@ impl Dispatch<ZwlrScreencopyFrameV1, ScreencopyFrameData> for GefachState {
                     stride: data.stride,
                     with_damage: false,
                 });
-                state.mark_all_outputs_dirty();
+                state.mark_output_named_dirty(&data.output_name);
             }
             zwlr_screencopy_frame_v1::Request::CopyWithDamage {
                 buffer,
@@ -214,7 +214,7 @@ impl Dispatch<ZwlrScreencopyFrameV1, ScreencopyFrameData> for GefachState {
                     stride: data.stride,
                     with_damage: true,
                 });
-                state.mark_all_outputs_dirty();
+                state.mark_output_named_dirty(&data.output_name);
             }
             zwlr_screencopy_frame_v1::Request::Destroy => {
                 state.screencopy.pending.retain(|p| p.frame != *resource);

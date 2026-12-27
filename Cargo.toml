@@ -21,7 +21,7 @@ name = "gefnag"
 path = "src/bin/gefnag.rs"
 
 [features]
-default = ["winit-backend"]
+default = []
 winit-backend = ["dep:winit", "dep:raw-window-handle"]
 
 [dependencies]

@@ -362,6 +362,9 @@ pub fn run_winit(
             crate::xwayland::sync_views(&mut data.state);
         }
 
+        if data.state.boot_splash {
+            data.state.advance_boot_splash();
+        }
         let has_capture = data.state.screencopy.pending.iter().any(|p| p.output_name == "WINIT-1")
             || data.state.image_copy.pending.iter().any(|p| p.output_name == "WINIT-1")
             || crate::protocols::drm_ext::export_pending(&data.state, "WINIT-1");
@@ -404,7 +407,7 @@ pub fn run_winit(
                         for copy in take {
                             finish_screencopy(
                                 copy,
-                                &pixels,
+                                pixels,
                                 rw,
                                 rh,
                                 dur.as_secs(),
@@ -443,11 +446,10 @@ pub fn run_winit(
                         } else {
                             None
                         };
-                        let empty = Vec::new();
-                        let (fb_px, fb_w, fb_h) = fb
-                            .as_ref()
-                            .map(|(p, w, h)| (p.as_slice(), *w, *h))
-                            .unwrap_or((empty.as_slice(), 0, 0));
+                        let (fb_px, fb_w, fb_h) = match fb.as_ref() {
+                            Some((pixels, w, h)) => (*pixels, *w, *h),
+                            None => (&[][..], 0, 0),
+                        };
                         for copy in ic_take {
                             finish_image_copy(
                                 copy,
@@ -482,7 +484,7 @@ pub fn run_winit(
                         crate::protocols::drm_ext::finish_exports(
                             &mut data.state,
                             "WINIT-1",
-                            Some(&pixels),
+                            Some(pixels),
                             pw,
                             ph,
                         );
@@ -503,6 +505,9 @@ pub fn run_winit(
                     data.state.send_queued_frame_callbacks(now_msec);
                 }
             }
+        }
+        if data.state.boot_splash {
+            data.state.mark_output_dirty(0);
         }
 
         let _ = data.display.dispatch_clients(&mut data.state);

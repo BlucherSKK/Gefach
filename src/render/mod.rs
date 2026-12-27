@@ -17,6 +17,7 @@
 pub mod egl;
 pub mod gles;
 pub mod software;
+mod splash;
 
 use wayland_protocols_wlr::layer_shell::v1::server::zwlr_layer_shell_v1::Layer;
 use wayland_server::Resource;
@@ -159,29 +160,36 @@ fn view_is_opaque_fullscreen_covering(
     let Some(sd) = SurfaceData::of(&surface) else {
         return false;
     };
-    let (alpha, buf, surf_size, has_subs) = {
+    let (alpha, buf, surf_size, has_subs, stored_opaque) = {
         let st = sd.inner.lock().unwrap();
-        (st.alpha, st.buffer.clone(), st.logical_size(), !st.subsurfaces.is_empty())
+        (
+            st.alpha,
+            st.buffer.clone(),
+            st.logical_size(),
+            !st.subsurfaces.is_empty(),
+            st.buffer_opaque,
+        )
     };
     if alpha < 0.999 || has_subs {
         return false;
     }
-    let Some(buf) = buf else {
-        return false;
-    };
-    let opaque = match buf.data::<BufferData>() {
-        Some(BufferData::Shm(spec)) => {
-            matches!(spec.format, ShmFormat::Xrgb8888 | ShmFormat::Xbgr8888)
+    let opaque = if let Some(buf) = buf {
+        match buf.data::<BufferData>() {
+            Some(BufferData::Shm(spec)) => {
+                matches!(spec.format, ShmFormat::Xrgb8888 | ShmFormat::Xbgr8888)
+            }
+            Some(BufferData::SinglePixel {
+                a,
+                ..
+            }) => *a == u32::MAX,
+            Some(BufferData::Dmabuf(d)) => {
+                d.format == crate::types::Fourcc::XRGB8888.0
+                    || d.format == crate::types::Fourcc::XBGR8888.0
+            }
+            None => false,
         }
-        Some(BufferData::SinglePixel {
-            a,
-            ..
-        }) => *a == u32::MAX,
-        Some(BufferData::Dmabuf(d)) => {
-            d.format == crate::types::Fourcc::XRGB8888.0
-                || d.format == crate::types::Fourcc::XBGR8888.0
-        }
-        None => false,
+    } else {
+        stored_opaque
     };
     if !opaque {
         return false;
@@ -245,6 +253,7 @@ pub fn collect_output_render_items(
                 Some(viewport),
             );
         }
+        push_boot_splash(&mut items, state, viewport, out_geo.size);
         if show_cursor && !state.cursor_hidden {
             push_cursor(&mut items, state, out_loc, viewport);
         }
@@ -467,7 +476,10 @@ pub fn collect_output_render_items(
         }
     }
 
-    // 13. Drag-and-drop icon, then the software cursor above it.
+    // 13. ASCII donut until the first client buffer, then the drag icon and cursor.
+    push_boot_splash(&mut items, state, viewport, out_geo.size);
+
+    // 14. Drag-and-drop icon, then the software cursor above it.
     if let Some(icon) = state.data_device_state.drag_icon() {
         let (ox, oy) = SurfaceData::of(&icon)
             .map(|data| data.inner.lock().unwrap().buffer_origin)
@@ -571,6 +583,33 @@ fn push_switcher_outline(
         rect: Rectangle::new(Point::new(x + w - t, y), Size::new(t, h)),
         color,
     });
+}
+
+fn scene_has_client_buffer(items: &[RenderItem]) -> bool {
+    items.iter().any(|item| matches!(item, RenderItem::Surface { .. }))
+}
+
+/// Keep the spinning donut on the empty desktop. The first committed client
+/// buffer (window, layer-shell, or lock surface) retires it for the session.
+fn push_boot_splash(
+    items: &mut Vec<RenderItem>,
+    state: &mut GefachState,
+    viewport: Rectangle<i32, Logical>,
+    out_size: Size<i32, Logical>,
+) {
+    if !state.boot_splash {
+        return;
+    }
+    if scene_has_client_buffer(items) {
+        state.boot_splash = false;
+        return;
+    }
+    let Some((buffer, pos, size)) =
+        splash::donut_frame(&state.font, out_size.w, out_size.h, state.splash_a, state.splash_b)
+    else {
+        return;
+    };
+    push_pixel_culled(items, viewport, buffer, pos, size);
 }
 
 fn push_cursor(

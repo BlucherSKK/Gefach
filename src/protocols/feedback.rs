@@ -111,7 +111,10 @@ impl FrameState {
 }
 
 fn surface_has_buffer(surface: &WlSurface) -> bool {
-    SurfaceData::of(surface).is_some_and(|sd| sd.inner.lock().unwrap().buffer.is_some())
+    SurfaceData::of(surface).is_some_and(|sd| {
+        let st = sd.inner.lock().unwrap();
+        st.buffer.is_some() || (st.buffer_px.0 > 0 && st.buffer_px.1 > 0)
+    })
 }
 
 fn inhibitor_blocks(state: &GefachState, surface: &WlSurface) -> bool {
@@ -138,7 +141,21 @@ pub fn note_activity(state: &mut GefachState) {
     state.labwc.frames.notes.retain(|n| n.notification.is_alive());
 }
 
-/// Called about once a second. Sends `idled` when a notification's timeout elapses.
+/// Soonest idle notification that has not fired yet. `None` when nothing is waiting.
+pub fn next_idle_wait(state: &GefachState) -> Option<Duration> {
+    let elapsed = state.labwc.frames.last_activity.elapsed();
+    let mut wait = None;
+    for note in &state.labwc.frames.notes {
+        if !note.notification.is_alive() || note.idle {
+            continue;
+        }
+        let rem = note.timeout.saturating_sub(elapsed);
+        wait = Some(wait.map_or(rem, |cur: Duration| cur.min(rem)));
+    }
+    wait
+}
+
+/// Sends `idled` when a notification's timeout elapses.
 pub fn idle_tick(state: &mut GefachState) {
     let inhibited = state
         .labwc

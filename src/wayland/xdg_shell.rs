@@ -553,6 +553,17 @@ impl Dispatch<XdgSurface, Arc<Mutex<XdgSurfaceData>>> for GefachState {
             _ => {}
         }
     }
+
+    fn destroyed(
+        _state: &mut Self,
+        _client: wayland_server::backend::ClientId,
+        _resource: &XdgSurface,
+        data: &Arc<Mutex<XdgSurfaceData>>,
+    ) {
+        let mut guard = data.lock().unwrap();
+        guard.xdg_surface = None;
+        guard.wl_surface = None;
+    }
 }
 
 impl Dispatch<XdgToplevel, ToplevelHandle> for GefachState {
@@ -675,6 +686,13 @@ impl Dispatch<XdgToplevel, ToplevelHandle> for GefachState {
                 }
             }
             xdg_toplevel::Request::Destroy => {
+                {
+                    let mut inner = data.inner.lock().unwrap();
+                    inner.xdg_toplevel = None;
+                    inner.xdg_surface = None;
+                    inner.decoration = None;
+                    inner.wl_surface = None;
+                }
                 if let Some(idx) = state.view_index_by_surface(&wl) {
                     let id = state.views[idx].id;
                     state.views.remove(idx);
@@ -974,7 +992,7 @@ impl Dispatch<XdgActivationV1, ()> for GefachState {
                 id,
             } => {
                 let token = data_init.init(id, ());
-                state.activation_pending.insert(token.id().protocol_id(), None);
+                state.activation_pending.insert(token.id(), None);
             }
             xdg_activation_v1::Request::Activate {
                 token,
@@ -1013,11 +1031,10 @@ impl Dispatch<XdgActivationTokenV1, ()> for GefachState {
                 serial,
                 ..
             } => {
-                state.activation_pending.insert(resource.id().protocol_id(), Some(serial));
+                state.activation_pending.insert(resource.id(), Some(serial));
             }
             xdg_activation_token_v1::Request::Commit => {
-                let serial =
-                    state.activation_pending.get(&resource.id().protocol_id()).copied().flatten();
+                let serial = state.activation_pending.get(&resource.id()).copied().flatten();
                 let name = format!("gefach-tok-{}", next_serial());
                 if state.user_serial_is_fresh(serial) {
                     state.valid_activation.push_back(name.clone());
@@ -1028,7 +1045,7 @@ impl Dispatch<XdgActivationTokenV1, ()> for GefachState {
                 resource.done(name);
             }
             xdg_activation_token_v1::Request::Destroy => {
-                state.activation_pending.remove(&resource.id().protocol_id());
+                state.activation_pending.remove(&resource.id());
             }
             _ => {}
         }

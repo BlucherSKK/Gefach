@@ -148,6 +148,9 @@ pub fn run_headless(
             crate::xwayland::sync_views(&mut data.state);
         }
 
+        if data.state.boot_splash {
+            data.state.advance_boot_splash();
+        }
         let out_count = data.state.outputs.len();
         let now_msec = data.state.now_msec();
         let mut any_rendered = false;
@@ -256,6 +259,9 @@ pub fn run_headless(
             if let Some(icon) = data.state.data_device_state.drag_icon() {
                 send_surface_frame_callbacks(&icon, now_msec);
             }
+        }
+        if data.state.boot_splash {
+            data.state.mark_all_outputs_dirty();
         }
         let _ = data.display.flush_clients();
     }

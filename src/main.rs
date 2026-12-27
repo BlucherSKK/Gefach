@@ -17,13 +17,11 @@
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
 
 use anyhow::{Context, Result};
 use calloop::channel::Event as ChannelEvent;
 use calloop::generic::Generic;
 use calloop::signals::{Signal, Signals};
-use calloop::timer::{TimeoutAction, Timer};
 use calloop::{EventLoop, Interest, LoopHandle, Mode, PostAction};
 use gefach::wayland::socket::ListeningSocketSource;
 use tracing::level_filters::LevelFilter;
@@ -42,7 +40,7 @@ use gefach::config::session::{
     stop_systemd_session_target, sync_activation_environment,
 };
 use gefach::ipc::{LayoutCommand, LayoutIpcServer, resolve_layout_socket_path};
-use gefach::protocols::feedback::idle_tick;
+
 use gefach::state::{GefachClientState, GefachState};
 
 fn udev_state(data: &mut UdevData) -> &mut GefachState {
@@ -77,12 +75,6 @@ fn register_labwc_runtime<T: 'static>(
     state_of: fn(&mut T) -> &mut GefachState,
 ) -> Result<()> {
     let rx = state.labwc.take_sandbox_rx();
-    handle
-        .insert_source(Timer::from_duration(Duration::from_secs(1)), move |_, _, data| {
-            idle_tick(state_of(data));
-            TimeoutAction::ToDuration(Duration::from_secs(1))
-        })
-        .map_err(|e| anyhow::anyhow!("idle timer: {e}"))?;
     if let Some(rx) = rx {
         handle
             .insert_source(rx, move |event, _, data| {

@@ -119,7 +119,7 @@ struct PadBinding {
 
 pub struct InputExtState {
     text_inputs: Vec<TextInput>,
-    pending: HashMap<u32, PendingText>,
+    pending: HashMap<ObjectId, PendingText>,
     im: Option<ZwpInputMethodV2>,
     im_grab: Option<ZwpInputMethodKeyboardGrabV2>,
     im_pending: ImPending,
@@ -167,7 +167,7 @@ impl InputExtState {
     }
 }
 
-fn pending_of(state: &mut GefachState, id: u32) -> &mut PendingText {
+fn pending_of(state: &mut GefachState, id: ObjectId) -> &mut PendingText {
     state.labwc.input.pending.entry(id).or_insert_with(|| PendingText {
         enable: None,
         surrounding: None,
@@ -554,7 +554,7 @@ impl Dispatch<ZwpTextInputV3, ()> for GefachState {
         _: &DisplayHandle,
         _: &mut DataInit<'_, Self>,
     ) {
-        let id = resource.id().protocol_id();
+        let id = resource.id();
         match request {
             zwp_text_input_v3::Request::Destroy => {
                 state.labwc.input.text_inputs.retain(|t| t.resource != *resource);
@@ -599,12 +599,8 @@ impl Dispatch<ZwpTextInputV3, ()> for GefachState {
                     content_hint: ContentHint::empty(),
                     content_purpose: ContentPurpose::Normal,
                 });
-                if let Some(text) = state
-                    .labwc
-                    .input
-                    .text_inputs
-                    .iter_mut()
-                    .find(|t| t.resource.id().protocol_id() == id)
+                if let Some(text) =
+                    state.labwc.input.text_inputs.iter_mut().find(|t| t.resource.id() == id)
                 {
                     if let Some(enabled) = pending.enable {
                         text.enabled = enabled;
@@ -621,7 +617,7 @@ impl Dispatch<ZwpTextInputV3, ()> for GefachState {
                     .input
                     .text_inputs
                     .iter()
-                    .find(|t| t.resource.id().protocol_id() == id)
+                    .find(|t| t.resource.id() == id)
                     .is_some_and(|t| t.enabled);
                 let im = state.labwc.input.im.clone();
                 if let Some(im) = im.filter(|im| im.is_alive()) {

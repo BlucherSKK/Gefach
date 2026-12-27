@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use tracing::{debug, info};
 use wayland_protocols::xdg::shell::server::xdg_toplevel::ResizeEdge as XdgResizeEdge;
 use wayland_protocols_wlr::layer_shell::v1::server::zwlr_layer_shell_v1::Layer;
-use wayland_server::backend::ClientData;
+use wayland_server::backend::{ClientData, ObjectId};
 use wayland_server::protocol::wl_surface::WlSurface;
 use wayland_server::{DisplayHandle, Resource};
 
@@ -243,7 +243,7 @@ pub struct GefachState {
     /// Tokens issued for a fresh user serial. `Activate` consumes one.
     pub valid_activation: VecDeque<String>,
     /// In-progress activation tokens, keyed by the token object's protocol id.
-    pub activation_pending: HashMap<u32, Option<u32>>,
+    pub activation_pending: HashMap<ObjectId, Option<u32>>,
 
     // Session lock
     pub session_locked: bool,
@@ -264,6 +264,11 @@ pub struct GefachState {
     pub needs_redraw: u64,
     pub desktop_state_dirty: bool,
     pub xwayland_sync_dirty: bool,
+    /// ASCII donut on the empty outputs. Cleared when a client buffer is shown.
+    pub boot_splash: bool,
+    pub(crate) splash_a: f32,
+    pub(crate) splash_b: f32,
+    splash_clock: Option<Instant>,
     /// Surfaces whose committed `wl_surface.frame` callback has not been done.
     /// Painted surfaces are signaled from the backend; this list also covers
     /// ones the frame culled, so a client is not left waiting with no redraw.
@@ -389,6 +394,10 @@ impl GefachState {
             needs_redraw: u64::MAX,
             desktop_state_dirty: true,
             xwayland_sync_dirty: true,
+            boot_splash: true,
+            splash_a: 0.0,
+            splash_b: 0.0,
+            splash_clock: None,
             pending_frame_surfaces: Vec::new(),
             compositor_state,
             xdg_shell_state,
@@ -413,6 +422,23 @@ impl GefachState {
         self.needs_redraw = u64::MAX;
     }
 
+    /// Step the donut by the time since the previous call. Speed stays the same
+    /// whether the output paints at 60 Hz or the loop wakes late.
+    pub fn advance_boot_splash(&mut self) {
+        if !self.boot_splash {
+            return;
+        }
+        let now = Instant::now();
+        let dt = match self.splash_clock.replace(now) {
+            Some(prev) => now.saturating_duration_since(prev).as_secs_f32(),
+            None => 0.016,
+        };
+        let dt = dt.clamp(0.0, 0.05);
+        let tau = std::f32::consts::TAU;
+        self.splash_a = (self.splash_a + dt * 1.2) % tau;
+        self.splash_b = (self.splash_b + dt * 0.6) % tau;
+    }
+
     #[inline]
     pub fn mark_output_dirty(&mut self, output_index: usize) {
         if output_index < 64 {
@@ -420,6 +446,27 @@ impl GefachState {
         } else {
             self.needs_redraw = u64::MAX;
         }
+    }
+
+    pub fn mark_output_named_dirty(&mut self, name: &str) {
+        if let Some(index) = self.outputs.iter().position(|o| o.name == name) {
+            self.mark_output_dirty(index);
+        } else {
+            self.mark_all_outputs_dirty();
+        }
+    }
+
+    /// Repaint the cursor sprite at `pos` on the outputs it covers.
+    pub fn mark_cursor_dirty_at(&mut self, pos: Point<f64, Logical>) {
+        let (w, h, hx, hy) = {
+            let img = self.cursor_manager.get(self.cursor_icon);
+            (img.buffer.width, img.buffer.height, img.hotspot.x, img.hotspot.y)
+        };
+        let pad = 8;
+        self.mark_rect_dirty(Rectangle::new(
+            Point::new(pos.x.round() as i32 - hx - pad, pos.y.round() as i32 - hy - pad),
+            Size::new(w + pad * 2, h + pad * 2),
+        ));
     }
 
     pub fn mark_rect_dirty(&mut self, rect: Rectangle<i32, Logical>) {
@@ -484,6 +531,9 @@ impl GefachState {
             let rem = at.saturating_duration_since(now);
             wait = Some(wait.map_or(rem, |cur| cur.min(rem)));
         }
+        if let Some(d) = crate::protocols::feedback::next_idle_wait(self) {
+            wait = Some(wait.map_or(d, |cur| cur.min(d)));
+        }
         if self.rc.hide_cursor && !self.cursor_hidden {
             let delay = Duration::from_millis(self.rc.hide_cursor_delay_ms);
             let rem =
@@ -500,8 +550,10 @@ impl GefachState {
 
         if let Some(idx) = self.view_index_by_surface(surface) {
             let vid = self.views[idx].id;
-            let unmapped = SurfaceData::of(surface)
-                .is_some_and(|data| data.inner.lock().unwrap().buffer.is_none());
+            let unmapped = SurfaceData::of(surface).is_some_and(|data| {
+                let size = data.inner.lock().unwrap().logical_size();
+                size.w <= 0 || size.h <= 0
+            });
             if unmapped {
                 self.detach_unmapped_toplevel_drag(surface);
             }
@@ -730,7 +782,9 @@ impl GefachState {
             proposed
         };
         if self.cursor_pos != clamped || self.cursor_hidden {
-            self.mark_all_outputs_dirty();
+            let old = self.cursor_pos;
+            self.mark_cursor_dirty_at(old);
+            self.mark_cursor_dirty_at(clamped);
         }
         self.cursor_pos = clamped;
         self.cursor_last_activity = Instant::now();
@@ -1142,6 +1196,7 @@ impl GefachState {
             self.focused_layer_surface = None;
         }
         self.sync_keyboard_focus();
+        self.sync_pointer_focus();
         if removed {
             self.mark_all_outputs_dirty();
             self.refresh_outputs_and_notify();
@@ -3028,10 +3083,26 @@ impl GefachState {
                 layout,
             } => self.set_layout_by_spec(layout),
             Action::If {
+                query_identifier,
+                query_title,
+                query_shaded,
+                query_maximized,
                 then_actions,
-                ..
+                else_actions,
             } => {
-                for a in then_actions {
+                let matched = self.if_query_matches(
+                    vid,
+                    query_identifier,
+                    query_title,
+                    query_shaded,
+                    query_maximized,
+                );
+                let actions = if matched {
+                    then_actions
+                } else {
+                    else_actions
+                };
+                for a in actions {
                     self.execute_action(a, vid);
                 }
             }
@@ -3248,7 +3319,49 @@ impl GefachState {
         }
     }
 
+    fn if_query_matches(
+        &self,
+        vid: Option<u64>,
+        identifier: &Option<String>,
+        title: &Option<String>,
+        shaded: &Option<bool>,
+        maximized: &Option<bool>,
+    ) -> bool {
+        if identifier.is_none() && title.is_none() && shaded.is_none() && maximized.is_none() {
+            return true;
+        }
+        let Some(id) = vid else {
+            return false;
+        };
+        let Some(view) = self.views.iter().find(|v| v.id == id) else {
+            return false;
+        };
+        if let Some(pat) = identifier {
+            if !crate::config::window_rules::glob_match(pat, &view.app_id()) {
+                return false;
+            }
+        }
+        if let Some(pat) = title {
+            if !crate::config::window_rules::glob_match(pat, &view.title()) {
+                return false;
+            }
+        }
+        if let Some(want) = shaded {
+            if view.shaded != *want {
+                return false;
+            }
+        }
+        if let Some(want) = maximized {
+            let is_max = view.maximized.is_any() || view.fullscreen;
+            if is_max != *want {
+                return false;
+            }
+        }
+        true
+    }
+
     pub fn tick_timers(&mut self) -> bool {
+        crate::protocols::feedback::idle_tick(self);
         if self.reconfigure_notify_at.is_some_and(|at| Instant::now() >= at) {
             self.reconfigure_notify_at = None;
             crate::config::session::notify_session("Reconfigured");

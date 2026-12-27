@@ -1,21 +1,32 @@
-# Gefach 1.0.0
+# Gefach 1.0.1
 
-1.0.0 is the first stable release. 0.1.0 was the near-stable cut. The 0.1 line after it is the session this tag ships. Nothing in the compositor changed past 0.1.11: this tag is that desktop, called stable. An `rc.xml` from the 0.1 releases loads the same way it did on 0.1.11.
+1.0.1 is the first update after the stable 1.0.0 tag. An `rc.xml` from 1.0.0 still loads. A compositor that is already running does not pick this up until it is replaced.
 
-Log in from ly or another display manager, or start it from a TTY. The session is a stacking desktop: frames, a panel, layouts, and both Wayland and X11 clients.
+## Session
 
-## The desktop
+Between ly and the first client buffer, the first DRM frame draws an ASCII donut. The first committed window, panel, or lock surface removes it for the rest of the session.
 
-- Wayland compositor in Rust, with its own Wayland, DRM/GBM/EGL/GLES2, and xkb path. No `libxkbcommon`, `xkb-data`, or `pixman`.
-- One `rc.xml` for environment, autostart, monitors, layouts, keybinds, and mousebinds. Menus stay in `menu.xml`. An Openbox `themerc` fills the matching Gefach colors, so a theme such as Breeze-Dark does not leave the window switcher white. The name `default` keeps the built-in colors. `<overwrite>` sets a Gefach color by name after the theme file.
-- Layouts `us`, `ru`, `de`, `ua`, `fr`, `es`, `pl`, `gb`, and `by` are built in memory. `Alt+Shift` changes layout once, on release, including between `us` and `ru`. A keybind such as `W-a` matches on every layout. The Waybar socket at `$XDG_RUNTIME_DIR/gefach-layout.sock` gets one JSON line on connect and on every change.
-- Server-side frames. `decoration=no` draws no title and tells the client, so GTK and Firefox do not draw their own. `client` leaves the frame to the client.
-- The window switcher stays up while Alt or Super is held. The classic list draws the application icon, or `fallbackAppIcon`. The thumbnail style shows the window. Order is focus history or creation order, on one monitor or all of them. `MoveToCenter` centers on a named output, the output under the pointer, or the focused output. `ResizeTo` keeps a side you leave out, and a following `MoveToCenter` uses the size the client commits.
-- Xwayland is the X window manager (`yes` by default, or `lazy`, or `no`). X11 windows are ordinary views. Focus, the clipboard, and override-redirect menus sit with the rest of the desktop.
-- Layer shell for a panel, screencopy, and the wlr portal for choosing a display to stream. The clipboard reaches the focused client. Over a window, the cursor is the one the client asked for.
-- Electron clients such as Vesktop keep painting. mpv can ask for image-description info without taking the session down. `Super+Shift+R` reloads `rc.xml` and posts a notification once the panel can draw it.
-- On Arch, `gefach-update-wizard` installs the newest GitHub release.
+Memory from closed clients is released. A surface no longer keeps its `wl_buffer` after the shared-memory pixels are copied into a texture, and the Wayland objects for layer surfaces, xdg surfaces, outputs, and icons no longer point at themselves. Screencopy and image-copy read the framebuffer into reused buffers and mark only the captured output dirty. A full-frame copy does not clear the destination first. Moving the pointer marks the cursor rectangle, not both monitors.
+
+`wl_surface.set_buffer_transform` and a `wp_viewport` source rectangle are applied when the buffer is drawn. A 90 or 270 degree buffer uses the swapped size. `<action name="If">` runs `<else>` when its `<query>` does not match the target window. An empty query still runs `<then>`. The query reads `<identifier>`, `<title>`, `<shaded>`, and `<maximized>`. Closing a layer surface returns the pointer as well as the keyboard. Idle notifications wake the loop at their deadline instead of once a second. The DRM loop no longer reads the Wayland socket a second time on every wake.
+
+`<libinput>` categories are applied when a device is added. `default` matches every device that has no category of its own. `tap`, `naturalScroll`, `accelSpeed`, `leftHanded`, `middleEmulation`, `scrollMethod`, and `accelProfile` are the fields that are read. `allowTearing` requests an asynchronous page flip for a fullscreen surface that asked for tearing. `fullscreenForced` does that for any fullscreen surface. Adaptive sync is still ignored.
+
+Protocol maps for icons, activation tokens, text-input state, and DRM timelines are keyed by the Wayland object id, so two clients cannot share one slot. Destroying an X11 window drops the serial maps for that window.
+
+The release build does not link winit. `cargo build --release --bins` is the DRM binary. `--features winit-backend` puts the nested backend back.
 
 ## Install
 
-Download `gefach-<tag>-linux-x86_64.tar.gz` from this release and run `./install.sh`, or build from the tag with `cargo build --release --bins` (add `--no-default-features` for a pure DRM/headless build without `winit-backend`). A compositor that is already running does not pick this up until it is replaced.
+Download one of these archives from the release and run `./install.sh`:
+
+- `gefach-<tag>-linux-x86_64.tar.gz` — glibc, x86_64. This is the archive `gefach-bin` on the AUR installs.
+- `gefach-<tag>-linux-x86_64-musl.tar.gz` — musl, x86_64.
+- `gefach-<tag>-linux-aarch64.tar.gz` — glibc, aarch64. This is the architecture of an IdeaPad Slim 5 on Snapdragon X1.
+- `gefach-<tag>-linux-aarch64-musl.tar.gz` — musl, the same aarch64 machine.
+
+The musl binaries are dynamically linked against musl and the usual seat, input, and EGL libraries. They are not a static executable.
+
+## Not in this release
+
+Screen capture is still shared memory. DMA-BUF capture is not advertised. The cursor is still drawn by the compositor, not by a DRM cursor plane. libinput, udev, and libseat are still the C libraries. resvg, tiny-skia, drm, gbm, and glow are still the drawing and modesetting stack. Adaptive sync is parsed and not sent to the driver.

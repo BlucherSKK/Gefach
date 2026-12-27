@@ -162,6 +162,11 @@ pub enum Action {
         layout: String,
     },
     If {
+        /// Empty query keeps the old behavior: always run `then`.
+        query_identifier: Option<String>,
+        query_title: Option<String>,
+        query_shaded: Option<bool>,
+        query_maximized: Option<bool>,
         then_actions: Vec<Action>,
         else_actions: Vec<Action>,
     },
@@ -402,6 +407,17 @@ impl Action {
                 layout: attr_or_child("layout").or_else(|| attr_or_child("to")).unwrap_or_default(),
             }),
             "if" => {
+                let query =
+                    node.children().find(|n| n.is_element() && n.tag_name().name() == "query");
+                let query_text = |name: &str| -> Option<String> {
+                    query.and_then(|q| {
+                        q.children()
+                            .find(|n| n.is_element() && n.tag_name().name() == name)
+                            .and_then(|n| n.text())
+                            .map(|t| t.trim().to_string())
+                            .filter(|t| !t.is_empty())
+                    })
+                };
                 let then_actions = node
                     .children()
                     .find(|n| n.is_element() && n.tag_name().name() == "then")
@@ -413,6 +429,10 @@ impl Action {
                     .map(parse_actions)
                     .unwrap_or_default();
                 Some(Self::If {
+                    query_identifier: query_text("identifier"),
+                    query_title: query_text("title"),
+                    query_shaded: query_text("shaded").map(|v| parse_bool(&v, false)),
+                    query_maximized: query_text("maximized").map(|v| parse_bool(&v, false)),
                     then_actions,
                     else_actions,
                 })

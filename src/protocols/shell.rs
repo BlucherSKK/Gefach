@@ -49,6 +49,7 @@ use wayland_protocols_wlr::foreign_toplevel::v1::server::{
     zwlr_foreign_toplevel_handle_v1::{self, ZwlrForeignToplevelHandleV1},
     zwlr_foreign_toplevel_manager_v1::{self, ZwlrForeignToplevelManagerV1},
 };
+use wayland_server::backend::ObjectId;
 use wayland_server::protocol::wl_buffer::WlBuffer;
 use wayland_server::protocol::wl_output::WlOutput;
 use wayland_server::protocol::wl_shm::Format as ShmFormat;
@@ -98,7 +99,7 @@ pub struct ShellState {
     foreign: Vec<ForeignClient>,
     workspaces: Vec<WsClient>,
     exports: Vec<Exported>,
-    icons: HashMap<u32, IconRecord>,
+    icons: HashMap<ObjectId, IconRecord>,
 }
 
 impl ShellState {
@@ -713,7 +714,7 @@ fn decode_icon(buffer: &WlBuffer) -> Option<(u32, u32, Vec<u8>)> {
     })?
 }
 
-fn apply_icon(state: &mut GefachState, toplevel: &XdgToplevel, icon_id: Option<u32>) {
+fn apply_icon(state: &mut GefachState, toplevel: &XdgToplevel, icon_id: Option<ObjectId>) {
     let Some(surface) = toplevel
         .data::<crate::wayland::xdg_shell::ToplevelHandle>()
         .and_then(|h| h.try_wl_surface())
@@ -771,7 +772,7 @@ impl Dispatch<XdgToplevelIconManagerV1, ()> for GefachState {
             } => {
                 let icon = data_init.init(id, ());
                 state.labwc.shell.icons.insert(
-                    icon.id().protocol_id(),
+                    icon.id(),
                     IconRecord {
                         name: None,
                         rgba: None,
@@ -783,7 +784,7 @@ impl Dispatch<XdgToplevelIconManagerV1, ()> for GefachState {
                 toplevel,
                 icon,
             } => {
-                let icon_id = icon.as_ref().map(|ic| ic.id().protocol_id());
+                let icon_id = icon.as_ref().map(|ic| ic.id());
                 apply_icon(state, &toplevel, icon_id);
             }
             _ => {}
@@ -801,7 +802,7 @@ impl Dispatch<XdgToplevelIconV1, ()> for GefachState {
         _: &DisplayHandle,
         _: &mut DataInit<'_, Self>,
     ) {
-        let id = resource.id().protocol_id();
+        let id = resource.id();
         match request {
             xdg_toplevel_icon_v1::Request::Destroy => {
                 state.labwc.shell.icons.remove(&id);
@@ -843,6 +844,15 @@ impl Dispatch<XdgToplevelIconV1, ()> for GefachState {
             }
             _ => {}
         }
+    }
+
+    fn destroyed(
+        state: &mut Self,
+        _client: wayland_server::backend::ClientId,
+        resource: &XdgToplevelIconV1,
+        _: &(),
+    ) {
+        state.labwc.shell.icons.remove(&resource.id());
     }
 }
 
