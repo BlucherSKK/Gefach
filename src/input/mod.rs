@@ -267,8 +267,11 @@ fn handle_keyboard(state: &mut GefachState, keycode: u32, key_state: KeyState, t
                 return KeyFilterResult::Intercept;
             }
 
-            // Ctrl+Alt+F1..F12 VT switch
-            if !is_release && lab_mods.contains(Modifiers::CTRL | Modifiers::ALT) {
+            // Ctrl+Alt+F1..F12 VT switch. Separate contains: `|` and `^` are the same mask.
+            if !is_release
+                && lab_mods.contains(Modifiers::CTRL)
+                && lab_mods.contains(Modifiers::ALT)
+            {
                 if let Some(vt) = vt_from_keysym(base_sym) {
                     vt_switch = Some(vt);
                     return KeyFilterResult::Intercept;

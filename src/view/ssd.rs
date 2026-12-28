@@ -267,10 +267,10 @@ pub fn hit_test_ssd(
     }
 
     // Inside titlebar region (below outer top border, above client)?
+    // Height 0 (and any negative height) is an empty y interval, so it needs no extra check.
     let local_x = pt.x - outer.loc.x as f64;
     let local_y = pt.y - outer.loc.y as f64;
-    if metrics.titlebar_height > 0
-        && local_x >= metrics.border_width as f64
+    if local_x >= metrics.border_width as f64
         && local_x < (outer.size.w - metrics.border_width) as f64
         && local_y >= metrics.border_width as f64
         && local_y < (metrics.border_width + metrics.titlebar_height) as f64

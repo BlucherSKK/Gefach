@@ -72,7 +72,8 @@ pub const DND_NONE: u32 = 0;
 pub const DND_COPY: u32 = 1;
 pub const DND_MOVE: u32 = 2;
 pub const DND_ASK: u32 = 4;
-const DND_MASK: u32 = DND_COPY | DND_MOVE | DND_ASK;
+// Sum, not `|`: the bits are disjoint, so `|` and `^` build the same mask.
+const DND_MASK: u32 = DND_COPY + DND_MOVE + DND_ASK;
 
 /// Pick the single action both sides accept. Ctrl forces copy, Shift forces move,
 /// Ctrl+Shift forces ask, when that action is in the intersection. Otherwise the
@@ -169,34 +170,59 @@ impl ActiveSelection {
         }
     }
 
-    pub(crate) fn send(&self, mime: String, fd: std::os::unix::io::OwnedFd) {
+    /// `true` when a live Wayland source or the X11 bridge accepted the transfer.
+    /// A dead object accepts nothing: `send_event` drops `InvalidId`.
+    pub(crate) fn send(&self, mime: String, fd: std::os::unix::io::OwnedFd) -> bool {
         match self {
             Self::DataSource(s, _) if s.is_alive() => {
                 s.target(Some(mime.clone()));
                 s.send(mime, fd.as_fd());
+                true
             }
-            Self::WlrSource(s, _) if s.is_alive() => s.send(mime, fd.as_fd()),
-            Self::ExtSource(s, _) if s.is_alive() => s.send(mime, fd.as_fd()),
-            Self::PrimarySource(s, _) if s.is_alive() => s.send(mime, fd.as_fd()),
+            Self::WlrSource(s, _) if s.is_alive() => {
+                s.send(mime, fd.as_fd());
+                true
+            }
+            Self::ExtSource(s, _) if s.is_alive() => {
+                s.send(mime, fd.as_fd());
+                true
+            }
+            Self::PrimarySource(s, _) if s.is_alive() => {
+                s.send(mime, fd.as_fd());
+                true
+            }
             Self::X11 {
                 bridge,
                 primary,
                 ..
-            } => bridge.transfer(*primary, mime, fd),
-            _ => {}
+            } => {
+                bridge.transfer(*primary, mime, fd);
+                true
+            }
+            _ => false,
         }
     }
 
-    fn cancel(&self) {
+    /// `true` when `cancelled` was sent to a live Wayland source. X11 has no cancel event.
+    fn cancel(&self) -> bool {
         match self {
-            Self::DataSource(s, _) if s.is_alive() => s.cancelled(),
-            Self::WlrSource(s, _) if s.is_alive() => s.cancelled(),
-            Self::ExtSource(s, _) if s.is_alive() => s.cancelled(),
-            Self::PrimarySource(s, _) if s.is_alive() => s.cancelled(),
-            Self::X11 {
-                ..
-            } => {}
-            _ => {}
+            Self::DataSource(s, _) if s.is_alive() => {
+                s.cancelled();
+                true
+            }
+            Self::WlrSource(s, _) if s.is_alive() => {
+                s.cancelled();
+                true
+            }
+            Self::ExtSource(s, _) if s.is_alive() => {
+                s.cancelled();
+                true
+            }
+            Self::PrimarySource(s, _) if s.is_alive() => {
+                s.cancelled();
+                true
+            }
+            _ => false,
         }
     }
 
@@ -2366,10 +2392,10 @@ mod tests {
         assert_eq!(sel.export_mimes(), None);
         assert_eq!(sel.mime_types(), vec!["UTF8_STRING".to_string()]);
         assert!(!sel.same_source(&sel));
-        sel.cancel(); // no-op for X11
+        assert!(!sel.cancel());
 
         let (_r, w) = make_pipe();
-        sel.send("UTF8_STRING".into(), w);
+        assert!(sel.send("UTF8_STRING".into(), w));
         match rx.try_recv().expect("expected WmCommand::Transfer") {
             WmCommand::Transfer {
                 primary,
@@ -3350,6 +3376,135 @@ mod tests {
 
         drop((sa, sb, da, db, s1, off1, s2, s3, s4));
         drop((ca, cb));
+        let _ = display.dispatch_clients(&mut state);
+    }
+
+    #[test]
+    fn refresh_action_skips_a_dropped_drag_even_if_grabbing_stays_set() {
+        let (mut display, mut state, _tmp) = make_state();
+        let mut ca =
+            TestClient::connect(&mut display, Arc::new(GefachClientState::default()), 2, b"");
+        pump(&mut display, &mut state, &mut [&mut ca]);
+
+        let sa = ca.log.compositor.as_ref().unwrap().create_surface(&ca.qh, ());
+        let src = ca.log.ddm.as_ref().unwrap().create_data_source(&ca.qh, ());
+        src.offer("text/plain".into());
+        src.set_actions(CDndAction::Copy | CDndAction::Move);
+        let da =
+            ca.log.ddm.as_ref().unwrap().get_data_device(ca.log.seat.as_ref().unwrap(), &ca.qh, ());
+        pump(&mut display, &mut state, &mut [&mut ca]);
+
+        let srv = state.data_device_state.data_devices[0].client().unwrap();
+        let origin: WlSurface =
+            srv.object_from_protocol_id(&display.handle(), sa.id().protocol_id()).unwrap();
+        let source: WlDataSource =
+            srv.object_from_protocol_id(&display.handle(), src.id().protocol_id()).unwrap();
+
+        // `dropped || !grabbing || !dest` returns here.
+        // Replacing the first `||` with `&&` keeps going and emits `action`,
+        // because `(dropped && !grabbing)` is false while grabbing is still set.
+        state.data_device_state.drag = Some(Drag {
+            source: Some(source),
+            icon: None,
+            origin,
+            local_only: false,
+            source_actions: DND_COPY | DND_MOVE,
+            dest_actions: DND_COPY | DND_MOVE,
+            dest_actions_set: true,
+            preferred: DND_MOVE,
+            chosen: DND_NONE,
+            action_sent: false,
+            focus: None,
+            grabbing: true,
+            dropped: true,
+        });
+        state.data_device_state.refresh_action(false, false);
+        pump(&mut display, &mut state, &mut [&mut ca]);
+        assert!(
+            ca.log.source_actions_ev.is_empty(),
+            "dropped drag must not send action, got {:?}",
+            ca.log.source_actions_ev
+        );
+
+        drop((sa, src, da));
+        drop(ca);
+        let _ = display.dispatch_clients(&mut state);
+    }
+
+    #[test]
+    fn selection_send_and_cancel_report_whether_the_source_is_alive() {
+        let (mut display, mut state, _tmp) = make_state();
+        let mut ca = TestClient::connect(
+            &mut display,
+            Arc::new(GefachClientState::default()),
+            2,
+            b"payload",
+        );
+        pump(&mut display, &mut state, &mut [&mut ca]);
+
+        let wl_src = ca.log.ddm.as_ref().unwrap().create_data_source(&ca.qh, ());
+        let prim_src = ca.log.prim_mgr.as_ref().unwrap().create_source(&ca.qh, ());
+        let wlr_src = ca.log.wlr_mgr.as_ref().unwrap().create_data_source(&ca.qh, ());
+        let ext_src = ca.log.ext_mgr.as_ref().unwrap().create_data_source(&ca.qh, ());
+        let _devs = (
+            ca.log.ddm.as_ref().unwrap().get_data_device(ca.log.seat.as_ref().unwrap(), &ca.qh, ()),
+            ca.log.prim_mgr.as_ref().unwrap().get_device(ca.log.seat.as_ref().unwrap(), &ca.qh, ()),
+            ca.log.wlr_mgr.as_ref().unwrap().get_data_device(
+                ca.log.seat.as_ref().unwrap(),
+                &ca.qh,
+                (),
+            ),
+            ca.log.ext_mgr.as_ref().unwrap().get_data_device(
+                ca.log.seat.as_ref().unwrap(),
+                &ca.qh,
+                (),
+            ),
+        );
+        pump(&mut display, &mut state, &mut [&mut ca]);
+
+        let srv = state.data_device_state.data_devices[0].client().unwrap();
+        let dh = display.handle();
+        let wl: WlDataSource = srv.object_from_protocol_id(&dh, wl_src.id().protocol_id()).unwrap();
+        let prim: ZwpPrimarySelectionSourceV1 =
+            srv.object_from_protocol_id(&dh, prim_src.id().protocol_id()).unwrap();
+        let wlr: ZwlrDataControlSourceV1 =
+            srv.object_from_protocol_id(&dh, wlr_src.id().protocol_id()).unwrap();
+        let ext: ExtDataControlSourceV1 =
+            srv.object_from_protocol_id(&dh, ext_src.id().protocol_id()).unwrap();
+        let mimes = || Arc::new(Mutex::new(vec!["text/plain".into()]));
+        let selections = [
+            ActiveSelection::DataSource(wl, mimes()),
+            ActiveSelection::PrimarySource(prim, mimes()),
+            ActiveSelection::WlrSource(wlr, mimes()),
+            ActiveSelection::ExtSource(ext, mimes()),
+        ];
+
+        for sel in &selections {
+            let (_r, w) = make_pipe();
+            assert!(sel.send("text/plain".into(), w));
+            assert!(sel.cancel());
+        }
+        pump(&mut display, &mut state, &mut [&mut ca]);
+        assert_eq!(ca.log.send_mimes.len(), 4);
+        assert_eq!(ca.log.cancelled_count, 4);
+
+        wl_src.destroy();
+        prim_src.destroy();
+        wlr_src.destroy();
+        ext_src.destroy();
+        pump(&mut display, &mut state, &mut [&mut ca]);
+        for sel in &selections {
+            let (_r, w) = make_pipe();
+            assert!(!sel.send("text/plain".into(), w));
+            assert!(!sel.cancel());
+        }
+        pump(&mut display, &mut state, &mut [&mut ca]);
+        assert_eq!(ca.log.send_mimes.len(), 4);
+        assert_eq!(ca.log.cancelled_count, 4);
+        assert!(ca.conn.protocol_error().is_none());
+
+        drop(_devs);
+        drop((wl_src, prim_src, wlr_src, ext_src, selections, ca));
         let _ = display.dispatch_clients(&mut state);
     }
 }
