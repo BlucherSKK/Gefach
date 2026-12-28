@@ -134,6 +134,7 @@ pub struct SurfaceState {
     pub subsurface_parent: Option<Weak<WlSurface>>,
     pub subsurface_pos: Point<i32, Logical>,
     pub fractional_scales: Vec<Weak<WpFractionalScaleV1>>,
+    pub last_preferred_scale: Option<u32>,
     /// Premultiplied opacity from `wp_alpha_modifier_v1`. 1.0 is unchanged.
     pub alpha: f32,
     /// Fullscreen client asked to present without waiting for vblank.
@@ -166,6 +167,7 @@ impl Default for SurfaceState {
             subsurface_parent: None,
             subsurface_pos: Point::new(0, 0),
             fractional_scales: Vec::new(),
+            last_preferred_scale: None,
             alpha: 1.0,
             tearing_async: false,
             shm_released: false,
@@ -235,6 +237,10 @@ impl SurfaceData {
             let scaled = (scale.max(0.1) * 120.0).round().max(1.0) as u32;
             let mut st = d.inner.lock().unwrap();
             st.fractional_scales.retain(Weak::is_alive);
+            if st.last_preferred_scale == Some(scaled) {
+                return;
+            }
+            st.last_preferred_scale = Some(scaled);
             for fs in &st.fractional_scales {
                 if let Ok(fs) = fs.upgrade() {
                     fs.preferred_scale(scaled);
@@ -865,10 +871,13 @@ impl Dispatch<WpFractionalScaleManagerV1, ()> for GefachState {
         {
             let fs = data_init.init(id, surface.clone());
             let scale = state.primary_output_index().map(|i| state.outputs[i].scale).unwrap_or(1.0);
+            let scaled = (scale.max(0.1) * 120.0).round().max(1.0) as u32;
             if let Some(sd) = SurfaceData::of(&surface) {
-                sd.inner.lock().unwrap().fractional_scales.push(fs.downgrade());
+                let mut st = sd.inner.lock().unwrap();
+                st.fractional_scales.push(fs.downgrade());
+                st.last_preferred_scale = Some(scaled);
             }
-            fs.preferred_scale((scale.max(0.1) * 120.0).round().max(1.0) as u32);
+            fs.preferred_scale(scaled);
         }
     }
 }
@@ -892,5 +901,171 @@ impl Dispatch<WpFractionalScaleV1, WlSurface> for GefachState {
                     .retain(|r| r != resource && r.is_alive());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixStream;
+    use wayland_client::protocol::{
+        wl_compositor::WlCompositor as CCompositor, wl_registry, wl_surface::WlSurface as CSurface,
+    };
+    use wayland_client::{Connection, Dispatch as ClientDispatch, Proxy, QueueHandle};
+    use wayland_protocols::wp::fractional_scale::v1::client::{
+        wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1 as CScaleMgr,
+        wp_fractional_scale_v1::{self as c_fs, WpFractionalScaleV1 as CScale},
+    };
+    use wayland_server::Display;
+
+    use crate::state::GefachClientState;
+
+    #[derive(Default)]
+    struct ScaleClient {
+        comp: Option<CCompositor>,
+        scale_mgr: Option<CScaleMgr>,
+        scales: Vec<u32>,
+    }
+
+    impl ClientDispatch<wl_registry::WlRegistry, ()> for ScaleClient {
+        fn event(
+            state: &mut Self,
+            reg: &wl_registry::WlRegistry,
+            event: wl_registry::Event,
+            _: &(),
+            _: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            if let wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } = event
+            {
+                match interface.as_str() {
+                    "wl_compositor" if state.comp.is_none() => {
+                        state.comp = Some(reg.bind(name, version.min(4), qh, ()));
+                    }
+                    "wp_fractional_scale_manager_v1" if state.scale_mgr.is_none() => {
+                        state.scale_mgr = Some(reg.bind(name, 1, qh, ()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    impl ClientDispatch<CCompositor, ()> for ScaleClient {
+        fn event(
+            _: &mut Self,
+            _: &CCompositor,
+            _: <CCompositor as Proxy>::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl ClientDispatch<CSurface, ()> for ScaleClient {
+        fn event(
+            _: &mut Self,
+            _: &CSurface,
+            _: <CSurface as Proxy>::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl ClientDispatch<CScaleMgr, ()> for ScaleClient {
+        fn event(
+            _: &mut Self,
+            _: &CScaleMgr,
+            _: <CScaleMgr as Proxy>::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl ClientDispatch<CScale, ()> for ScaleClient {
+        fn event(
+            state: &mut Self,
+            _: &CScale,
+            event: c_fs::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let c_fs::Event::PreferredScale {
+                scale,
+            } = event
+            {
+                state.scales.push(scale);
+            }
+        }
+    }
+
+    #[test]
+    fn preferred_scale_deduplicates_unchanged_and_sends_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut display: Display<GefachState> = Display::new().unwrap();
+        let mut dh = display.handle();
+        let mut state = GefachState::new(
+            dh.clone(),
+            "scale-dedup".into(),
+            None,
+            Some(tmp.path().to_path_buf()),
+            false,
+        );
+        let (server, client) = UnixStream::pair().unwrap();
+        let srv_client = dh.insert_client(server, Arc::new(GefachClientState::default())).unwrap();
+        let conn = Connection::from_socket(client).unwrap();
+        let mut eq = conn.new_event_queue::<ScaleClient>();
+        let qh = eq.handle();
+        let _reg = conn.display().get_registry(&qh, ());
+        let mut cli = ScaleClient::default();
+
+        let pump = |display: &mut Display<GefachState>,
+                    state: &mut GefachState,
+                    conn: &Connection,
+                    eq: &mut wayland_client::EventQueue<ScaleClient>,
+                    cli: &mut ScaleClient| {
+            for _ in 0..3 {
+                let _ = conn.flush();
+                display.dispatch_clients(state).unwrap();
+                let _ = display.flush_clients();
+                eq.dispatch_pending(cli).unwrap();
+                if let Some(g) = eq.prepare_read() {
+                    let _ = g.read();
+                }
+                eq.dispatch_pending(cli).unwrap();
+            }
+        };
+
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+        let c_surf = cli.comp.as_ref().unwrap().create_surface(&qh, ());
+        let c_scale = cli.scale_mgr.as_ref().unwrap().get_fractional_scale(&c_surf, &qh, ());
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+        assert_eq!(cli.scales, vec![120]);
+
+        let srv_surf: WlSurface =
+            srv_client.object_from_protocol_id(&dh, c_surf.id().protocol_id()).unwrap();
+        SurfaceData::set_preferred_scale(&srv_surf, 1.0);
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+        assert_eq!(cli.scales, vec![120]);
+
+        SurfaceData::set_preferred_scale(&srv_surf, 1.5);
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+        assert_eq!(cli.scales, vec![120, 180]);
+
+        SurfaceData::set_preferred_scale(&srv_surf, 1.5);
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+        assert_eq!(cli.scales, vec![120, 180]);
+
+        drop((c_scale, c_surf, cli, qh, eq, conn, srv_surf, srv_client, dh, state, display));
     }
 }

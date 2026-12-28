@@ -208,14 +208,10 @@ pub fn spawn_primary_client(command: &str) -> Option<Child> {
     }
 }
 
-/// Propagate session environment variables to D-Bus and the systemd user manager,
-/// then activate `gefach-session.target` and restart stale desktop portals without blocking.
-pub fn sync_activation_environment() {
-    if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none_or(|v| v.is_empty()) {
-        debug!("Skipping D-Bus/systemd environment sync: DBUS_SESSION_BUS_ADDRESS not set");
-        return;
-    }
-
+fn collect_activation_env_vars_with<F>(extra: &[EnvVarConfig], has_var: F) -> Vec<String>
+where
+    F: Fn(&str) -> bool,
+{
     const CANDIDATE_VARS: &[&str] = &[
         "WAYLAND_DISPLAY",
         "XDG_CURRENT_DESKTOP",
@@ -230,11 +226,38 @@ pub fn sync_activation_environment() {
         "GTK_THEME",
         "QT_QPA_PLATFORMTHEME",
     ];
-    let vars: Vec<&str> = CANDIDATE_VARS
-        .iter()
-        .copied()
-        .filter(|name| std::env::var_os(name).is_some_and(|v| !v.is_empty()))
-        .collect();
+    let mut vars: Vec<String> = Vec::new();
+    for &name in CANDIDATE_VARS {
+        if has_var(name) {
+            vars.push(name.to_string());
+        }
+    }
+    for entry in extra {
+        let key = entry.name.trim();
+        if !is_valid_env_key(key) || vars.iter().any(|existing| existing == key) {
+            continue;
+        }
+        if has_var(key) {
+            vars.push(key.to_string());
+        }
+    }
+    vars
+}
+
+fn collect_activation_env_vars(extra: &[EnvVarConfig]) -> Vec<String> {
+    collect_activation_env_vars_with(extra, |name| {
+        std::env::var_os(name).is_some_and(|v| !v.is_empty())
+    })
+}
+
+/// Export session and `rc.xml` `<environment>` variables to D-Bus and the systemd user manager.
+pub fn export_activation_environment(extra: &[EnvVarConfig]) {
+    if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none_or(|v| v.is_empty()) {
+        debug!("Skipping D-Bus/systemd environment sync: DBUS_SESSION_BUS_ADDRESS not set");
+        return;
+    }
+
+    let vars = collect_activation_env_vars(extra);
     if vars.is_empty() {
         return;
     }
@@ -273,6 +296,17 @@ pub fn sync_activation_environment() {
             debug!("systemctl --user import-environment failed: {err}");
         }
     }
+}
+
+/// Propagate session environment variables to D-Bus and the systemd user manager,
+/// then activate `gefach-session.target` and restart stale desktop portals without blocking.
+pub fn sync_activation_environment(extra: &[EnvVarConfig]) {
+    if std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none_or(|v| v.is_empty()) {
+        debug!("Skipping D-Bus/systemd environment sync: DBUS_SESSION_BUS_ADDRESS not set");
+        return;
+    }
+
+    export_activation_environment(extra);
 
     // Clear any prior failed state for xdg-desktop-portal-wlr, then activate the session
     // target and refresh portals asynchronously so they cannot deadlock before the loop runs.
@@ -329,5 +363,35 @@ pub fn run_shutdown(explicit_dir: Option<&Path>, merge_config: bool) {
     for path in files {
         debug!("Running shutdown: {}", path.display());
         let _ = with_cloexec(Command::new("/bin/sh")).arg(&path).stdin(Stdio::null()).status();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn env_var(name: &str) -> EnvVarConfig {
+        EnvVarConfig {
+            name: name.to_string(),
+            value: String::new(),
+            append: false,
+        }
+    }
+
+    #[test]
+    fn collect_activation_env_vars_includes_custom_dedups_and_filters() {
+        let extra = vec![
+            env_var(" MANGOHUD "),
+            env_var("GTK_THEME"),
+            env_var("MANGOHUD"),
+            env_var("BAD-KEY"),
+            env_var(""),
+            env_var("UNSET_CUSTOM"),
+            env_var("MOZ_ENABLE_WAYLAND"),
+        ];
+        let vars = collect_activation_env_vars_with(&extra, |name| {
+            matches!(name, "WAYLAND_DISPLAY" | "GTK_THEME" | "MANGOHUD" | "MOZ_ENABLE_WAYLAND")
+        });
+        assert_eq!(vars, vec!["WAYLAND_DISPLAY", "GTK_THEME", "MANGOHUD", "MOZ_ENABLE_WAYLAND"]);
     }
 }

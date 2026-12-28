@@ -132,20 +132,38 @@ impl OutputHandle {
         location: Option<Point<i32, crate::types::Logical>>,
     ) {
         let mut inner = self.inner.lock().unwrap();
+        let mut changed = false;
         if let Some(m) = mode {
-            inner.current_mode = Some(m);
+            if inner.current_mode != Some(m) {
+                inner.current_mode = Some(m);
+                changed = true;
+            }
             if !inner.modes.contains(&m) {
                 inner.modes.push(m);
+                changed = true;
             }
         }
         if let Some(t) = transform {
-            inner.transform = t;
+            if inner.transform != t {
+                inner.transform = t;
+                changed = true;
+            }
         }
         if let Some(s) = scale {
-            inner.scale = s.max(0.1);
+            let s = s.max(0.1);
+            if (inner.scale - s).abs() > f64::EPSILON {
+                inner.scale = s;
+                changed = true;
+            }
         }
         if let Some(l) = location {
-            inner.location = l;
+            if inner.location != l {
+                inner.location = l;
+                changed = true;
+            }
+        }
+        if !changed {
+            return;
         }
         let snapshot = inner.clone();
         drop(inner);
@@ -180,7 +198,7 @@ impl OutputHandle {
         (((tw as f64) / s).round().max(1.0) as i32, ((th as f64) / s).round().max(1.0) as i32)
     }
 
-    fn send_to_wl_output(inner: &OutputInner, res: &WlOutput) {
+    fn send_to_wl_output(inner: &OutputInner, res: &WlOutput, initial: bool) {
         if !res.is_alive() {
             return;
         }
@@ -207,7 +225,7 @@ impl OutputHandle {
         if res.version() >= 2 {
             res.scale(inner.scale.round().max(1.0) as i32);
         }
-        if res.version() >= 4 {
+        if initial && res.version() >= 4 {
             res.name(inner.name.clone());
             res.description(format!("{} {}", inner.make, inner.model));
         }
@@ -216,14 +234,14 @@ impl OutputHandle {
         }
     }
 
-    fn send_to_xdg_output(inner: &OutputInner, res: &ZxdgOutputV1) {
+    fn send_to_xdg_output(inner: &OutputInner, res: &ZxdgOutputV1, initial: bool) {
         if !res.is_alive() {
             return;
         }
         let (lw, lh) = Self::logical_size(inner);
         res.logical_position(inner.location.x, inner.location.y);
         res.logical_size(lw, lh);
-        if res.version() >= 2 {
+        if initial && res.version() >= 2 {
             res.name(inner.name.clone());
             res.description(format!("{} {}", inner.make, inner.model));
         }
@@ -235,12 +253,12 @@ impl OutputHandle {
     fn broadcast(inner: &OutputInner) {
         for xr in &inner.xdg_outputs {
             if let Ok(xr) = xr.upgrade() {
-                Self::send_to_xdg_output(inner, &xr);
+                Self::send_to_xdg_output(inner, &xr, false);
             }
         }
         for r in &inner.resources {
             if let Ok(r) = r.upgrade() {
-                Self::send_to_wl_output(inner, &r);
+                Self::send_to_wl_output(inner, &r, false);
             }
         }
     }
@@ -274,7 +292,7 @@ impl GlobalDispatch<WlOutput, OutputHandle> for GefachState {
         inner.resources.push(wl.downgrade());
         let snap = inner.clone();
         drop(inner);
-        OutputHandle::send_to_wl_output(&snap, &wl);
+        OutputHandle::send_to_wl_output(&snap, &wl, true);
     }
 }
 
@@ -341,7 +359,7 @@ impl Dispatch<ZxdgOutputManagerV1, ()> for GefachState {
             inner.xdg_outputs.push(xo.downgrade());
             let snap = inner.clone();
             drop(inner);
-            OutputHandle::send_to_xdg_output(&snap, &xo);
+            OutputHandle::send_to_xdg_output(&snap, &xo, true);
             if xo.version() >= 3 && output.version() >= 2 && output.is_alive() {
                 output.done();
             }
@@ -398,6 +416,13 @@ mod tests {
         xdg_out: Option<
             wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_v1::ZxdgOutputV1,
         >,
+        wl_names: usize,
+        wl_descriptions: usize,
+        wl_dones: usize,
+        wl_positions: Vec<(i32, i32)>,
+        xdg_names: usize,
+        xdg_descriptions: usize,
+        xdg_positions: Vec<(i32, i32)>,
     }
 
     impl ClientDispatch<wl_registry::WlRegistry, ()> for OutputClient {
@@ -445,10 +470,67 @@ mod tests {
     }
 
     ignore_events!(
-        wayland_client::protocol::wl_output::WlOutput,
         wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_manager_v1::ZxdgOutputManagerV1,
-        wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_v1::ZxdgOutputV1,
     );
+
+    impl ClientDispatch<wayland_client::protocol::wl_output::WlOutput, ()> for OutputClient {
+        fn event(
+            state: &mut Self,
+            _: &wayland_client::protocol::wl_output::WlOutput,
+            event: wayland_client::protocol::wl_output::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            use wayland_client::protocol::wl_output::Event;
+            match event {
+                Event::Geometry {
+                    x,
+                    y,
+                    ..
+                } => state.wl_positions.push((x, y)),
+                Event::Name {
+                    ..
+                } => state.wl_names += 1,
+                Event::Description {
+                    ..
+                } => state.wl_descriptions += 1,
+                Event::Done => state.wl_dones += 1,
+                _ => {}
+            }
+        }
+    }
+
+    impl
+        ClientDispatch<
+            wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_v1::ZxdgOutputV1,
+            (),
+        > for OutputClient
+    {
+        fn event(
+            state: &mut Self,
+            _: &wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_v1::ZxdgOutputV1,
+            event: wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_v1::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            use wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_v1::Event;
+            match event {
+                Event::LogicalPosition {
+                    x,
+                    y,
+                } => state.xdg_positions.push((x, y)),
+                Event::Name {
+                    ..
+                } => state.xdg_names += 1,
+                Event::Description {
+                    ..
+                } => state.xdg_descriptions += 1,
+                _ => {}
+            }
+        }
+    }
 
     #[test]
     fn dropping_display_with_bound_outputs_releases_output_inner() {
@@ -525,5 +607,108 @@ mod tests {
         drop(display);
 
         assert_eq!(weak_inner.strong_count(), 0);
+    }
+
+    #[test]
+    fn output_state_updates_skip_unchanged_and_never_resend_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut display: Display<GefachState> = Display::new().unwrap();
+        let mut dh = display.handle();
+        let mut state = GefachState::new(
+            dh.clone(),
+            "output-dedup".into(),
+            None,
+            Some(tmp.path().to_path_buf()),
+            false,
+        );
+        let mode = OutputModeInfo {
+            width: 800,
+            height: 600,
+            refresh_mhz: 60_000,
+            preferred: true,
+        };
+        state.outputs.push(OutputState::new(
+            &dh,
+            "TEST-1".into(),
+            "test1".into(),
+            (200, 150),
+            Subpixel::Unknown,
+            vec![mode],
+            mode,
+            Point::new(0, 0),
+            Transform::Normal,
+            1.0,
+            true,
+        ));
+
+        let (server, client) = UnixStream::pair().unwrap();
+        dh.insert_client(server, Arc::new(GefachClientState::default())).unwrap();
+        let conn = Connection::from_socket(client).unwrap();
+        let mut eq = conn.new_event_queue::<OutputClient>();
+        let qh = eq.handle();
+        let _reg = conn.display().get_registry(&qh, ());
+        let mut cli = OutputClient::default();
+
+        let pump = |display: &mut Display<GefachState>,
+                    state: &mut GefachState,
+                    conn: &Connection,
+                    eq: &mut wayland_client::EventQueue<OutputClient>,
+                    cli: &mut OutputClient| {
+            for _ in 0..4 {
+                let _ = conn.flush();
+                display.dispatch_clients(state).unwrap();
+                let _ = display.flush_clients();
+                eq.dispatch_pending(cli).unwrap();
+                if let Some(g) = eq.prepare_read() {
+                    let _ = g.read();
+                }
+                eq.dispatch_pending(cli).unwrap();
+            }
+        };
+
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+        let wl_out = cli.wl_out.clone().expect("wl_output");
+        cli.xdg_out = Some(cli.xdg_mgr.as_ref().unwrap().get_xdg_output(&wl_out, &qh, ()));
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+
+        assert_eq!(cli.wl_names, 1);
+        assert_eq!(cli.wl_descriptions, 1);
+        assert_eq!(cli.xdg_names, 1);
+        assert_eq!(cli.xdg_descriptions, 1);
+        let dones_after_bind = cli.wl_dones;
+        let wl_pos_after_bind = cli.wl_positions.len();
+        let xdg_pos_after_bind = cli.xdg_positions.len();
+
+        // Identical state update must not broadcast anything.
+        state.outputs[0].apply_state_to_wayland();
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+        assert_eq!(cli.wl_dones, dones_after_bind);
+        assert_eq!(cli.wl_positions.len(), wl_pos_after_bind);
+        assert_eq!(cli.xdg_positions.len(), xdg_pos_after_bind);
+        assert_eq!(cli.wl_names, 1);
+        assert_eq!(cli.wl_descriptions, 1);
+        assert_eq!(cli.xdg_names, 1);
+        assert_eq!(cli.xdg_descriptions, 1);
+
+        // Changing location broadcasts position + done, never name/description.
+        state.outputs[0].position = Point::new(100, 200);
+        state.outputs[0].apply_state_to_wayland();
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+        assert_eq!(cli.wl_dones, dones_after_bind + 1);
+        assert_eq!(cli.wl_positions.last().copied(), Some((100, 200)));
+        assert_eq!(cli.xdg_positions.last().copied(), Some((100, 200)));
+        assert_eq!(cli.wl_names, 1);
+        assert_eq!(cli.wl_descriptions, 1);
+        assert_eq!(cli.xdg_names, 1);
+        assert_eq!(cli.xdg_descriptions, 1);
+
+        drop(wl_out);
+        drop(cli);
+        drop(qh);
+        drop(eq);
+        drop(conn);
+        drop(dh);
+        drop(state);
+        drop(display);
     }
 }

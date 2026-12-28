@@ -608,7 +608,7 @@ fn main() -> Result<()> {
         export_session_env(&state.socket_name, ipc_path.as_deref());
         gefach::xwayland::start(state);
         if is_drm_session {
-            sync_activation_environment();
+            sync_activation_environment(&state.rc.environment);
         }
         if let Some(ref cmd) = session_cmd {
             if let Some(child) = spawn_primary_client(cmd) {

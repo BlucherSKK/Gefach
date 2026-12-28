@@ -36,8 +36,8 @@ pub use rcxml::{
     WindowSwitcherOsdStyle, WindowSwitcherOutputFilter,
 };
 pub use session::{
-    apply_environment, run_autostart_entries, run_shutdown, spawn_async, spawn_primary_client,
-    stop_systemd_session_target, sync_activation_environment,
+    apply_environment, export_activation_environment, run_autostart_entries, run_shutdown,
+    spawn_async, spawn_primary_client, stop_systemd_session_target, sync_activation_environment,
 };
 pub use window_rules::{WindowRule, glob_match};
 
