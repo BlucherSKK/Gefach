@@ -2,6 +2,8 @@
 
 1.0.3 lowers the compositor's own resident memory. GPU compositing, frame timing, input, and client behavior are unchanged. An `rc.xml` from 1.0.0, 1.0.1, or 1.0.2 still loads. A compositor that is already running does not pick this up until it is replaced.
 
+On a 1.0.2 session that had been up for several hours with ordinary clients, `gefach` RSS was about 325 MiB. About 156 MiB of that was client `wl_shm` pools still mapped in the compositor (about 87 MiB PSS: GTK, wallpaper, cursors, panels, notifications). About 46 MiB was anonymous buffers the size of a 1440p frame. Shared `libLLVM` and `libgallium` were about 79 MiB RSS and 8 MiB PSS. This release drops the idle shm mappings and those frame buffers. The shared Mesa pages stay.
+
 ## Memory
 
 Client `wl_shm` pools are no longer mapped for as long as the client keeps the pool. Gefach stores the memfd and the pool length. A buffer is mapped only while its pixels are copied into a GL texture, or while a screencopy / image-copy buffer is written, and the mapping is removed as soon as that copy returns. Reads use `PROT_READ`, so a memfd sealed with `F_SEAL_WRITE` still opens. Wallpaper, panel, notification, and cursor pools no longer stay in the compositor's page tables between frames. DMA-BUF clients never used this path.
