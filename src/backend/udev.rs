@@ -1704,6 +1704,7 @@ pub fn run_udev(
         if data.state.pending_reconfigure {
             data.state.pending_reconfigure = false;
             data.state.reconfigure();
+            crate::config::session::export_activation_environment(&data.state.rc.environment);
             for dev in &mut data.input_devices {
                 apply_libinput_config(&data.state, dev);
             }
