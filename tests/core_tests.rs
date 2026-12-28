@@ -1798,6 +1798,7 @@ fn xdg_popup_anchor_gravity_hit_test_and_click_delivery() {
         offset: (4, -2),
         anchor: Anchor::BottomRight,
         gravity: Gravity::BottomLeft,
+        constraint_adjustment: 0,
     };
     // Anchor point = (250, 130); BottomLeft gravity -> (250 - 120, 130) = (130, 130); + offset -> (134, 128).
     assert_eq!(pos.get_geometry(), Rectangle::new(Point::new(134, 128), Size::new(120, 80)));

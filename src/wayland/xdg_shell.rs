@@ -61,6 +61,8 @@ pub struct PositionerState {
     pub offset: (i32, i32),
     pub anchor: Anchor,
     pub gravity: Gravity,
+    /// Bitmask of `xdg_positioner.constraint_adjustment`. `0` leaves the popup where gravity put it.
+    pub constraint_adjustment: u32,
 }
 
 impl Default for PositionerState {
@@ -71,39 +73,193 @@ impl Default for PositionerState {
             offset: (0, 0),
             anchor: Anchor::None,
             gravity: Gravity::None,
+            constraint_adjustment: 0,
         }
     }
 }
 
 impl PositionerState {
+    /// Unconstrained popup rectangle in parent window-geometry coordinates.
     pub fn get_geometry(&self) -> Rectangle<i32, Logical> {
-        let (rx, ry, rw, rh) = self.anchor_rect;
-        let w = self.size.0.max(1);
-        let h = self.size.1.max(1);
+        self.positioned(self.anchor, self.gravity)
+    }
 
-        let ax = match self.anchor {
+    /// Keep the popup inside `bounds` (same coordinate space as [`Self::get_geometry`]).
+    ///
+    /// Adjustments run in protocol order: flip, then slide, then resize. A flip that is
+    /// still outside on that axis is discarded. `bounds` is one output's work area, so a
+    /// menu beside the seam opens back onto that monitor instead of continuing onto the next.
+    pub fn geometry_constrained(&self, bounds: Rectangle<i32, Logical>) -> Rectangle<i32, Logical> {
+        let mut anchor = self.anchor;
+        let mut gravity = self.gravity;
+        let mut rect = self.positioned(anchor, gravity);
+        let adj = self.constraint_adjustment;
+        if adj == 0 || bounds.size.w <= 0 || bounds.size.h <= 0 {
+            return rect;
+        }
+
+        if adj & FLIP_X != 0 && !fits_x(bounds, rect) {
+            let flipped = self.positioned(flip_anchor_x(anchor), flip_gravity_x(gravity));
+            if fits_x(bounds, flipped) {
+                anchor = flip_anchor_x(anchor);
+                gravity = flip_gravity_x(gravity);
+                rect = flipped;
+            }
+        }
+        if adj & FLIP_Y != 0 && !fits_y(bounds, rect) {
+            let flipped = self.positioned(flip_anchor_y(anchor), flip_gravity_y(gravity));
+            if fits_y(bounds, flipped) {
+                rect = flipped;
+            }
+        }
+
+        if adj & SLIDE_X != 0 {
+            rect.loc.x = slide_axis(rect.loc.x, rect.size.w, bounds.loc.x, bounds.right());
+        }
+        if adj & SLIDE_Y != 0 {
+            rect.loc.y = slide_axis(rect.loc.y, rect.size.h, bounds.loc.y, bounds.bottom());
+        }
+        if adj & RESIZE_X != 0 {
+            let (x, w) = resize_axis(rect.loc.x, rect.size.w, bounds.loc.x, bounds.right());
+            rect.loc.x = x;
+            rect.size.w = w;
+        }
+        if adj & RESIZE_Y != 0 {
+            let (y, h) = resize_axis(rect.loc.y, rect.size.h, bounds.loc.y, bounds.bottom());
+            rect.loc.y = y;
+            rect.size.h = h;
+        }
+        rect
+    }
+
+    fn anchor_point(&self, anchor: Anchor) -> (i32, i32) {
+        let (rx, ry, rw, rh) = self.anchor_rect;
+        let ax = match anchor {
             Anchor::Left | Anchor::TopLeft | Anchor::BottomLeft => rx,
             Anchor::Right | Anchor::TopRight | Anchor::BottomRight => rx + rw,
             _ => rx + rw / 2,
         };
-        let ay = match self.anchor {
+        let ay = match anchor {
             Anchor::Top | Anchor::TopLeft | Anchor::TopRight => ry,
             Anchor::Bottom | Anchor::BottomLeft | Anchor::BottomRight => ry + rh,
             _ => ry + rh / 2,
         };
+        (ax, ay)
+    }
 
-        let px = match self.gravity {
+    fn positioned(&self, anchor: Anchor, gravity: Gravity) -> Rectangle<i32, Logical> {
+        let w = self.size.0.max(1);
+        let h = self.size.1.max(1);
+        let (ax, ay) = self.anchor_point(anchor);
+        let px = match gravity {
             Gravity::Left | Gravity::TopLeft | Gravity::BottomLeft => ax - w,
             Gravity::Right | Gravity::TopRight | Gravity::BottomRight => ax,
             _ => ax - w / 2,
         };
-        let py = match self.gravity {
+        let py = match gravity {
             Gravity::Top | Gravity::TopLeft | Gravity::TopRight => ay - h,
             Gravity::Bottom | Gravity::BottomLeft | Gravity::BottomRight => ay,
             _ => ay - h / 2,
         };
-
         Rectangle::new(Point::new(px + self.offset.0, py + self.offset.1), Size::new(w, h))
+    }
+}
+
+const SLIDE_X: u32 = 1;
+const SLIDE_Y: u32 = 2;
+const FLIP_X: u32 = 4;
+const FLIP_Y: u32 = 8;
+const RESIZE_X: u32 = 16;
+const RESIZE_Y: u32 = 32;
+
+fn flip_anchor_x(anchor: Anchor) -> Anchor {
+    match anchor {
+        Anchor::Left => Anchor::Right,
+        Anchor::Right => Anchor::Left,
+        Anchor::TopLeft => Anchor::TopRight,
+        Anchor::TopRight => Anchor::TopLeft,
+        Anchor::BottomLeft => Anchor::BottomRight,
+        Anchor::BottomRight => Anchor::BottomLeft,
+        other => other,
+    }
+}
+
+fn flip_anchor_y(anchor: Anchor) -> Anchor {
+    match anchor {
+        Anchor::Top => Anchor::Bottom,
+        Anchor::Bottom => Anchor::Top,
+        Anchor::TopLeft => Anchor::BottomLeft,
+        Anchor::TopRight => Anchor::BottomRight,
+        Anchor::BottomLeft => Anchor::TopLeft,
+        Anchor::BottomRight => Anchor::TopRight,
+        other => other,
+    }
+}
+
+fn flip_gravity_x(gravity: Gravity) -> Gravity {
+    match gravity {
+        Gravity::Left => Gravity::Right,
+        Gravity::Right => Gravity::Left,
+        Gravity::TopLeft => Gravity::TopRight,
+        Gravity::TopRight => Gravity::TopLeft,
+        Gravity::BottomLeft => Gravity::BottomRight,
+        Gravity::BottomRight => Gravity::BottomLeft,
+        other => other,
+    }
+}
+
+fn flip_gravity_y(gravity: Gravity) -> Gravity {
+    match gravity {
+        Gravity::Top => Gravity::Bottom,
+        Gravity::Bottom => Gravity::Top,
+        Gravity::TopLeft => Gravity::BottomLeft,
+        Gravity::TopRight => Gravity::BottomRight,
+        Gravity::BottomLeft => Gravity::TopLeft,
+        Gravity::BottomRight => Gravity::TopRight,
+        other => other,
+    }
+}
+
+fn fits_x(bounds: Rectangle<i32, Logical>, rect: Rectangle<i32, Logical>) -> bool {
+    rect.loc.x >= bounds.loc.x && rect.loc.x + rect.size.w <= bounds.right()
+}
+
+fn fits_y(bounds: Rectangle<i32, Logical>, rect: Rectangle<i32, Logical>) -> bool {
+    rect.loc.y >= bounds.loc.y && rect.loc.y + rect.size.h <= bounds.bottom()
+}
+
+fn slide_axis(pos: i32, size: i32, start: i32, end: i32) -> i32 {
+    let span = end.saturating_sub(start);
+    if size >= span {
+        return start;
+    }
+    pos.clamp(start, end - size)
+}
+
+fn resize_axis(pos: i32, size: i32, start: i32, end: i32) -> (i32, i32) {
+    if end <= start {
+        return (pos, size.max(1));
+    }
+    if pos >= end || pos.saturating_add(size) <= start {
+        return (start, (end - start).max(1));
+    }
+    let x = pos.max(start);
+    let right = pos.saturating_add(size).min(end).max(x.saturating_add(1));
+    (x, right - x)
+}
+
+trait RectEdges {
+    fn right(&self) -> i32;
+    fn bottom(&self) -> i32;
+}
+
+impl RectEdges for Rectangle<i32, Logical> {
+    fn right(&self) -> i32 {
+        self.loc.x.saturating_add(self.size.w)
+    }
+
+    fn bottom(&self) -> i32 {
+        self.loc.y.saturating_add(self.size.h)
     }
 }
 
@@ -441,8 +597,57 @@ impl Dispatch<XdgPositioner, Arc<Mutex<PositionerState>>> for GefachState {
                     p.gravity = g;
                 }
             }
+            xdg_positioner::Request::SetConstraintAdjustment {
+                constraint_adjustment,
+            } => {
+                p.constraint_adjustment = constraint_adjustment.into();
+            }
             _ => {}
         }
+    }
+}
+
+impl GefachState {
+    /// Popup rectangle in the parent window-geometry space, flipped or slid so it stays
+    /// on the output that contains the anchor (the button), not the monitor past the seam.
+    fn constrain_positioner(
+        &self,
+        positioner: &PositionerState,
+        parent: Option<&WlSurface>,
+    ) -> Rectangle<i32, Logical> {
+        let Some(parent) = parent else {
+            return positioner.get_geometry();
+        };
+        let Some(origin) = self.window_geometry_origin(parent) else {
+            return positioner.get_geometry();
+        };
+        let (ax, ay) = positioner.anchor_point(positioner.anchor);
+        let global = Point::from((origin.x as f64 + ax as f64, origin.y as f64 + ay as f64));
+        let Some(idx) = self.output_index_at_point(global) else {
+            return positioner.get_geometry();
+        };
+        let work = self.outputs[idx].usable_area;
+        let work = if work.size.w > 0 && work.size.h > 0 {
+            work
+        } else {
+            self.outputs[idx].logical_geometry()
+        };
+        let local =
+            Rectangle::new(Point::new(work.loc.x - origin.x, work.loc.y - origin.y), work.size);
+        positioner.geometry_constrained(local)
+    }
+
+    /// Global top-left of a surface's window geometry. Popup coordinates are relative to this.
+    fn window_geometry_origin(&self, surface: &WlSurface) -> Option<Point<i32, Logical>> {
+        if let Some(view) = self.views.iter().find(|v| v.toplevel.same_surface(surface)) {
+            return Some(view.location);
+        }
+        let popup = self
+            .xdg_shell_state
+            .popups
+            .iter()
+            .find(|p| p.wl_surface == *surface && p.wl_surface.is_alive())?;
+        self.popup_window_origin(popup).map(|(_, origin)| origin)
     }
 }
 
@@ -506,7 +711,7 @@ impl Dispatch<XdgSurface, Arc<Mutex<XdgSurfaceData>>> for GefachState {
                     .and_then(|pd| pd.lock().unwrap().wl_surface.clone());
                 let geo = positioner
                     .data::<Arc<Mutex<PositionerState>>>()
-                    .map(|p| p.lock().unwrap().get_geometry())
+                    .map(|p| state.constrain_positioner(&p.lock().unwrap(), parent_wl.as_ref()))
                     .unwrap_or_else(|| Rectangle::new(Point::new(0, 0), Size::new(100, 100)));
                 let xp = data_init.init(id, wl.clone());
                 let ph = PopupHandle {
@@ -746,11 +951,20 @@ impl Dispatch<XdgPopup, WlSurface> for GefachState {
                 positioner,
                 token,
             } => {
+                let parent = state
+                    .xdg_shell_state
+                    .popups
+                    .iter()
+                    .find(|p| p.wl_surface == *wl)
+                    .and_then(|p| p.parent.clone());
+                let geometry = positioner
+                    .data::<Arc<Mutex<PositionerState>>>()
+                    .map(|pd| state.constrain_positioner(&pd.lock().unwrap(), parent.as_ref()));
                 if let Some(p) =
                     state.xdg_shell_state.popups.iter_mut().find(|p| p.wl_surface == *wl)
                 {
-                    if let Some(pd) = positioner.data::<Arc<Mutex<PositionerState>>>() {
-                        p.geometry = pd.lock().unwrap().get_geometry();
+                    if let Some(geometry) = geometry {
+                        p.geometry = geometry;
                     }
                     p.xdg_popup.repositioned(token);
                     p.send_configure();
@@ -1242,3 +1456,76 @@ fn attach_foreign_handle(state: &mut GefachState, list: &ExtForeignToplevelListV
 }
 
 pub fn _keep_output_import(_: &OutputHandle) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn menu_at_right_edge() -> PositionerState {
+        PositionerState {
+            size: (300, 400),
+            anchor_rect: (1800, 40, 40, 30),
+            offset: (0, 0),
+            anchor: Anchor::BottomLeft,
+            gravity: Gravity::BottomRight,
+            constraint_adjustment: FLIP_X | FLIP_Y | SLIDE_X | SLIDE_Y | RESIZE_X | RESIZE_Y,
+        }
+    }
+
+    #[test]
+    fn extension_menu_beside_the_seam_flips_back_onto_the_monitor() {
+        let monitor = Rectangle::new(Point::new(0, 0), Size::new(1920, 1080));
+        let pos = menu_at_right_edge();
+        let raw = pos.get_geometry();
+        assert_eq!(raw.loc, Point::new(1800, 70));
+        assert!(raw.loc.x + raw.size.w > monitor.right());
+
+        let placed = pos.geometry_constrained(monitor);
+        assert_eq!(placed, Rectangle::new(Point::new(1540, 70), Size::new(300, 400)));
+        assert!(placed.right() <= monitor.right());
+        assert!(placed.loc.x >= monitor.loc.x);
+    }
+
+    #[test]
+    fn menu_past_the_bottom_edge_flips_up() {
+        let monitor = Rectangle::new(Point::new(0, 0), Size::new(1920, 1080));
+        let pos = PositionerState {
+            size: (200, 300),
+            anchor_rect: (100, 1000, 40, 30),
+            offset: (0, 0),
+            anchor: Anchor::BottomLeft,
+            gravity: Gravity::BottomRight,
+            constraint_adjustment: FLIP_Y,
+        };
+        let placed = pos.geometry_constrained(monitor);
+        assert_eq!(placed.loc, Point::new(100, 1000 - 300));
+        assert!(placed.bottom() <= monitor.bottom());
+    }
+
+    #[test]
+    fn slide_keeps_a_menu_inside_when_flip_is_not_requested() {
+        // Same button, but the client asked only to slide. The menu still starts at
+        // x=1800 and runs to 2100, so slide pulls its right edge back to 1920.
+        let monitor = Rectangle::new(Point::new(0, 0), Size::new(1920, 1080));
+        let pos = PositionerState {
+            size: (300, 80),
+            anchor_rect: (1800, 40, 20, 20),
+            offset: (0, 0),
+            anchor: Anchor::BottomLeft,
+            gravity: Gravity::BottomRight,
+            constraint_adjustment: SLIDE_X,
+        };
+        let placed = pos.geometry_constrained(monitor);
+        assert_eq!(placed.loc, Point::new(1620, 60));
+        assert_eq!(placed.size, Size::new(300, 80));
+        assert_eq!(placed.right(), monitor.right());
+    }
+
+    #[test]
+    fn zero_adjustment_leaves_the_popup_across_the_seam() {
+        let mut pos = menu_at_right_edge();
+        pos.constraint_adjustment = 0;
+        let monitor = Rectangle::new(Point::new(0, 0), Size::new(1920, 1080));
+        assert_eq!(pos.geometry_constrained(monitor), pos.get_geometry());
+    }
+}
