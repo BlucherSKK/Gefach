@@ -979,8 +979,11 @@ impl RcXml {
         if !explicit_names.is_empty() {
             self.workspace_names = explicit_names;
         } else if let Some(count) = number {
+            // `number` is a single integer, so a fuzzed or typo'd value can ask
+            // for 2^64 names. `collect` then panics on capacity overflow.
+            let count = count.clamp(1, MAX_WORKSPACES);
             self.workspace_names =
-                (1..=count.max(1)).map(|i| format!("{} {}", self.workspace_prefix, i)).collect();
+                (1..=count).map(|i| format!("{} {}", self.workspace_prefix, i)).collect();
         }
     }
 
@@ -1467,6 +1470,9 @@ impl RcXml {
     }
 }
 
+/// Generated workspace names. Explicit `<name>` lists are not capped.
+const MAX_WORKSPACES: usize = 256;
+
 fn parse_osd_font_size(raw: &str) -> Option<f32> {
     let size: f32 = raw.trim().parse().ok()?;
     (size >= 6.0).then_some(size)
@@ -1510,4 +1516,65 @@ pub fn parse_actions(parent: Node) -> Vec<Action> {
         }
     }
     actions
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn merge(xml: &str) -> RcXml {
+        let mut rc = RcXml::default();
+        rc.merge_xml(xml).expect("xml");
+        rc
+    }
+
+    #[test]
+    fn desktop_number_is_capped_and_small_counts_stay() {
+        let rc = merge(r#"<openbox_config><desktops number="3"/></openbox_config>"#);
+        assert_eq!(rc.workspace_names, vec!["Workspace 1", "Workspace 2", "Workspace 3"]);
+
+        let rc = merge(r#"<openbox_config><desktops number="0"/></openbox_config>"#);
+        assert_eq!(rc.workspace_names.len(), 1);
+
+        let rc =
+            merge(r#"<openbox_config><desktops number="18446744073709551615"/></openbox_config>"#);
+        assert_eq!(rc.workspace_names.len(), MAX_WORKSPACES);
+        assert_eq!(rc.workspace_names[0], "Workspace 1");
+        assert_eq!(rc.workspace_names.last().map(String::as_str), Some("Workspace 256"));
+
+        let rc = merge(
+            r#"<openbox_config><desktops><number>9999999999999999999</number></desktops></openbox_config>"#,
+        );
+        assert_eq!(rc.workspace_names.len(), MAX_WORKSPACES);
+
+        let rc = merge(
+            r#"<openbox_config><desktops number="999999"><names><name>Only</name></names></desktops></openbox_config>"#,
+        );
+        assert_eq!(rc.workspace_names, vec!["Only".to_string()]);
+    }
+
+    #[test]
+    fn deep_config_and_huge_theme_numbers_do_not_panic() {
+        let nested_if = format!(
+            "<openbox_config><keyboard><keybind key=\"A\">{open}<action name=\"Close\"/>{close}</keybind></keyboard></openbox_config>",
+            open = "<action name=\"if\"><then>".repeat(80),
+            close = "</then></action>".repeat(80),
+        );
+        let mut rc = RcXml::default();
+        rc.merge_xml(&nested_if).expect("nested if");
+
+        let nested_menu = format!(
+            "<openbox_menu>{open}{close}</openbox_menu>",
+            open = "<menu id=\"a\" label=\"a\">".repeat(150),
+            close = "</menu>".repeat(150),
+        );
+        let mut menu = crate::menu::MenuConfig::default();
+        menu.merge_xml(&nested_menu).expect("nested menu");
+
+        let mut theme = crate::theme::Theme::default();
+        theme.apply_str(
+            "window.titlebar.padding.height: 2147483647\nwindow.button.height: 2147483647\n",
+        );
+        assert!(theme.titlebar_height >= 18);
+    }
 }

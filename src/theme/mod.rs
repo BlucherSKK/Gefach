@@ -229,8 +229,7 @@ impl Theme {
         let mut theme = Self::default();
         // `<name>default</name>` keeps the built-in values. The user styles them with `<overwrite>`.
         if theme_name.is_some_and(|name| name.trim().eq_ignore_ascii_case("default")) {
-            theme.titlebar_height =
-                (theme.window_button_height + 2 * theme.titlebar_padding_height).max(18);
+            theme.refresh_titlebar_height();
             return theme;
         }
 
@@ -266,8 +265,7 @@ impl Theme {
             }
         }
 
-        theme.titlebar_height =
-            (theme.window_button_height + 2 * theme.titlebar_padding_height).max(18);
+        theme.refresh_titlebar_height();
         theme
     }
 
@@ -284,8 +282,7 @@ impl Theme {
             let v = val.trim();
             self.apply_line(&k, v);
         }
-        self.titlebar_height =
-            (self.window_button_height + 2 * self.titlebar_padding_height).max(18);
+        self.refresh_titlebar_height();
         self.finish_osd();
     }
 
@@ -306,9 +303,13 @@ impl Theme {
                 self.set_keys.insert(k);
             }
         }
-        self.titlebar_height =
-            (self.window_button_height + 2 * self.titlebar_padding_height).max(18);
+        self.refresh_titlebar_height();
         self.finish_osd();
+    }
+
+    fn refresh_titlebar_height(&mut self) {
+        let pad = self.titlebar_padding_height.saturating_mul(2);
+        self.titlebar_height = self.window_button_height.saturating_add(pad).max(18);
     }
 
     fn apply_line(&mut self, k: &str, v: &str) {
