@@ -926,3 +926,1275 @@ fn find_matching_mousebinds(
     }
     None
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::actions::Action;
+    use crate::config::keybind::{Keybind, KeysymSpec};
+    use crate::config::mousebind::MouseBind;
+    use crate::menu::{MenuDef, OpenMenu};
+    use crate::output::{OutputModeInfo, OutputState};
+    use crate::types::{Rectangle, Size, Subpixel, Transform};
+    use crate::view::View;
+    use crate::wayland::xdg_shell::ToplevelHandle;
+    use std::time::Duration;
+    use wayland_server::Display;
+
+    const KEY_ESC: u32 = 1;
+    const KEY_TAB: u32 = 15;
+    const KEY_ENTER: u32 = 28;
+    const KEY_LEFTCTRL: u32 = 29;
+    const KEY_A: u32 = 30;
+    const KEY_LEFTSHIFT: u32 = 42;
+    const KEY_LEFTALT: u32 = 56;
+    const KEY_F2: u32 = 60;
+    const KEY_KPENTER: u32 = 96;
+    const KEY_UP: u32 = 103;
+    const KEY_LEFT: u32 = 105;
+    const KEY_RIGHT: u32 = 106;
+    const KEY_DOWN: u32 = 108;
+    const KEY_LEFTMETA: u32 = 125;
+
+    const BTN_LEFT: u32 = 0x110;
+    const BTN_RIGHT: u32 = 0x111;
+
+    fn make_input_state() -> (Display<GefachState>, GefachState, tempfile::TempDir) {
+        let tmp = tempfile::tempdir().unwrap();
+        let display: Display<GefachState> = Display::new().unwrap();
+        let dh = display.handle();
+        let mut state = GefachState::new(
+            dh.clone(),
+            "test-input".to_string(),
+            None,
+            Some(tmp.path().to_path_buf()),
+            false,
+        );
+        let mode = OutputModeInfo {
+            width: 800,
+            height: 600,
+            refresh_mhz: 60_000,
+            preferred: true,
+        };
+        let out = OutputState::new(
+            &dh,
+            "HEADLESS-1".to_string(),
+            "Test Output".to_string(),
+            (300, 200),
+            Subpixel::None,
+            vec![mode],
+            mode,
+            Point::from((100, 50)),
+            Transform::Normal,
+            1.0,
+            true,
+        );
+        state.outputs.push(out);
+        state.cursor_pos = Point::from((200.0, 200.0));
+        state.rc.workspace_names = vec!["1".into(), "2".into(), "3".into(), "4".into()];
+        state.workspaces = crate::workspace::WorkspaceManager::new(&state.rc);
+        (display, state, tmp)
+    }
+
+    fn add_test_view(state: &mut GefachState, rect: Rectangle<i32, Logical>, ssd: bool) -> u64 {
+        let tl = ToplevelHandle::default();
+        {
+            let mut inner = tl.inner.lock().unwrap();
+            inner.app_id = "test-app".to_string();
+            inner.title = "Test Window".to_string();
+            inner.geometry = Some(Rectangle::from_size(rect.size));
+        }
+        let id = state.next_view_id;
+        state.next_view_id += 1;
+        let mut view = View::new(id, tl, 0, ssd);
+        view.location = rect.loc;
+        view.placed = true;
+        state.views.push(view);
+        id
+    }
+
+    fn press_key(state: &mut GefachState, keycode: u32, time_msec: u32) {
+        handle_input_event(
+            state,
+            InputEvent::Keyboard {
+                keycode,
+                state: KeyState::Pressed,
+                time_msec,
+            },
+        );
+    }
+
+    fn release_key(state: &mut GefachState, keycode: u32, time_msec: u32) {
+        handle_input_event(
+            state,
+            InputEvent::Keyboard {
+                keycode,
+                state: KeyState::Released,
+                time_msec,
+            },
+        );
+    }
+
+    fn make_keybind(
+        combo: &str,
+        on_release: bool,
+        allow_when_locked: bool,
+        actions: Vec<Action>,
+    ) -> Keybind {
+        let trigger = Keybind::parse_trigger(combo).expect("valid trigger");
+        let (modifiers, keysym) = match trigger {
+            KeybindTrigger::Keysym {
+                modifiers,
+                keysym,
+            } => (modifiers, keysym),
+            KeybindTrigger::ModifierChord(mods) => (
+                mods,
+                KeysymSpec {
+                    raw: 0,
+                },
+            ),
+        };
+        Keybind {
+            raw_spec: combo.to_string(),
+            trigger,
+            modifiers,
+            keysym,
+            on_release,
+            allow_when_locked,
+            actions,
+        }
+    }
+
+    fn title_center(state: &GefachState, vid: u64) -> Point<f64, Logical> {
+        let v = state.views.iter().find(|v| v.id == vid).unwrap();
+        let m = v.ssd_metrics(&state.theme, &state.rc);
+        let c = v.client_geometry();
+        Point::from((
+            c.loc.x as f64 + c.size.w as f64 / 2.0,
+            c.loc.y as f64 - m.titlebar_height as f64 / 2.0,
+        ))
+    }
+
+    #[test]
+    fn pure_helpers_evdev_vt_chord_and_mousebind_matching() {
+        assert_eq!(evdev_modifier_bit(42), Some(Modifiers::SHIFT));
+        assert_eq!(evdev_modifier_bit(54), Some(Modifiers::SHIFT));
+        assert_eq!(evdev_modifier_bit(29), Some(Modifiers::CTRL));
+        assert_eq!(evdev_modifier_bit(97), Some(Modifiers::CTRL));
+        assert_eq!(evdev_modifier_bit(56), Some(Modifiers::ALT));
+        assert_eq!(evdev_modifier_bit(100), Some(Modifiers::ALT));
+        assert_eq!(evdev_modifier_bit(125), Some(Modifiers::SUPER));
+        assert_eq!(evdev_modifier_bit(126), Some(Modifiers::SUPER));
+        assert_eq!(evdev_modifier_bit(30), None);
+
+        assert_eq!(vt_from_keysym(Keysym::new(keysyms::KEY_F1)), Some(1));
+        assert_eq!(vt_from_keysym(Keysym::new(keysyms::KEY_F2)), Some(2));
+        assert_eq!(vt_from_keysym(Keysym::new(keysyms::KEY_F12)), Some(12));
+        assert_eq!(vt_from_keysym(Keysym::new(keysyms::KEY_XF86Switch_VT_1)), Some(1));
+        assert_eq!(vt_from_keysym(Keysym::new(keysyms::KEY_XF86Switch_VT_3)), Some(3));
+        assert_eq!(vt_from_keysym(Keysym::new(keysyms::KEY_XF86Switch_VT_12)), Some(12));
+        assert_eq!(vt_from_keysym(Keysym::new(keysyms::KEY_a)), None);
+        assert_eq!(vt_from_keysym(Keysym::new(keysyms::KEY_F1 - 1)), None);
+        assert_eq!(vt_from_keysym(Keysym::new(keysyms::KEY_F12 + 1)), None);
+
+        // ModifierChordState::on_key_press
+        let mut chord = ModifierChordState::default();
+        chord.on_key_press(Some(Modifiers::ALT), Modifiers::empty());
+        assert_eq!(chord.peak, Modifiers::ALT);
+        assert!(!chord.dirty);
+        chord.on_key_press(Some(Modifiers::SHIFT), Modifiers::ALT);
+        assert_eq!(chord.peak, Modifiers::ALT | Modifiers::SHIFT);
+        chord.on_key_press(None, Modifiers::empty());
+        assert!(chord.dirty);
+
+        // Non-mod press with empty peak but non-empty norm_mods marks dirty
+        let mut chord2 = ModifierChordState::default();
+        chord2.on_key_press(None, Modifiers::CTRL);
+        assert!(chord2.dirty);
+
+        // Non-mod press with both empty leaves dirty false
+        let mut chord3 = ModifierChordState::default();
+        chord3.on_key_press(None, Modifiers::empty());
+        assert!(!chord3.dirty);
+
+        // AxisSource::to_wl
+        assert_eq!(AxisSource::Wheel.to_wl(), WlAxisSource::Wheel);
+        assert_eq!(AxisSource::Finger.to_wl(), WlAxisSource::Finger);
+        assert_eq!(AxisSource::Continuous.to_wl(), WlAxisSource::Continuous);
+        assert_eq!(AxisSource::WheelTilt.to_wl(), WlAxisSource::WheelTilt);
+
+        // find_matching_mousebinds: exact beats broad even if broad is earlier
+        let (_disp, mut state, _tmp) = make_input_state();
+        state.rc.mousebinds = vec![
+            MouseBind {
+                context: MouseContext::Frame,
+                modifiers: Modifiers::ALT,
+                button: MouseButton::Left,
+                action: MouseAction::Press,
+                actions: vec![Action::Iconify],
+            },
+            MouseBind {
+                context: MouseContext::Title,
+                modifiers: Modifiers::META,
+                button: MouseButton::Left,
+                action: MouseAction::Press,
+                actions: vec![Action::Close],
+            },
+        ];
+        let hit_title = find_matching_mousebinds(
+            &state,
+            MouseContext::Title,
+            MouseButton::Left,
+            Modifiers::ALT,
+            MouseAction::Press,
+        )
+        .unwrap();
+        assert_eq!(hit_title.context, MouseContext::Title);
+
+        let hit_broad = find_matching_mousebinds(
+            &state,
+            MouseContext::Client,
+            MouseButton::Left,
+            Modifiers::ALT,
+            MouseAction::Press,
+        )
+        .unwrap();
+        assert_eq!(hit_broad.context, MouseContext::Frame);
+
+        assert!(
+            find_matching_mousebinds(
+                &state,
+                MouseContext::Title,
+                MouseButton::Right,
+                Modifiers::ALT,
+                MouseAction::Press,
+            )
+            .is_none()
+        );
+        assert!(
+            find_matching_mousebinds(
+                &state,
+                MouseContext::Title,
+                MouseButton::Left,
+                Modifiers::CTRL,
+                MouseAction::Press,
+            )
+            .is_none()
+        );
+        assert!(
+            find_matching_mousebinds(
+                &state,
+                MouseContext::Title,
+                MouseButton::Left,
+                Modifiers::ALT,
+                MouseAction::Release,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn pointer_motion_absolute_and_drag_threshold() {
+        let (_disp, mut state, _tmp) = make_input_state();
+        state.rc.mousebinds = vec![MouseBind {
+            context: MouseContext::Title,
+            modifiers: Modifiers::empty(),
+            button: MouseButton::Left,
+            action: MouseAction::Drag,
+            actions: vec![Action::Move],
+        }];
+        let vid = add_test_view(
+            &mut state,
+            Rectangle::new(Point::from((200, 200)), Size::from((300, 200))),
+            true,
+        );
+
+        // Relative motion
+        handle_input_event(
+            &mut state,
+            InputEvent::PointerMotion {
+                dx: 15.0,
+                dy: 25.0,
+                time_msec: 1,
+            },
+        );
+        assert_eq!(state.cursor_pos, Point::from((215.0, 225.0)));
+
+        // Absolute motion with non-zero output origin (100, 50, 800, 600)
+        handle_input_event(
+            &mut state,
+            InputEvent::PointerMotionAbsolute {
+                norm_x: 0.25,
+                norm_y: 0.5,
+                time_msec: 2,
+            },
+        );
+        assert_eq!(state.cursor_pos, Point::from((300.0, 350.0)));
+
+        // Drag threshold tests in all 4 directions
+        for (dx, dy) in [(4.0, 0.0), (-4.0, 0.0), (0.0, 4.0), (0.0, -4.0)] {
+            let press_pos = title_center(&state, vid);
+            state.cursor_pos = press_pos;
+            state.interactive_move = None;
+            state.pending_press = None;
+            handle_input_event(
+                &mut state,
+                InputEvent::PointerButton {
+                    button_code: BTN_LEFT,
+                    state: ButtonState::Pressed,
+                    time_msec: 10,
+                },
+            );
+            assert!(state.pending_press.is_some());
+
+            // Below threshold: 3^2 + 2^2 = 13 < 16
+            handle_input_event(
+                &mut state,
+                InputEvent::PointerMotion {
+                    dx: 3.0,
+                    dy: 2.0,
+                    time_msec: 11,
+                },
+            );
+            assert!(state.interactive_move.is_none());
+            assert!(!state.pending_press.as_ref().unwrap().drag_started);
+
+            // Reset to press_pos then cross exact threshold 16.0
+            state.cursor_pos = press_pos;
+            handle_input_event(
+                &mut state,
+                InputEvent::PointerMotion {
+                    dx,
+                    dy,
+                    time_msec: 12,
+                },
+            );
+            let mv = state.interactive_move.as_ref().expect("drag should start at dist^2 == 16");
+            assert_eq!(mv.start_cursor, press_pos);
+
+            // Further motion while interactive_move is active updates view position
+            let loc_before = state.views.iter().find(|v| v.id == vid).unwrap().location;
+            handle_input_event(
+                &mut state,
+                InputEvent::PointerMotion {
+                    dx: 20.0,
+                    dy: 10.0,
+                    time_msec: 13,
+                },
+            );
+            let loc_after = state.views.iter().find(|v| v.id == vid).unwrap().location;
+            assert_ne!(loc_before, loc_after);
+
+            handle_input_event(
+                &mut state,
+                InputEvent::PointerButton {
+                    button_code: BTN_LEFT,
+                    state: ButtonState::Released,
+                    time_msec: 14,
+                },
+            );
+            assert!(state.interactive_move.is_none());
+            // Restore view location for next direction
+            state.views.iter_mut().find(|v| v.id == vid).unwrap().location =
+                Point::from((200, 200));
+        }
+
+        // Open menu hover resets cursor_from_client and cursor_icon
+        let menu_def = MenuDef {
+            id: "test-menu".into(),
+            label: None,
+            items: vec![
+                MenuItem::Action {
+                    label: "First".into(),
+                    actions: vec![Action::Exit],
+                    target_view_id: None,
+                },
+                MenuItem::Action {
+                    label: "Second".into(),
+                    actions: vec![Action::Exit],
+                    target_view_id: None,
+                },
+            ],
+        };
+        let bounds = Rectangle::new(Point::from((100, 50)), Size::from((800, 600)));
+        let font_sz = state.rc.font_menu_item.size + 2.0;
+        let menu = OpenMenu::open(
+            &menu_def,
+            Point::from((150, 100)),
+            bounds,
+            None,
+            &state.theme,
+            &state.font,
+            font_sz,
+        );
+        let hover_target: Point<f64, Logical> =
+            Point::from((menu.position.x as f64 + 10.0, menu.position.y as f64 + 10.0));
+        state.open_menu = Some(menu);
+        state.cursor_from_client = true;
+        state.cursor_icon = CursorIcon::Text;
+        state.cursor_pos = Point::from((150.0, 100.0));
+        handle_input_event(
+            &mut state,
+            InputEvent::PointerMotion {
+                dx: hover_target.x - 150.0,
+                dy: hover_target.y - 100.0,
+                time_msec: 20,
+            },
+        );
+        assert!(!state.cursor_from_client);
+        assert_eq!(state.cursor_icon, CursorIcon::Default);
+        assert_eq!(state.open_menu.as_ref().unwrap().selected, Some(0));
+    }
+
+    #[test]
+    fn keyboard_vt_switcher_menu_lock_inhibit_and_on_release() {
+        let (_disp, mut state, _tmp) = make_input_state();
+        let v1 = add_test_view(
+            &mut state,
+            Rectangle::new(Point::from((120, 100)), Size::from((200, 150))),
+            true,
+        );
+        let v2 = add_test_view(
+            &mut state,
+            Rectangle::new(Point::from((340, 100)), Size::from((200, 150))),
+            true,
+        );
+        let v3 = add_test_view(
+            &mut state,
+            Rectangle::new(Point::from((560, 100)), Size::from((200, 150))),
+            true,
+        );
+        state.focus_view(Some(v1));
+
+        // 1. VT switching: Ctrl+Alt+F2 triggers; Ctrl+F2 / Alt+F2 / release do not
+        press_key(&mut state, KEY_LEFTCTRL, 1);
+        press_key(&mut state, KEY_F2, 2);
+        assert_eq!(state.pending_vt_switch, None);
+        release_key(&mut state, KEY_F2, 3);
+        release_key(&mut state, KEY_LEFTCTRL, 4);
+
+        press_key(&mut state, KEY_LEFTALT, 5);
+        press_key(&mut state, KEY_F2, 6);
+        assert_eq!(state.pending_vt_switch, None);
+        release_key(&mut state, KEY_F2, 7);
+        release_key(&mut state, KEY_LEFTALT, 8);
+
+        press_key(&mut state, KEY_LEFTCTRL, 9);
+        press_key(&mut state, KEY_LEFTALT, 10);
+        press_key(&mut state, KEY_F2, 11);
+        assert_eq!(state.pending_vt_switch, Some(2));
+        state.pending_vt_switch = None;
+        release_key(&mut state, KEY_F2, 12);
+        assert_eq!(state.pending_vt_switch, None);
+        release_key(&mut state, KEY_LEFTALT, 13);
+        release_key(&mut state, KEY_LEFTCTRL, 14);
+
+        // 2. Window switcher navigation, Shift+Tab backward, Escape cancel, Enter/KP_Enter & Alt release commit
+        state.rc.keybinds = vec![make_keybind("A-Tab", false, false, vec![Action::NextWindow])];
+        press_key(&mut state, KEY_LEFTALT, 20);
+        press_key(&mut state, KEY_TAB, 21);
+        release_key(&mut state, KEY_TAB, 22);
+        assert!(state.cycle.is_some());
+        let start_sel = state.cycle.as_ref().unwrap().selected;
+
+        press_key(&mut state, KEY_DOWN, 23);
+        release_key(&mut state, KEY_DOWN, 24);
+        assert_eq!(state.cycle.as_ref().unwrap().selected, (start_sel + 1) % 3);
+
+        press_key(&mut state, KEY_RIGHT, 25);
+        release_key(&mut state, KEY_RIGHT, 26);
+        assert_eq!(state.cycle.as_ref().unwrap().selected, (start_sel + 2) % 3);
+
+        press_key(&mut state, KEY_UP, 27);
+        release_key(&mut state, KEY_UP, 28);
+        assert_eq!(state.cycle.as_ref().unwrap().selected, (start_sel + 1) % 3);
+
+        press_key(&mut state, KEY_LEFT, 29);
+        release_key(&mut state, KEY_LEFT, 30);
+        assert_eq!(state.cycle.as_ref().unwrap().selected, start_sel);
+
+        // Shift+Tab steps backward
+        press_key(&mut state, KEY_LEFTSHIFT, 31);
+        press_key(&mut state, KEY_TAB, 32);
+        release_key(&mut state, KEY_TAB, 33);
+        release_key(&mut state, KEY_LEFTSHIFT, 34);
+        assert_eq!(state.cycle.as_ref().unwrap().selected, (start_sel + 2) % 3);
+
+        // Escape cancels switcher and restores focus to v1
+        press_key(&mut state, KEY_ESC, 35);
+        release_key(&mut state, KEY_ESC, 36);
+        assert!(state.cycle.is_none());
+        assert_eq!(state.active_view_id, Some(v1));
+        release_key(&mut state, KEY_LEFTALT, 37);
+
+        // Return commits switcher
+        press_key(&mut state, KEY_LEFTALT, 40);
+        press_key(&mut state, KEY_TAB, 41);
+        release_key(&mut state, KEY_TAB, 42);
+        let target_return =
+            state.cycle.as_ref().unwrap().entries[state.cycle.as_ref().unwrap().selected].view_id;
+        press_key(&mut state, KEY_ENTER, 43);
+        release_key(&mut state, KEY_ENTER, 44);
+        assert!(state.cycle.is_none());
+        assert_eq!(state.active_view_id, Some(target_return));
+        release_key(&mut state, KEY_LEFTALT, 45);
+
+        // KP_Enter commits switcher
+        press_key(&mut state, KEY_LEFTALT, 50);
+        press_key(&mut state, KEY_TAB, 51);
+        release_key(&mut state, KEY_TAB, 52);
+        let target_kp =
+            state.cycle.as_ref().unwrap().entries[state.cycle.as_ref().unwrap().selected].view_id;
+        press_key(&mut state, KEY_KPENTER, 53);
+        release_key(&mut state, KEY_KPENTER, 54);
+        assert!(state.cycle.is_none());
+        assert_eq!(state.active_view_id, Some(target_kp));
+        release_key(&mut state, KEY_LEFTALT, 55);
+
+        // Releasing opening modifier Alt commits switcher
+        press_key(&mut state, KEY_LEFTALT, 60);
+        press_key(&mut state, KEY_TAB, 61);
+        release_key(&mut state, KEY_TAB, 62);
+        let target_rel =
+            state.cycle.as_ref().unwrap().entries[state.cycle.as_ref().unwrap().selected].view_id;
+        release_key(&mut state, KEY_LEFTALT, 63);
+        assert!(state.cycle.is_none());
+        assert_eq!(state.active_view_id, Some(target_rel));
+        let _ = (v2, v3);
+
+        // 3. Open menu keyboard nav: Down/Up skip separator, Return activates Action & Submenu, Escape closes on press only
+        let sub_def = MenuDef {
+            id: "sub".into(),
+            label: Some("Sub".into()),
+            items: vec![MenuItem::Action {
+                label: "SubItem".into(),
+                actions: vec![Action::GoToDesktop {
+                    to: "4".into(),
+                    wrap: false,
+                }],
+                target_view_id: None,
+            }],
+        };
+        let main_def = MenuDef {
+            id: "main".into(),
+            label: None,
+            items: vec![
+                MenuItem::Action {
+                    label: "WS2".into(),
+                    actions: vec![Action::GoToDesktop {
+                        to: "2".into(),
+                        wrap: false,
+                    }],
+                    target_view_id: None,
+                },
+                MenuItem::Separator {
+                    label: None,
+                },
+                MenuItem::Submenu {
+                    id: "sub".into(),
+                    label: "More".into(),
+                },
+                MenuItem::Action {
+                    label: "WS3".into(),
+                    actions: vec![Action::GoToDesktop {
+                        to: "3".into(),
+                        wrap: false,
+                    }],
+                    target_view_id: None,
+                },
+            ],
+        };
+        state.menu_config.menus.insert("sub".into(), sub_def);
+        state.menu_config.menus.insert("main".into(), main_def);
+        state.open_menu_by_id("main", false, None);
+        assert_eq!(state.open_menu.as_ref().unwrap().selected, None);
+
+        press_key(&mut state, KEY_DOWN, 70);
+        release_key(&mut state, KEY_DOWN, 71);
+        assert_eq!(state.open_menu.as_ref().unwrap().selected, Some(0));
+
+        // Down skips Separator (index 1) -> lands on Submenu (index 2)
+        press_key(&mut state, KEY_DOWN, 72);
+        release_key(&mut state, KEY_DOWN, 73);
+        assert_eq!(state.open_menu.as_ref().unwrap().selected, Some(2));
+
+        // Up skips Separator -> back to index 0
+        press_key(&mut state, KEY_UP, 74);
+        release_key(&mut state, KEY_UP, 75);
+        assert_eq!(state.open_menu.as_ref().unwrap().selected, Some(0));
+
+        // Return executes Action and closes menu
+        press_key(&mut state, KEY_ENTER, 76);
+        release_key(&mut state, KEY_ENTER, 77);
+        assert!(state.open_menu.is_none());
+        assert_eq!(state.workspaces.current, 1);
+
+        // Return on Submenu opens "sub"
+        state.open_menu_by_id("main", false, None);
+        press_key(&mut state, KEY_DOWN, 78);
+        release_key(&mut state, KEY_DOWN, 79);
+        press_key(&mut state, KEY_DOWN, 80);
+        release_key(&mut state, KEY_DOWN, 81);
+        assert_eq!(state.open_menu.as_ref().unwrap().selected, Some(2));
+        press_key(&mut state, KEY_ENTER, 82);
+        release_key(&mut state, KEY_ENTER, 83);
+        assert_eq!(state.open_menu.as_ref().unwrap().menu_id, "sub");
+
+        // Escape release alone does NOT close menu; press closes it
+        state.keys_down.insert(KEY_ESC);
+        release_key(&mut state, KEY_ESC, 84);
+        assert!(state.open_menu.is_some());
+        press_key(&mut state, KEY_ESC, 85);
+        release_key(&mut state, KEY_ESC, 86);
+        assert!(state.open_menu.is_none());
+
+        // 4. Session lock blocks regular binds & chords, allows allow_when_locked
+        state.workspaces.current = 0;
+        state.rc.keybinds = vec![
+            make_keybind(
+                "a",
+                false,
+                false,
+                vec![Action::GoToDesktop {
+                    to: "2".into(),
+                    wrap: false,
+                }],
+            ),
+            make_keybind(
+                "b",
+                false,
+                true,
+                vec![Action::GoToDesktop {
+                    to: "3".into(),
+                    wrap: false,
+                }],
+            ),
+            make_keybind(
+                "A-Shift",
+                false,
+                false,
+                vec![Action::GoToDesktop {
+                    to: "4".into(),
+                    wrap: false,
+                }],
+            ),
+            make_keybind(
+                "C-Shift",
+                false,
+                true,
+                vec![Action::GoToDesktop {
+                    to: "2".into(),
+                    wrap: false,
+                }],
+            ),
+        ];
+        state.session_locked = true;
+        press_key(&mut state, KEY_A, 90);
+        assert!(state.consumed_keys.contains(&KEY_A) == false);
+        release_key(&mut state, KEY_A, 91);
+        assert_eq!(state.workspaces.current, 0);
+
+        press_key(&mut state, KEY_LEFTALT, 92);
+        press_key(&mut state, KEY_LEFTSHIFT, 93);
+        release_key(&mut state, KEY_LEFTSHIFT, 94);
+        release_key(&mut state, KEY_LEFTALT, 95);
+        assert_eq!(state.workspaces.current, 0);
+
+        // Allowed keybind while locked (b = evdev 48)
+        press_key(&mut state, 48, 96);
+        assert!(state.consumed_keys.contains(&48));
+        release_key(&mut state, 48, 97);
+        assert!(!state.consumed_keys.contains(&48));
+        assert_eq!(state.workspaces.current, 2);
+
+        // Allowed chord while locked (C-Shift)
+        press_key(&mut state, KEY_LEFTCTRL, 98);
+        press_key(&mut state, KEY_LEFTSHIFT, 99);
+        release_key(&mut state, KEY_LEFTSHIFT, 100);
+        release_key(&mut state, KEY_LEFTCTRL, 101);
+        assert_eq!(state.workspaces.current, 1);
+        state.session_locked = false;
+
+        // 5. Keybind inhibition blocks regular binds & chords, allows ToggleKeybinds
+        state.workspaces.current = 0;
+        state.keybinds_inhibited = true;
+        state.rc.keybinds = vec![
+            make_keybind(
+                "a",
+                false,
+                false,
+                vec![Action::GoToDesktop {
+                    to: "2".into(),
+                    wrap: false,
+                }],
+            ),
+            make_keybind(
+                "A-Shift",
+                false,
+                false,
+                vec![Action::GoToDesktop {
+                    to: "3".into(),
+                    wrap: false,
+                }],
+            ),
+            make_keybind("W-a", false, false, vec![Action::ToggleKeybinds]),
+        ];
+        press_key(&mut state, KEY_A, 110);
+        release_key(&mut state, KEY_A, 111);
+        assert_eq!(state.workspaces.current, 0);
+        assert!(state.keybinds_inhibited);
+
+        press_key(&mut state, KEY_LEFTALT, 112);
+        press_key(&mut state, KEY_LEFTSHIFT, 113);
+        release_key(&mut state, KEY_LEFTSHIFT, 114);
+        release_key(&mut state, KEY_LEFTALT, 115);
+        assert_eq!(state.workspaces.current, 0);
+
+        press_key(&mut state, KEY_LEFTMETA, 116);
+        press_key(&mut state, KEY_A, 117);
+        release_key(&mut state, KEY_A, 118);
+        release_key(&mut state, KEY_LEFTMETA, 119);
+        assert!(!state.keybinds_inhibited);
+
+        // 6. on_release modifier keybind (Super_L) and dirty chord suppression
+        state.workspaces.current = 0;
+        state.rc.keybinds = vec![make_keybind(
+            "W-Super_L",
+            true,
+            false,
+            vec![Action::GoToDesktop {
+                to: "2".into(),
+                wrap: false,
+            }],
+        )];
+        press_key(&mut state, KEY_LEFTMETA, 120);
+        assert_eq!(state.workspaces.current, 0);
+        release_key(&mut state, KEY_LEFTMETA, 121);
+        assert_eq!(state.workspaces.current, 1);
+
+        // Dirty pure ModifierChord(SUPER) does not fire when non-mod key pressed in between
+        state.workspaces.current = 0;
+        state.rc.keybinds = vec![make_keybind(
+            "Super",
+            false,
+            false,
+            vec![Action::GoToDesktop {
+                to: "3".into(),
+                wrap: false,
+            }],
+        )];
+        press_key(&mut state, KEY_LEFTMETA, 122);
+        press_key(&mut state, KEY_A, 123);
+        release_key(&mut state, KEY_A, 124);
+        release_key(&mut state, KEY_LEFTMETA, 125);
+        assert_eq!(state.workspaces.current, 0);
+    }
+
+    #[test]
+    fn pointer_button_clicks_doubleclick_border_resize_menu_and_axis() {
+        let (_disp, mut state, _tmp) = make_input_state();
+        let v1 = add_test_view(
+            &mut state,
+            Rectangle::new(Point::from((150, 150)), Size::from((250, 180))),
+            true,
+        );
+        let v2 = add_test_view(
+            &mut state,
+            Rectangle::new(Point::from((450, 150)), Size::from((250, 180))),
+            true,
+        );
+        state.focus_view(Some(v2));
+        assert_eq!(state.active_view_id, Some(v2));
+
+        // 1. Unknown button code 999: press dirties chord, release does not
+        state.mod_chord_peak = Modifiers::ALT;
+        state.mod_chord_dirty = false;
+        handle_input_event(
+            &mut state,
+            InputEvent::PointerButton {
+                button_code: 999,
+                state: ButtonState::Released,
+                time_msec: 1,
+            },
+        );
+        assert!(!state.mod_chord_dirty);
+        handle_input_event(
+            &mut state,
+            InputEvent::PointerButton {
+                button_code: 999,
+                state: ButtonState::Pressed,
+                time_msec: 2,
+            },
+        );
+        assert!(state.mod_chord_dirty);
+        state.mod_chord_peak = Modifiers::empty();
+        state.mod_chord_dirty = false;
+
+        // 2. Focus & raise on titlebar click
+        state.rc.mousebinds.clear();
+        state.cursor_pos = title_center(&state, v1);
+        handle_input_event(
+            &mut state,
+            InputEvent::PointerButton {
+                button_code: BTN_LEFT,
+                state: ButtonState::Pressed,
+                time_msec: 10,
+            },
+        );
+        handle_input_event(
+            &mut state,
+            InputEvent::PointerButton {
+                button_code: BTN_LEFT,
+                state: ButtonState::Released,
+                time_msec: 11,
+            },
+        );
+        assert_eq!(state.active_view_id, Some(v1));
+
+        // 3. Border resize on left click only without modifiers
+        let m =
+            state.views.iter().find(|v| v.id == v1).unwrap().ssd_metrics(&state.theme, &state.rc);
+        let c = state.views.iter().find(|v| v.id == v1).unwrap().client_geometry();
+        let right_border = Point::from((
+            (c.loc.x + c.size.w) as f64 + (m.border_width as f64 / 2.0).max(0.5),
+            c.loc.y as f64 + c.size.h as f64 / 2.0,
+        ));
+        state.cursor_pos = right_border;
+        // Right button does not resize
+        handle_input_event(
+            &mut state,
+            InputEvent::PointerButton {
+                button_code: BTN_RIGHT,
+                state: ButtonState::Pressed,
+                time_msec: 20,
+            },
+        );
+        assert!(state.interactive_resize.is_none());
+        handle_input_event(
+            &mut state,
+            InputEvent::PointerButton {
+                button_code: BTN_RIGHT,
+                state: ButtonState::Released,
+                time_msec: 21,
+            },
+        );
+        // Ctrl held does not resize
+        press_key(&mut state, KEY_LEFTCTRL, 22);
+        handle_input_event(
+            &mut state,
+            InputEvent::PointerButton {
+                button_code: BTN_LEFT,
+                state: ButtonState::Pressed,
+                time_msec: 23,
+            },
+        );
+        assert!(state.interactive_resize.is_none());
+        handle_input_event(
+            &mut state,
+            InputEvent::PointerButton {
+                button_code: BTN_LEFT,
+                state: ButtonState::Released,
+                time_msec: 24,
+            },
+        );
+        release_key(&mut state, KEY_LEFTCTRL, 25);
+        // Plain left-click starts resize; release finishes it
+        handle_input_event(
+            &mut state,
+            InputEvent::PointerButton {
+                button_code: BTN_LEFT,
+                state: ButtonState::Pressed,
+                time_msec: 26,
+            },
+        );
+        assert!(state.interactive_resize.is_some());
+        handle_input_event(
+            &mut state,
+            InputEvent::PointerButton {
+                button_code: BTN_LEFT,
+                state: ButtonState::Released,
+                time_msec: 27,
+            },
+        );
+        assert!(state.interactive_resize.is_none());
+
+        // Interactive move finished on release
+        state.interactive_move = Some(crate::state::InteractiveMove {
+            view_id: v1,
+            start_cursor: Point::from((200.0, 200.0)),
+            start_location: Point::from((150, 150)),
+            pending_snap: None,
+        });
+        handle_input_event(
+            &mut state,
+            InputEvent::PointerButton {
+                button_code: BTN_LEFT,
+                state: ButtonState::Released,
+                time_msec: 28,
+            },
+        );
+        assert!(state.interactive_move.is_none());
+
+        // 4. Release, Click, and DoubleClick (positive + 4 negative cases)
+        state.rc.doubleclick_time_ms = 400;
+        state.rc.mousebinds = vec![
+            MouseBind {
+                context: MouseContext::Title,
+                modifiers: Modifiers::empty(),
+                button: MouseButton::Left,
+                action: MouseAction::Release,
+                actions: vec![Action::GoToDesktop {
+                    to: "2".into(),
+                    wrap: false,
+                }],
+            },
+            MouseBind {
+                context: MouseContext::Title,
+                modifiers: Modifiers::empty(),
+                button: MouseButton::Left,
+                action: MouseAction::Click,
+                actions: vec![Action::GoToDesktop {
+                    to: "3".into(),
+                    wrap: false,
+                }],
+            },
+            MouseBind {
+                context: MouseContext::Title,
+                modifiers: Modifiers::empty(),
+                button: MouseButton::Left,
+                action: MouseAction::DoubleClick,
+                actions: vec![Action::ToggleMaximize {
+                    horizontal: true,
+                    vertical: true,
+                }],
+            },
+        ];
+        state.last_click = None;
+        state.workspaces.current = 0;
+        state.views.iter_mut().find(|v| v.id == v1).unwrap().omnipresent = true;
+        let tc = title_center(&state, v1);
+        state.cursor_pos = tc;
+
+        // First click sets last_click, triggers Release then Click
+        handle_input_event(
+            &mut state,
+            InputEvent::PointerButton {
+                button_code: BTN_LEFT,
+                state: ButtonState::Pressed,
+                time_msec: 30,
+            },
+        );
+        handle_input_event(
+            &mut state,
+            InputEvent::PointerButton {
+                button_code: BTN_LEFT,
+                state: ButtonState::Released,
+                time_msec: 31,
+            },
+        );
+        assert_eq!(state.workspaces.current, 2);
+        assert!(state.last_click.is_some());
+        assert!(!state.views.iter().find(|v| v.id == v1).unwrap().maximized.is_both());
+
+        // Second click within 8px and doubleclick_time_ms fires DoubleClick and clears last_click
+        state.cursor_pos = Point::from((tc.x + 5.0, tc.y));
+        handle_input_event(
+            &mut state,
+            InputEvent::PointerButton {
+                button_code: BTN_LEFT,
+                state: ButtonState::Pressed,
+                time_msec: 32,
+            },
+        );
+        handle_input_event(
+            &mut state,
+            InputEvent::PointerButton {
+                button_code: BTN_LEFT,
+                state: ButtonState::Released,
+                time_msec: 33,
+            },
+        );
+        assert!(state.views.iter().find(|v| v.id == v1).unwrap().maximized.is_both());
+        assert!(state.last_click.is_none());
+
+        // Reset maximized flag for negative double-click tests
+        state.views.iter_mut().find(|v| v.id == v1).unwrap().maximized =
+            crate::view::MaximizeState::default();
+
+        // Negative 1: > 8px away
+        state.last_click = Some((MouseButton::Left, MouseContext::Title, Instant::now(), tc));
+        state.cursor_pos = Point::from((tc.x + 9.0, tc.y));
+        handle_input_event(
+            &mut state,
+            InputEvent::PointerButton {
+                button_code: BTN_LEFT,
+                state: ButtonState::Pressed,
+                time_msec: 40,
+            },
+        );
+        handle_input_event(
+            &mut state,
+            InputEvent::PointerButton {
+                button_code: BTN_LEFT,
+                state: ButtonState::Released,
+                time_msec: 41,
+            },
+        );
+        assert!(!state.views.iter().find(|v| v.id == v1).unwrap().maximized.is_both());
+
+        // Negative 2: different button
+        state.last_click = Some((MouseButton::Right, MouseContext::Title, Instant::now(), tc));
+        state.cursor_pos = tc;
+        handle_input_event(
+            &mut state,
+            InputEvent::PointerButton {
+                button_code: BTN_LEFT,
+                state: ButtonState::Pressed,
+                time_msec: 42,
+            },
+        );
+        handle_input_event(
+            &mut state,
+            InputEvent::PointerButton {
+                button_code: BTN_LEFT,
+                state: ButtonState::Released,
+                time_msec: 43,
+            },
+        );
+        assert!(!state.views.iter().find(|v| v.id == v1).unwrap().maximized.is_both());
+
+        // Negative 3: expired timestamp
+        state.last_click = Some((
+            MouseButton::Left,
+            MouseContext::Title,
+            Instant::now() - Duration::from_millis(state.rc.doubleclick_time_ms + 50),
+            tc,
+        ));
+        handle_input_event(
+            &mut state,
+            InputEvent::PointerButton {
+                button_code: BTN_LEFT,
+                state: ButtonState::Pressed,
+                time_msec: 44,
+            },
+        );
+        handle_input_event(
+            &mut state,
+            InputEvent::PointerButton {
+                button_code: BTN_LEFT,
+                state: ButtonState::Released,
+                time_msec: 45,
+            },
+        );
+        assert!(!state.views.iter().find(|v| v.id == v1).unwrap().maximized.is_both());
+
+        // Negative 4: different context
+        state.last_click = Some((MouseButton::Left, MouseContext::Root, Instant::now(), tc));
+        handle_input_event(
+            &mut state,
+            InputEvent::PointerButton {
+                button_code: BTN_LEFT,
+                state: ButtonState::Pressed,
+                time_msec: 46,
+            },
+        );
+        handle_input_event(
+            &mut state,
+            InputEvent::PointerButton {
+                button_code: BTN_LEFT,
+                state: ButtonState::Released,
+                time_msec: 47,
+            },
+        );
+        assert!(!state.views.iter().find(|v| v.id == v1).unwrap().maximized.is_both());
+
+        // 5. Menu pointer click: Action closes menu & runs action, Submenu opens submenu, outside closes
+        state.menu_config.menus.insert(
+            "pm-sub".into(),
+            MenuDef {
+                id: "pm-sub".into(),
+                label: None,
+                items: vec![MenuItem::Action {
+                    label: "Leaf".into(),
+                    actions: vec![Action::GoToDesktop {
+                        to: "4".into(),
+                        wrap: false,
+                    }],
+                    target_view_id: None,
+                }],
+            },
+        );
+        state.menu_config.menus.insert(
+            "pm-main".into(),
+            MenuDef {
+                id: "pm-main".into(),
+                label: None,
+                items: vec![
+                    MenuItem::Action {
+                        label: "Go2".into(),
+                        actions: vec![Action::GoToDesktop {
+                            to: "2".into(),
+                            wrap: false,
+                        }],
+                        target_view_id: None,
+                    },
+                    MenuItem::Submenu {
+                        id: "pm-sub".into(),
+                        label: "Sub".into(),
+                    },
+                ],
+            },
+        );
+        state.workspaces.current = 0;
+        state.cursor_pos = Point::from((120.0, 80.0));
+        state.open_menu_by_id("pm-main", true, None);
+        let menu_pos = state.open_menu.as_ref().unwrap().position;
+        let menu_sz = state.open_menu.as_ref().unwrap().size;
+        state.cursor_pos = Point::from((menu_pos.x as f64 + 10.0, menu_pos.y as f64 + 10.0));
+        handle_input_event(
+            &mut state,
+            InputEvent::PointerButton {
+                button_code: BTN_LEFT,
+                state: ButtonState::Pressed,
+                time_msec: 50,
+            },
+        );
+        handle_input_event(
+            &mut state,
+            InputEvent::PointerButton {
+                button_code: BTN_LEFT,
+                state: ButtonState::Released,
+                time_msec: 51,
+            },
+        );
+        assert!(state.open_menu.is_none());
+        assert_eq!(state.workspaces.current, 1);
+
+        // Click submenu item
+        state.cursor_pos = Point::from((120.0, 80.0));
+        state.open_menu_by_id("pm-main", true, None);
+        state.cursor_pos =
+            Point::from((menu_pos.x as f64 + 10.0, menu_pos.y as f64 + menu_sz.h as f64 - 10.0));
+        handle_input_event(
+            &mut state,
+            InputEvent::PointerButton {
+                button_code: BTN_LEFT,
+                state: ButtonState::Pressed,
+                time_msec: 52,
+            },
+        );
+        handle_input_event(
+            &mut state,
+            InputEvent::PointerButton {
+                button_code: BTN_LEFT,
+                state: ButtonState::Released,
+                time_msec: 53,
+            },
+        );
+        assert_eq!(state.open_menu.as_ref().unwrap().menu_id, "pm-sub");
+
+        // Click outside closes menu
+        state.cursor_pos = Point::from((850.0, 600.0));
+        handle_input_event(
+            &mut state,
+            InputEvent::PointerButton {
+                button_code: BTN_LEFT,
+                state: ButtonState::Pressed,
+                time_msec: 54,
+            },
+        );
+        assert!(state.open_menu.is_none());
+
+        // 6. PointerAxis scroll mousebinds on Root
+        state.rc.mousebinds = vec![
+            (MouseButton::ScrollUp, "1"),
+            (MouseButton::ScrollDown, "2"),
+            (MouseButton::ScrollLeft, "3"),
+            (MouseButton::ScrollRight, "4"),
+        ]
+        .into_iter()
+        .map(|(button, to)| MouseBind {
+            context: MouseContext::Root,
+            modifiers: Modifiers::empty(),
+            button,
+            action: MouseAction::Scroll,
+            actions: vec![Action::GoToDesktop {
+                to: to.into(),
+                wrap: false,
+            }],
+        })
+        .collect();
+        state.views.clear();
+        state.cursor_pos = Point::from((105.0, 55.0)); // empty root
+        state.workspaces.current = 3;
+
+        handle_input_event(
+            &mut state,
+            InputEvent::PointerAxis {
+                horizontal: 0.0,
+                vertical: -10.0,
+                horizontal_v120: None,
+                vertical_v120: Some(-120),
+                source: AxisSource::Wheel,
+                time_msec: 60,
+            },
+        );
+        assert_eq!(state.workspaces.current, 0);
+
+        handle_input_event(
+            &mut state,
+            InputEvent::PointerAxis {
+                horizontal: 0.0,
+                vertical: 10.0,
+                horizontal_v120: None,
+                vertical_v120: Some(120),
+                source: AxisSource::Wheel,
+                time_msec: 61,
+            },
+        );
+        assert_eq!(state.workspaces.current, 1);
+
+        handle_input_event(
+            &mut state,
+            InputEvent::PointerAxis {
+                horizontal: -10.0,
+                vertical: 0.0,
+                horizontal_v120: Some(-120),
+                vertical_v120: None,
+                source: AxisSource::Wheel,
+                time_msec: 62,
+            },
+        );
+        assert_eq!(state.workspaces.current, 2);
+
+        handle_input_event(
+            &mut state,
+            InputEvent::PointerAxis {
+                horizontal: 10.0,
+                vertical: 0.0,
+                horizontal_v120: Some(120),
+                vertical_v120: None,
+                source: AxisSource::Wheel,
+                time_msec: 63,
+            },
+        );
+        assert_eq!(state.workspaces.current, 3);
+
+        // Zero scroll does not change workspace, and dirties chord
+        state.mod_chord_peak = Modifiers::ALT;
+        state.mod_chord_dirty = false;
+        handle_input_event(
+            &mut state,
+            InputEvent::PointerAxis {
+                horizontal: 0.0,
+                vertical: 0.0,
+                horizontal_v120: None,
+                vertical_v120: None,
+                source: AxisSource::Continuous,
+                time_msec: 64,
+            },
+        );
+        assert_eq!(state.workspaces.current, 3);
+        assert!(state.mod_chord_dirty);
+    }
+}

@@ -15,14 +15,23 @@ fn process_fds() -> MutexGuard<'static, ()> {
 }
 
 use wayland_client::protocol::{
-    wl_buffer, wl_compositor, wl_output, wl_registry, wl_seat, wl_shm, wl_shm_pool, wl_surface,
+    wl_buffer, wl_compositor, wl_output, wl_registry, wl_seat, wl_shm, wl_shm_pool,
+    wl_subcompositor, wl_subsurface, wl_surface,
 };
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
+use wayland_protocols::wp::fractional_scale::v1::client::{
+    wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
+    wp_fractional_scale_v1::WpFractionalScaleV1,
+};
 use wayland_protocols::wp::text_input::zv3::client::{
     zwp_text_input_manager_v3::ZwpTextInputManagerV3, zwp_text_input_v3::ZwpTextInputV3,
 };
 use wayland_protocols::xdg::activation::v1::client::{
     xdg_activation_token_v1::XdgActivationTokenV1, xdg_activation_v1::XdgActivationV1,
+};
+use wayland_protocols::xdg::decoration::zv1::client::{
+    zxdg_decoration_manager_v1::ZxdgDecorationManagerV1,
+    zxdg_toplevel_decoration_v1::{self, ZxdgToplevelDecorationV1},
 };
 use wayland_protocols::xdg::shell::client::{
     xdg_popup, xdg_positioner, xdg_surface, xdg_toplevel, xdg_wm_base,
@@ -67,9 +76,12 @@ fn memfd_pool() -> OwnedFd {
 #[derive(Default)]
 struct App {
     compositor: Option<wl_compositor::WlCompositor>,
+    subcompositor: Option<wl_subcompositor::WlSubcompositor>,
     shm: Option<wl_shm::WlShm>,
     seat: Option<wl_seat::WlSeat>,
     wm: Option<xdg_wm_base::XdgWmBase>,
+    deco_manager: Option<ZxdgDecorationManagerV1>,
+    fractional_scale_manager: Option<WpFractionalScaleManagerV1>,
     layer_shell: Option<ZwlrLayerShellV1>,
     output: Option<wl_output::WlOutput>,
     output_manager: Option<ZxdgOutputManagerV1>,
@@ -150,6 +162,8 @@ macro_rules! sink {
 
 sink!(
     wl_compositor::WlCompositor,
+    wl_subcompositor::WlSubcompositor,
+    wl_subsurface::WlSubsurface,
     wl_surface::WlSurface,
     wl_shm::WlShm,
     wl_shm_pool::WlShmPool,
@@ -161,6 +175,10 @@ sink!(
     xdg_positioner::XdgPositioner,
     xdg_toplevel::XdgToplevel,
     xdg_popup::XdgPopup,
+    ZxdgDecorationManagerV1,
+    ZxdgToplevelDecorationV1,
+    WpFractionalScaleManagerV1,
+    WpFractionalScaleV1,
     XdgToplevelIconManagerV1,
     XdgToplevelIconV1,
     XdgActivationV1,
@@ -192,6 +210,9 @@ impl Dispatch<wl_registry::WlRegistry, ()> for App {
             "wl_compositor" if state.compositor.is_none() => {
                 state.compositor = Some(registry.bind(name, bind(6), qh, ()));
             }
+            "wl_subcompositor" if state.subcompositor.is_none() => {
+                state.subcompositor = Some(registry.bind(name, bind(1), qh, ()));
+            }
             "wl_shm" if state.shm.is_none() => {
                 state.shm = Some(registry.bind(name, bind(1), qh, ()));
             }
@@ -200,6 +221,12 @@ impl Dispatch<wl_registry::WlRegistry, ()> for App {
             }
             "xdg_wm_base" if state.wm.is_none() => {
                 state.wm = Some(registry.bind(name, bind(6), qh, ()));
+            }
+            "zxdg_decoration_manager_v1" if state.deco_manager.is_none() => {
+                state.deco_manager = Some(registry.bind(name, bind(1), qh, ()));
+            }
+            "wp_fractional_scale_manager_v1" if state.fractional_scale_manager.is_none() => {
+                state.fractional_scale_manager = Some(registry.bind(name, bind(1), qh, ()));
             }
             "zwlr_layer_shell_v1" if state.layer_shell.is_none() => {
                 state.layer_shell = Some(registry.bind(name, bind(4), qh, ()));
@@ -477,4 +504,93 @@ fn xwayland_destroy_lifecycle_leaves_zero_entries_in_serial_maps() {
         assert!(state.xwayland.windows.is_empty(), "window {n}");
         assert!(state.xwayland.unmanaged.is_empty(), "window {n}");
     }
+}
+
+#[test]
+fn dropping_display_with_connected_clients_leaves_no_resource_cycles() {
+    use gefach::wayland::compositor::SurfaceData;
+    use gefach::wayland::xdg_shell::XdgSurfaceData;
+    use wayland_server::Resource;
+
+    // Hold process_fds() so parallel FD-count tests do not observe this test's sockets/memfds.
+    let _guard = process_fds();
+    let (mut display, mut state, _tmp) = fresh_state();
+    let mut link = Link::connect(&mut display);
+    settle(&mut display, &mut state, &mut [&mut link]);
+
+    let qh = link.queue();
+    let parent_wl = link.app.compositor.as_ref().unwrap().create_surface(&qh, ());
+    let xdg_surface = link.app.wm.as_ref().unwrap().get_xdg_surface(&parent_wl, &qh, ());
+    let toplevel = xdg_surface.get_toplevel(&qh, ());
+    let deco = link.app.deco_manager.as_ref().unwrap().get_toplevel_decoration(&toplevel, &qh, ());
+    deco.set_mode(zxdg_toplevel_decoration_v1::Mode::ServerSide);
+    let _frac = link.app.fractional_scale_manager.as_ref().unwrap().get_fractional_scale(
+        &parent_wl,
+        &qh,
+        (),
+    );
+    let child_wl = link.app.compositor.as_ref().unwrap().create_surface(&qh, ());
+    let _subsurface =
+        link.app.subcompositor.as_ref().unwrap().get_subsurface(&child_wl, &parent_wl, &qh, ());
+    parent_wl.commit();
+    let _buf = attach_pool(&mut link, &parent_wl);
+
+    let layer_wl = link.app.compositor.as_ref().unwrap().create_surface(&qh, ());
+    let _layer = link.app.layer_shell.as_ref().unwrap().get_layer_surface(
+        &layer_wl,
+        None,
+        Layer::Overlay,
+        "cycle".into(),
+        &qh,
+        (),
+    );
+    let _layer_buf = attach_pool(&mut link, &layer_wl);
+
+    let out = link.app.output.as_ref().expect("wl_output");
+    let _xdg_out = link.app.output_manager.as_ref().unwrap().get_xdg_output(out, &qh, ());
+    drop(qh);
+
+    settle(&mut display, &mut state, &mut [&mut link]);
+
+    let weak_toplevel = Arc::downgrade(&state.views[0].toplevel.inner);
+    let weak_xdg_surface = {
+        let xs_weak = state.views[0].toplevel.inner.lock().unwrap().xdg_surface.clone().unwrap();
+        let xs = xs_weak.upgrade().expect("xdg_surface alive");
+        let arc = xs.data::<Arc<Mutex<XdgSurfaceData>>>().expect("XdgSurfaceData");
+        Arc::downgrade(arc)
+    };
+    let (weak_parent_surface, weak_child_surface) = {
+        let parent_srv = state.views[0].toplevel.try_wl_surface().expect("parent WlSurface");
+        let pd = SurfaceData::of(&parent_srv).expect("parent SurfaceData");
+        let child_srv = pd.inner.lock().unwrap().subsurfaces[0].clone();
+        let cd = SurfaceData::of(&child_srv).expect("child SurfaceData");
+        (Arc::downgrade(&pd.inner), Arc::downgrade(&cd.inner))
+    };
+    let weak_layer = {
+        let layer = state.outputs[0].layer_map.layers().next().expect("layer surface");
+        Arc::downgrade(&layer.inner)
+    };
+
+    // Drop client, state, and display WITHOUT dispatching disconnect.
+    drop(deco);
+    drop(toplevel);
+    drop(xdg_surface);
+    drop(child_wl);
+    drop(parent_wl);
+    drop(layer_wl);
+    drop(_subsurface);
+    drop(_frac);
+    drop(_buf);
+    drop(_layer);
+    drop(_layer_buf);
+    drop(_xdg_out);
+    drop(link);
+    drop(state);
+    drop(display);
+
+    assert_eq!(weak_toplevel.strong_count(), 0, "ToplevelInner leaked via cycle");
+    assert_eq!(weak_xdg_surface.strong_count(), 0, "XdgSurfaceData leaked via cycle");
+    assert_eq!(weak_parent_surface.strong_count(), 0, "parent SurfaceState leaked via cycle");
+    assert_eq!(weak_child_surface.strong_count(), 0, "child SurfaceState leaked via cycle");
+    assert_eq!(weak_layer.strong_count(), 0, "LayerSurfaceInner leaked via cycle");
 }

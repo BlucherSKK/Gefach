@@ -470,3 +470,531 @@ pub fn render_ssd(
         titlebar,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::GradientKind;
+    use crate::theme::color::Rgba;
+
+    fn pixel_at(buf: &PixelBuffer, x: i32, y: i32) -> [u8; 4] {
+        let idx = ((y * buf.width + x) * 4) as usize;
+        [buf.bytes[idx], buf.bytes[idx + 1], buf.bytes[idx + 2], buf.bytes[idx + 3]]
+    }
+
+    fn test_metrics() -> SsdMetrics {
+        SsdMetrics {
+            border_width: 5,
+            titlebar_height: 30,
+            hit_margin: 9,
+            corner_range: 18,
+        }
+    }
+
+    fn high_contrast_theme() -> Theme {
+        let mut theme = Theme::default();
+        theme.border_width = 5;
+        theme.titlebar_height = 30;
+        theme.window_button_width = 16;
+        theme.window_button_height = 15;
+        theme.window_button_spacing = 6;
+        theme.titlebar_padding_width = 9;
+        theme.window_button_hover_bg_color = Rgba::rgb(255, 255, 0);
+        theme.window_button_hover_bg_corner_radius = 2;
+
+        theme.active.border_color = Rgba::rgb(255, 0, 0);
+        theme.active.title_bg.gradient = GradientKind::Solid;
+        theme.active.title_bg.color = Rgba::rgb(0, 0, 255);
+        theme.active.label_text_color = Rgba::rgb(255, 255, 255);
+        theme.active.button_unpressed_color = Rgba::rgb(0, 255, 0);
+        theme.active.button_colors.clear();
+
+        theme.inactive.border_color = Rgba::rgb(120, 40, 40);
+        theme.inactive.title_bg.gradient = GradientKind::Solid;
+        theme.inactive.title_bg.color = Rgba::rgb(40, 40, 120);
+        theme.inactive.label_text_color = Rgba::rgb(200, 200, 200);
+        theme.inactive.button_unpressed_color = Rgba::rgb(0, 128, 0);
+        theme.inactive.button_colors.clear();
+        theme
+    }
+
+    fn test_rc() -> RcXml {
+        let mut rc = RcXml::default();
+        rc.corner_radius = 10;
+        rc.show_title = true;
+        rc.resize_minimum_area = 9;
+        rc.resize_corner_range = None;
+        rc.title_buttons_left = vec![TitlebarButton::WindowMenu];
+        rc.title_buttons_right =
+            vec![TitlebarButton::Iconify, TitlebarButton::Maximize, TitlebarButton::Close];
+        rc
+    }
+
+    #[test]
+    fn resize_edge_and_ssd_part_predicates_and_contexts() {
+        let cases = [
+            (ResizeEdge::None, MouseContext::Border, (false, false, false, false)),
+            (ResizeEdge::Top, MouseContext::Top, (false, false, true, false)),
+            (ResizeEdge::Bottom, MouseContext::Bottom, (false, false, false, true)),
+            (ResizeEdge::Left, MouseContext::Left, (true, false, false, false)),
+            (ResizeEdge::Right, MouseContext::Right, (false, true, false, false)),
+            (ResizeEdge::TopLeft, MouseContext::TLCorner, (true, false, true, false)),
+            (ResizeEdge::TopRight, MouseContext::TRCorner, (false, true, true, false)),
+            (ResizeEdge::BottomLeft, MouseContext::BLCorner, (true, false, false, true)),
+            (ResizeEdge::BottomRight, MouseContext::BRCorner, (false, true, false, true)),
+        ];
+        for (edge, ctx, flags) in cases {
+            assert_eq!(edge.to_mouse_context(), ctx, "{edge:?}");
+            assert_eq!(
+                (edge.has_left(), edge.has_right(), edge.has_top(), edge.has_bottom()),
+                flags,
+                "{edge:?}"
+            );
+            assert_eq!(SsdPart::Border(edge).to_mouse_context(), ctx, "{edge:?}");
+        }
+
+        assert_eq!(SsdPart::Client.to_mouse_context(), MouseContext::Client);
+        assert_eq!(SsdPart::Title.to_mouse_context(), MouseContext::Title);
+        assert_eq!(SsdPart::Titlebar.to_mouse_context(), MouseContext::Titlebar);
+        assert_eq!(SsdPart::Button(TitlebarButton::Close).to_mouse_context(), MouseContext::Close);
+        assert_eq!(
+            SsdPart::Button(TitlebarButton::Maximize).to_mouse_context(),
+            MouseContext::Maximize
+        );
+        assert_eq!(
+            SsdPart::Button(TitlebarButton::Iconify).to_mouse_context(),
+            MouseContext::Iconify
+        );
+        assert_eq!(
+            SsdPart::Button(TitlebarButton::WindowMenu).to_mouse_context(),
+            MouseContext::WindowMenu
+        );
+        assert_eq!(SsdPart::Button(TitlebarButton::Shade).to_mouse_context(), MouseContext::Shade);
+        assert_eq!(
+            SsdPart::Button(TitlebarButton::AllDesktops).to_mouse_context(),
+            MouseContext::AllDesktops
+        );
+    }
+
+    #[test]
+    fn ssd_metrics_compute_outer_and_hit_rect() {
+        let mut theme = high_contrast_theme();
+        let mut rc = test_rc();
+
+        let off = SsdMetrics::compute(false, true, &theme, &rc);
+        assert_eq!(
+            (off.border_width, off.titlebar_height, off.hit_margin, off.corner_range),
+            (0, 0, 0, 0)
+        );
+
+        let no_tb = SsdMetrics::compute(true, false, &theme, &rc);
+        assert_eq!(
+            (no_tb.border_width, no_tb.titlebar_height, no_tb.hit_margin, no_tb.corner_range),
+            (5, 0, 9, 12)
+        );
+
+        // titlebar_height = 40 -> 40 / 2 = 20 (> 12), killing / -> % and / -> *
+        theme.titlebar_height = 40;
+        let tall = SsdMetrics::compute(true, true, &theme, &rc);
+        assert_eq!(
+            (tall.border_width, tall.titlebar_height, tall.hit_margin, tall.corner_range),
+            (5, 40, 9, 20)
+        );
+
+        // titlebar_height = 10 -> 10 / 2 = 5 clamped to min 12
+        theme.titlebar_height = 10;
+        let short = SsdMetrics::compute(true, true, &theme, &rc);
+        assert_eq!(short.corner_range, 12);
+
+        // resize_minimum_area < border_width clamps hit_margin up to border_width
+        rc.resize_minimum_area = 2;
+        rc.resize_corner_range = Some(15);
+        let explicit = SsdMetrics::compute(true, true, &theme, &rc);
+        assert_eq!((explicit.hit_margin, explicit.corner_range), (5, 15));
+
+        // negative border_width clamps to 0
+        theme.border_width = -3;
+        let neg_bw = SsdMetrics::compute(true, true, &theme, &rc);
+        assert_eq!(neg_bw.border_width, 0);
+        assert_eq!(neg_bw.hit_margin, 2);
+
+        // outer_rect uses bw = 5 so bw * 2 != bw + 2
+        let client = Rectangle::new(Point::from((100, 200)), Size::from((300, 150)));
+        let metrics = SsdMetrics {
+            border_width: 5,
+            titlebar_height: 30,
+            hit_margin: 9,
+            corner_range: 18,
+        };
+        assert_eq!(
+            metrics.outer_rect(client),
+            Rectangle::new(Point::from((95, 165)), Size::from((310, 190)))
+        );
+
+        // hit_rect takes max(hit_margin, border_width)
+        let m_pad_hit = SsdMetrics {
+            border_width: 3,
+            titlebar_height: 30,
+            hit_margin: 7,
+            corner_range: 12,
+        };
+        let m_pad_bw = SsdMetrics {
+            border_width: 7,
+            titlebar_height: 30,
+            hit_margin: 3,
+            corner_range: 12,
+        };
+        let expected_hit = Rectangle::new(Point::from((93, 163)), Size::from((314, 194)));
+        assert_eq!(m_pad_hit.hit_rect(client), expected_hit);
+        assert_eq!(m_pad_bw.hit_rect(client), expected_hit);
+    }
+
+    #[test]
+    fn layout_buttons_positions_and_cap() {
+        let mut theme = high_contrast_theme();
+        theme.titlebar_height = 35;
+        let mut rc = test_rc();
+        rc.title_buttons_left =
+            vec![TitlebarButton::WindowMenu, TitlebarButton::Shade, TitlebarButton::AllDesktops];
+        rc.title_buttons_right =
+            vec![TitlebarButton::Iconify, TitlebarButton::Maximize, TitlebarButton::Close];
+
+        let zero_th = SsdMetrics {
+            border_width: 5,
+            titlebar_height: 0,
+            hit_margin: 9,
+            corner_range: 12,
+        };
+        let (_, count) = layout_buttons(400, zero_th, &theme, &rc);
+        assert_eq!(count, 0);
+
+        let metrics = SsdMetrics {
+            border_width: 5,
+            titlebar_height: 35,
+            hit_margin: 9,
+            corner_range: 17,
+        };
+        let (btns, count) = layout_buttons(400, metrics, &theme, &rc);
+        assert_eq!(count, 6);
+        let got: Vec<_> = btns[..count].iter().map(|b| (b.kind, b.x, b.y, b.w, b.h)).collect();
+        // by = 5 + (35 - 15) / 2 = 15
+        // left: 5 + 9 = 14, +22 = 36, +22 = 58
+        // right (reversed): 400 - 5 - 9 = 386 -> Close 370, Max 348, Iconify 326
+        assert_eq!(
+            got,
+            vec![
+                (TitlebarButton::WindowMenu, 14, 15, 16, 15),
+                (TitlebarButton::Shade, 36, 15, 16, 15),
+                (TitlebarButton::AllDesktops, 58, 15, 16, 15),
+                (TitlebarButton::Close, 370, 15, 16, 15),
+                (TitlebarButton::Maximize, 348, 15, 16, 15),
+                (TitlebarButton::Iconify, 326, 15, 16, 15),
+            ]
+        );
+
+        // Button height is clamped to titlebar_height when taller
+        theme.window_button_height = 50;
+        let (clamped, cc) = layout_buttons(400, metrics, &theme, &rc);
+        assert_eq!(cc, 6);
+        assert_eq!((clamped[0].y, clamped[0].h), (5, 35));
+
+        // Cap at MAX_TITLEBAR_BUTTONS for combined left+right and left-only
+        rc.title_buttons_left = vec![TitlebarButton::Shade; 10];
+        rc.title_buttons_right = vec![TitlebarButton::Close; 10];
+        let (_, count_both) = layout_buttons(800, metrics, &theme, &rc);
+        assert_eq!(count_both, MAX_TITLEBAR_BUTTONS);
+
+        rc.title_buttons_left = vec![TitlebarButton::Shade; 20];
+        rc.title_buttons_right.clear();
+        let (_, count_left) = layout_buttons(800, metrics, &theme, &rc);
+        assert_eq!(count_left, MAX_TITLEBAR_BUTTONS);
+    }
+
+    #[test]
+    fn hit_test_ssd_all_regions_corners_and_exact_boundaries() {
+        let theme = high_contrast_theme();
+        let rc = test_rc();
+        let metrics = test_metrics();
+        // client = (100, 200, 300, 150) right=400 bottom=350
+        // outer  = (95, 165, 310, 190)  right=405 bottom=355
+        // hit    = (91, 161, 318, 198)  right=409 bottom=359
+        // corner = 18 -> left < 113, right >= 387, top < 183, bottom >= 337
+        let client = Rectangle::new(Point::from((100, 200)), Size::from((300, 150)));
+        let hit_at = |x: f64, y: f64, shaded: bool| {
+            hit_test_ssd(Point::from((x, y)), client, shaded, metrics, &theme, &rc)
+        };
+
+        // Outside hit rect & exact boundaries on all 4 sides
+        assert_eq!(hit_at(90.5, 250.0, false), None);
+        assert_eq!(hit_at(91.0, 250.0, false), Some(SsdPart::Border(ResizeEdge::Left)));
+        assert_eq!(hit_at(250.0, 160.5, false), None);
+        assert_eq!(hit_at(250.0, 161.0, false), Some(SsdPart::Border(ResizeEdge::Top)));
+        assert_eq!(hit_at(409.0, 250.0, false), None);
+        assert_eq!(hit_at(408.5, 250.0, false), Some(SsdPart::Border(ResizeEdge::Right)));
+        assert_eq!(hit_at(250.0, 359.0, false), None);
+        assert_eq!(hit_at(250.0, 358.5, false), Some(SsdPart::Border(ResizeEdge::Bottom)));
+
+        // Client interior & exact 4 edges
+        assert_eq!(hit_at(100.0, 200.0, false), Some(SsdPart::Client));
+        assert_eq!(hit_at(399.5, 349.5, false), Some(SsdPart::Client));
+        assert_eq!(hit_at(400.0, 250.0, false), Some(SsdPart::Border(ResizeEdge::Right)));
+        assert_eq!(hit_at(250.0, 350.0, false), Some(SsdPart::Border(ResizeEdge::Bottom)));
+        assert_eq!(hit_at(99.5, 250.0, false), Some(SsdPart::Border(ResizeEdge::Left)));
+        assert_eq!(hit_at(250.0, 199.5, false), Some(SsdPart::Title));
+
+        // Shaded: effective client height = 0, hit bottom = 200 + 9 = 209
+        assert_eq!(hit_at(250.0, 200.0, true), Some(SsdPart::Border(ResizeEdge::Bottom)));
+        assert_eq!(hit_at(250.0, 208.5, true), Some(SsdPart::Border(ResizeEdge::Bottom)));
+        assert_eq!(hit_at(250.0, 209.0, true), None);
+
+        // Titlebar boundaries & titlebar_height == 0
+        assert_eq!(hit_at(100.0, 170.0, false), Some(SsdPart::Title));
+        assert_eq!(hit_at(99.5, 185.0, false), Some(SsdPart::Border(ResizeEdge::Left)));
+        assert_eq!(hit_at(400.0, 185.0, false), Some(SsdPart::Border(ResizeEdge::Right)));
+        assert_eq!(hit_at(250.0, 169.5, false), Some(SsdPart::Border(ResizeEdge::Top)));
+        assert_eq!(hit_at(250.0, 199.5, false), Some(SsdPart::Title));
+
+        let no_tb = SsdMetrics {
+            titlebar_height: 0,
+            ..metrics
+        };
+        assert_eq!(
+            hit_test_ssd(Point::from((250.0, 199.5)), client, false, no_tb, &theme, &rc),
+            Some(SsdPart::Border(ResizeEdge::Top))
+        );
+
+        // Button exact 4 edges (both a left and a right button)
+        let outer = metrics.outer_rect(client);
+        let (btns, count) = layout_buttons(outer.size.w, metrics, &theme, &rc);
+        let left_btn = btns[..count].iter().find(|b| b.kind == TitlebarButton::WindowMenu).unwrap();
+        let right_btn = btns[..count].iter().find(|b| b.kind == TitlebarButton::Close).unwrap();
+        for btn in [left_btn, right_btn] {
+            let bx = (outer.loc.x + btn.x) as f64;
+            let by = (outer.loc.y + btn.y) as f64;
+            let bw = btn.w as f64;
+            let bh = btn.h as f64;
+            assert_eq!(hit_at(bx, by, false), Some(SsdPart::Button(btn.kind)));
+            assert_eq!(
+                hit_at(bx + bw - 0.5, by + bh - 0.5, false),
+                Some(SsdPart::Button(btn.kind))
+            );
+            assert_eq!(hit_at(bx - 0.5, by + 1.0, false), Some(SsdPart::Title));
+            assert_eq!(hit_at(bx + bw, by + 1.0, false), Some(SsdPart::Title));
+            assert_eq!(hit_at(bx + 1.0, by - 0.5, false), Some(SsdPart::Title));
+            assert_eq!(hit_at(bx + 1.0, by + bh, false), Some(SsdPart::Title));
+        }
+
+        // All 4 corners from BOTH sides + 0.5px past corner_range -> straight edge
+        // TopLeft: left < 113, top < 183
+        assert_eq!(hit_at(95.0, 182.5, false), Some(SsdPart::Border(ResizeEdge::TopLeft)));
+        assert_eq!(hit_at(95.0, 183.0, false), Some(SsdPart::Border(ResizeEdge::Left)));
+        assert_eq!(hit_at(112.5, 165.0, false), Some(SsdPart::Border(ResizeEdge::TopLeft)));
+        assert_eq!(hit_at(113.0, 165.0, false), Some(SsdPart::Border(ResizeEdge::Top)));
+
+        // TopRight: right >= 387, top < 183
+        assert_eq!(hit_at(404.0, 182.5, false), Some(SsdPart::Border(ResizeEdge::TopRight)));
+        assert_eq!(hit_at(404.0, 183.0, false), Some(SsdPart::Border(ResizeEdge::Right)));
+        assert_eq!(hit_at(387.0, 165.0, false), Some(SsdPart::Border(ResizeEdge::TopRight)));
+        assert_eq!(hit_at(386.5, 165.0, false), Some(SsdPart::Border(ResizeEdge::Top)));
+
+        // BottomLeft: left < 113, bottom >= 337
+        assert_eq!(hit_at(95.0, 337.0, false), Some(SsdPart::Border(ResizeEdge::BottomLeft)));
+        assert_eq!(hit_at(95.0, 336.5, false), Some(SsdPart::Border(ResizeEdge::Left)));
+        assert_eq!(hit_at(112.5, 354.0, false), Some(SsdPart::Border(ResizeEdge::BottomLeft)));
+        assert_eq!(hit_at(113.0, 354.0, false), Some(SsdPart::Border(ResizeEdge::Bottom)));
+
+        // BottomRight: right >= 387, bottom >= 337
+        assert_eq!(hit_at(404.0, 337.0, false), Some(SsdPart::Border(ResizeEdge::BottomRight)));
+        assert_eq!(hit_at(404.0, 336.5, false), Some(SsdPart::Border(ResizeEdge::Right)));
+        assert_eq!(hit_at(387.0, 354.0, false), Some(SsdPart::Border(ResizeEdge::BottomRight)));
+        assert_eq!(hit_at(386.5, 354.0, false), Some(SsdPart::Border(ResizeEdge::Bottom)));
+    }
+
+    #[test]
+    fn render_ssd_geometry_borders_corners_hover_and_title() {
+        let mut theme = high_contrast_theme();
+        let mut rc = test_rc();
+        let font = FontRenderer::load(None);
+        let client_sz = Size::from((300, 150));
+
+        // th = 0, bw = 0 -> None
+        let none_m = SsdMetrics {
+            border_width: 0,
+            titlebar_height: 0,
+            hit_margin: 0,
+            corner_range: 0,
+        };
+        assert!(
+            render_ssd(client_sz, "", true, false, false, None, none_m, &theme, &rc, &font)
+                .titlebar
+                .is_none()
+        );
+
+        // th = 0, bw = 5 -> thin border strip (taller when shaded)
+        let bw_only = SsdMetrics {
+            border_width: 5,
+            titlebar_height: 0,
+            hit_margin: 5,
+            corner_range: 12,
+        };
+        let (_, loc, sz) =
+            render_ssd(client_sz, "", true, false, false, None, bw_only, &theme, &rc, &font)
+                .titlebar
+                .unwrap();
+        assert_eq!((loc, sz), (Point::from((-5, -5)), Size::from((310, 5))));
+        let (_, loc_s, sz_s) =
+            render_ssd(client_sz, "", true, false, true, None, bw_only, &theme, &rc, &font)
+                .titlebar
+                .unwrap();
+        assert_eq!((loc_s, sz_s), (Point::from((-5, -5)), Size::from((310, 10))));
+
+        // th = 30, bw = 0 -> borderless titlebar
+        let th_only = SsdMetrics {
+            border_width: 0,
+            titlebar_height: 30,
+            hit_margin: 0,
+            corner_range: 15,
+        };
+        let (_, loc_t, sz_t) =
+            render_ssd(client_sz, "", true, false, false, None, th_only, &theme, &rc, &font)
+                .titlebar
+                .unwrap();
+        assert_eq!((loc_t, sz_t), (Point::from((0, -30)), Size::from((300, 30))));
+
+        // Full high-contrast render
+        let metrics = test_metrics();
+        let (buf, loc, sz) =
+            render_ssd(client_sz, "", true, false, false, None, metrics, &theme, &rc, &font)
+                .titlebar
+                .unwrap();
+        assert_eq!((loc, sz), (Point::from((-5, -35)), Size::from((310, 35))));
+        assert_eq!(pixel_at(&buf, 2, 15), [255, 0, 0, 255]); // red border
+        assert_eq!(pixel_at(&buf, 150, 15), [0, 0, 255, 255]); // blue titlebar
+        assert_eq!(pixel_at(&buf, 150, 34), [255, 0, 0, 255]); // red bottom separator
+        // Corner rounding: top-left transparent, bottom-left opaque when unshaded
+        assert_eq!(pixel_at(&buf, 0, 0)[3], 0);
+        assert_eq!(pixel_at(&buf, 0, 34)[3], 255);
+
+        // Shaded: height 40, bottom-left rounded (alpha 0)
+        let (shaded_buf, _, shaded_sz) =
+            render_ssd(client_sz, "", true, false, true, None, metrics, &theme, &rc, &font)
+                .titlebar
+                .unwrap();
+        assert_eq!(shaded_sz, Size::from((310, 40)));
+        assert_eq!(pixel_at(&shaded_buf, 0, 39)[3], 0);
+
+        // Maximized: no rounding -> top-left opaque
+        let (max_buf, _, _) =
+            render_ssd(client_sz, "", true, true, false, None, metrics, &theme, &rc, &font)
+                .titlebar
+                .unwrap();
+        assert_eq!(pixel_at(&max_buf, 0, 0)[3], 255);
+
+        // Hover state changes Close button pixels
+        let (hover_buf, _, _) = render_ssd(
+            client_sz,
+            "",
+            true,
+            false,
+            false,
+            Some(TitlebarButton::Close),
+            metrics,
+            &theme,
+            &rc,
+            &font,
+        )
+        .titlebar
+        .unwrap();
+        let (btns, count) = layout_buttons(310, metrics, &theme, &rc);
+        let close = btns[..count].iter().find(|b| b.kind == TitlebarButton::Close).unwrap();
+        let mut hover_diff = false;
+        for y in close.y..close.y + close.h {
+            for x in close.x..close.x + close.w {
+                if pixel_at(&buf, x, y) != pixel_at(&hover_buf, x, y) {
+                    hover_diff = true;
+                }
+            }
+        }
+        assert!(hover_diff, "hovered Close button should differ from unhovered");
+
+        // Active vs inactive colors differ
+        let (inactive_buf, _, _) =
+            render_ssd(client_sz, "", false, false, false, None, metrics, &theme, &rc, &font)
+                .titlebar
+                .unwrap();
+        assert_ne!(pixel_at(&buf, 2, 15), pixel_at(&inactive_buf, 2, 15));
+        assert_ne!(pixel_at(&buf, 150, 15), pixel_at(&inactive_buf, 150, 15));
+
+        // Title rendering: drawn between left/right buttons, hidden when show_title=false or narrow
+        let mut label_left = metrics.border_width + theme.titlebar_padding_width + 6;
+        let mut label_right = 310 - metrics.border_width - theme.titlebar_padding_width - 6;
+        for b in &btns[..count] {
+            if b.x < 155 {
+                label_left = label_left.max(b.x + b.w + 4);
+            } else {
+                label_right = label_right.min(b.x - 4);
+            }
+        }
+        let has_bright_text = |b: &PixelBuffer, x0: i32, x1: i32| {
+            let mut found = false;
+            for y in metrics.border_width..metrics.border_width + metrics.titlebar_height - 1 {
+                for x in x0..x1 {
+                    let p = pixel_at(b, x, y);
+                    if p[0] > 100 && p[1] > 100 && p[2] > 100 {
+                        found = true;
+                    }
+                }
+            }
+            found
+        };
+
+        let (title_buf, _, _) =
+            render_ssd(client_sz, "MMMMM", true, false, false, None, metrics, &theme, &rc, &font)
+                .titlebar
+                .unwrap();
+        assert!(has_bright_text(&title_buf, label_left, label_right));
+        assert!(!has_bright_text(&title_buf, 0, label_left - 4));
+        assert!(!has_bright_text(&title_buf, label_right + 4, 310));
+
+        // show_title = false suppresses text
+        rc.show_title = false;
+        let (no_title_buf, _, _) =
+            render_ssd(client_sz, "MMMMM", true, false, false, None, metrics, &theme, &rc, &font)
+                .titlebar
+                .unwrap();
+        assert!(!has_bright_text(&no_title_buf, label_left, label_right));
+
+        // Narrow window suppresses text (label_right <= label_left + 8)
+        rc.show_title = true;
+        let narrow_buf = render_ssd(
+            Size::from((100, 150)),
+            "MMMMM",
+            true,
+            false,
+            false,
+            None,
+            metrics,
+            &theme,
+            &rc,
+            &font,
+        )
+        .titlebar
+        .unwrap()
+        .0;
+        assert!(!has_bright_text(&narrow_buf, 5, 105));
+
+        // Distinct active vs inactive font sizes produce distinct buffers when colors match
+        theme.inactive = theme.active.clone();
+        rc.font_active_window.size = 18.0;
+        rc.font_inactive_window.size = 8.0;
+        let (big_font, _, _) =
+            render_ssd(client_sz, "MMMMM", true, false, false, None, metrics, &theme, &rc, &font)
+                .titlebar
+                .unwrap();
+        let (small_font, _, _) =
+            render_ssd(client_sz, "MMMMM", false, false, false, None, metrics, &theme, &rc, &font)
+                .titlebar
+                .unwrap();
+        assert_ne!(big_font.bytes, small_font.bytes);
+    }
+}

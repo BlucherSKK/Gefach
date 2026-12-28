@@ -230,7 +230,10 @@ impl Dispatch<wl_surface::WlSurface, ()> for Binder {
     }
 }
 
-fn one_surface(display: &mut Display<GefachState>, state: &mut GefachState) -> WlSurface {
+fn one_surface(
+    display: &mut Display<GefachState>,
+    state: &mut GefachState,
+) -> (WlSurface, Connection) {
     let (server, client_sock) = UnixStream::pair().unwrap();
     let server_client =
         display.handle().insert_client(server, Arc::new(GefachClientState::default())).unwrap();
@@ -266,9 +269,7 @@ fn one_surface(display: &mut Display<GefachState>, state: &mut GefachState) -> W
         )
         .unwrap();
     let surface = WlSurface::from_id(&display.handle(), object).unwrap();
-    // The client socket has to stay open or the server drops the surface.
-    std::mem::forget(conn);
-    surface
+    (surface, conn)
 }
 
 fn point_inside(state: &GefachState, pt: Point<f64, Logical>) -> bool {
@@ -294,7 +295,7 @@ proptest! {
         let tmp = tempfile::tempdir().unwrap();
         let mut display = Display::<GefachState>::new().unwrap();
         let mut state = fresh_state(&display, tmp.path());
-        let surface = one_surface(&mut display, &mut state);
+        let (surface, _conn) = one_surface(&mut display, &mut state);
         let mode_of = |w, h| OutputModeInfo {
             width: w,
             height: h,

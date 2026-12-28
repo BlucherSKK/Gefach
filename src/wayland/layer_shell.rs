@@ -25,7 +25,7 @@ use wayland_server::backend::GlobalId;
 use wayland_server::protocol::wl_output::WlOutput;
 use wayland_server::protocol::wl_surface::WlSurface;
 use wayland_server::{
-    Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource, WEnum,
+    Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource, WEnum, Weak,
 };
 
 use crate::state::GefachState;
@@ -37,7 +37,7 @@ use crate::wayland::compositor::{
 #[derive(Debug, Clone)]
 pub struct LayerSurfaceInner {
     pub wl_surface: WlSurface,
-    pub layer_surface: Option<ZwlrLayerSurfaceV1>,
+    pub layer_surface: Option<Weak<ZwlrLayerSurfaceV1>>,
     pub namespace: String,
     pub layer: Layer,
     pub size: (u32, u32),
@@ -75,15 +75,13 @@ impl LayerSurfaceHandle {
 
     pub fn is_alive(&self) -> bool {
         let st = self.inner.lock().unwrap();
-        st.wl_surface.is_alive() && st.layer_surface.as_ref().is_some_and(Resource::is_alive)
+        st.wl_surface.is_alive() && st.layer_surface.as_ref().is_some_and(Weak::is_alive)
     }
 
     pub fn is_mapped(&self) -> bool {
         let wl = {
             let st = self.inner.lock().unwrap();
-            if !st.wl_surface.is_alive()
-                || !st.layer_surface.as_ref().is_some_and(Resource::is_alive)
-            {
+            if !st.wl_surface.is_alive() || !st.layer_surface.as_ref().is_some_and(Weak::is_alive) {
                 return false;
             }
             st.wl_surface.clone()
@@ -114,10 +112,8 @@ impl LayerSurfaceHandle {
         let mut st = self.inner.lock().unwrap();
         st.configured_size = (width, height);
         st.initial_configure_sent = true;
-        if let Some(ref ls) = st.layer_surface {
-            if ls.is_alive() {
-                ls.configure(next_serial(), width, height);
-            }
+        if let Some(ls) = st.layer_surface.as_ref().and_then(|w| w.upgrade().ok()) {
+            ls.configure(next_serial(), width, height);
         }
     }
 
@@ -380,7 +376,7 @@ impl Dispatch<ZwlrLayerShellV1, ()> for GefachState {
                 })),
             };
             let ls_res = data_init.init(id, handle.clone());
-            handle.inner.lock().unwrap().layer_surface = Some(ls_res);
+            handle.inner.lock().unwrap().layer_surface = Some(ls_res.downgrade());
             // Do NOT send configure yet — wait for first wl_surface.commit() (Waybar/GTK3 requirement).
             state.add_layer_surface(handle, output);
         }

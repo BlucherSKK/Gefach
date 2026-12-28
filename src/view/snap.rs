@@ -207,3 +207,291 @@ pub fn apply_screen_edge_resistance(
 
     Point::from((x, y))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(x: i32, y: i32, w: i32, h: i32) -> Rectangle<i32, Logical> {
+        Rectangle::new(Point::from((x, y)), Size::from((w, h)))
+    }
+
+    #[test]
+    fn snap_edge_from_direction_and_combine() {
+        let valid = [
+            (" left ", SnapEdge::Left),
+            ("RIGHT", SnapEdge::Right),
+            ("up", SnapEdge::Top),
+            (" Top ", SnapEdge::Top),
+            ("down", SnapEdge::Bottom),
+            ("Bottom", SnapEdge::Bottom),
+            ("top-left", SnapEdge::TopLeft),
+            ("TopLeft", SnapEdge::TopLeft),
+            ("top-right", SnapEdge::TopRight),
+            ("topright", SnapEdge::TopRight),
+            ("bottom-left", SnapEdge::BottomLeft),
+            ("bottomleft", SnapEdge::BottomLeft),
+            ("bottom-right", SnapEdge::BottomRight),
+            ("bottomright", SnapEdge::BottomRight),
+        ];
+        for (input, expected) in valid {
+            assert_eq!(SnapEdge::from_direction(input), Some(expected), "{input:?}");
+        }
+        for invalid in ["", "center", "diagonal", "maximize"] {
+            assert_eq!(SnapEdge::from_direction(invalid), None, "{invalid:?}");
+        }
+
+        // All 8 combine arms (both directions in each or-pattern)
+        assert_eq!(SnapEdge::Left.combine("up"), SnapEdge::TopLeft);
+        assert_eq!(SnapEdge::Left.combine("top"), SnapEdge::TopLeft);
+        assert_eq!(SnapEdge::Top.combine("left"), SnapEdge::TopLeft);
+
+        assert_eq!(SnapEdge::Left.combine("down"), SnapEdge::BottomLeft);
+        assert_eq!(SnapEdge::Left.combine("bottom"), SnapEdge::BottomLeft);
+        assert_eq!(SnapEdge::Bottom.combine("left"), SnapEdge::BottomLeft);
+
+        assert_eq!(SnapEdge::Right.combine("up"), SnapEdge::TopRight);
+        assert_eq!(SnapEdge::Right.combine("top"), SnapEdge::TopRight);
+        assert_eq!(SnapEdge::Top.combine("right"), SnapEdge::TopRight);
+
+        assert_eq!(SnapEdge::Right.combine("down"), SnapEdge::BottomRight);
+        assert_eq!(SnapEdge::Right.combine("bottom"), SnapEdge::BottomRight);
+        assert_eq!(SnapEdge::Bottom.combine("right"), SnapEdge::BottomRight);
+
+        assert_eq!(SnapEdge::TopLeft.combine("down"), SnapEdge::Left);
+        assert_eq!(SnapEdge::TopLeft.combine("bottom"), SnapEdge::Left);
+        assert_eq!(SnapEdge::BottomLeft.combine("up"), SnapEdge::Left);
+        assert_eq!(SnapEdge::BottomLeft.combine("top"), SnapEdge::Left);
+
+        assert_eq!(SnapEdge::TopRight.combine("down"), SnapEdge::Right);
+        assert_eq!(SnapEdge::TopRight.combine("bottom"), SnapEdge::Right);
+        assert_eq!(SnapEdge::BottomRight.combine("up"), SnapEdge::Right);
+        assert_eq!(SnapEdge::BottomRight.combine("top"), SnapEdge::Right);
+
+        assert_eq!(SnapEdge::TopLeft.combine("right"), SnapEdge::Top);
+        assert_eq!(SnapEdge::TopRight.combine("left"), SnapEdge::Top);
+
+        assert_eq!(SnapEdge::BottomLeft.combine("right"), SnapEdge::Bottom);
+        assert_eq!(SnapEdge::BottomRight.combine("left"), SnapEdge::Bottom);
+
+        // Fallback to from_direction, then self
+        assert_eq!(SnapEdge::Left.combine(" RIGHT "), SnapEdge::Right);
+        assert_eq!(SnapEdge::TopRight.combine("bogus"), SnapEdge::TopRight);
+    }
+
+    #[test]
+    fn snap_outer_geometry_all_edges_and_clamping() {
+        let usable = rect(50, 80, 1000, 600);
+        // gap = 10 -> x=60, y=90, w=980, h=580, half_w=485, half_h=285
+        let cases = [
+            (SnapEdge::Maximize, rect(60, 90, 980, 580)),
+            (SnapEdge::Left, rect(60, 90, 485, 580)),
+            (SnapEdge::Right, rect(555, 90, 485, 580)),
+            (SnapEdge::Top, rect(60, 90, 980, 285)),
+            (SnapEdge::Bottom, rect(60, 385, 980, 285)),
+            (SnapEdge::TopLeft, rect(60, 90, 485, 285)),
+            (SnapEdge::TopRight, rect(555, 90, 485, 285)),
+            (SnapEdge::BottomLeft, rect(60, 385, 485, 285)),
+            (SnapEdge::BottomRight, rect(555, 385, 485, 285)),
+        ];
+        for (edge, expected) in cases {
+            assert_eq!(snap_outer_geometry(edge, usable, 10), expected, "{edge:?}");
+        }
+
+        // Negative gap clamped to 0
+        assert_eq!(
+            snap_outer_geometry(SnapEdge::Maximize, usable, -20),
+            snap_outer_geometry(SnapEdge::Maximize, usable, 0)
+        );
+        assert_eq!(snap_outer_geometry(SnapEdge::Maximize, usable, -20), usable);
+
+        // Tiny usable clamps w/h to 100 and half_w/half_h to 50
+        let tiny = rect(10, 20, 80, 80);
+        assert_eq!(snap_outer_geometry(SnapEdge::Maximize, tiny, 10), rect(20, 30, 100, 100));
+        assert_eq!(snap_outer_geometry(SnapEdge::TopLeft, tiny, 10), rect(20, 30, 50, 50));
+    }
+
+    #[test]
+    fn outer_to_client_and_region_geometry() {
+        let metrics = SsdMetrics {
+            border_width: 5,
+            titlebar_height: 30,
+            hit_margin: 9,
+            corner_range: 18,
+        };
+        assert_eq!(
+            outer_to_client_rect(rect(100, 200, 400, 300), metrics),
+            rect(105, 235, 390, 260)
+        );
+        assert_eq!(outer_to_client_rect(rect(100, 200, 4, 10), metrics), rect(105, 235, 1, 1));
+
+        let usable = rect(50, 80, 1000, 600);
+        let region = RegionConfig {
+            name: "r".into(),
+            x_percent: 10.0,
+            y_percent: 25.0,
+            width_percent: 40.0,
+            height_percent: 50.0,
+        };
+        assert_eq!(region_outer_geometry(&region, usable), rect(150, 230, 400, 300));
+
+        let tiny = RegionConfig {
+            name: "tiny".into(),
+            x_percent: 0.0,
+            y_percent: 0.0,
+            width_percent: 1.0,
+            height_percent: 1.0,
+        };
+        assert_eq!(region_outer_geometry(&tiny, usable), rect(50, 80, 50, 50));
+    }
+
+    #[test]
+    fn detect_snap_edge_all_zones_and_boundaries() {
+        let usable = rect(100, 50, 800, 600); // right=900, bottom=650
+        let mut rc = RcXml::default();
+        rc.snap_range_outer = 0;
+        rc.snap_corner_range = 30;
+        rc.snap_top_maximize = true;
+        assert_eq!(detect_snap_edge(Point::from((100.0, 50.0)), usable, &rc), None);
+
+        rc.snap_range_outer = -5;
+        assert_eq!(detect_snap_edge(Point::from((100.0, 50.0)), usable, &rc), None);
+
+        rc.snap_range_outer = 10;
+        // Straight edges + exact boundaries (<= and >=)
+        assert_eq!(
+            detect_snap_edge(Point::from((110.0, 350.0)), usable, &rc),
+            Some(SnapEdge::Left)
+        );
+        assert_eq!(detect_snap_edge(Point::from((110.5, 350.0)), usable, &rc), None);
+
+        assert_eq!(
+            detect_snap_edge(Point::from((890.0, 350.0)), usable, &rc),
+            Some(SnapEdge::Right)
+        );
+        assert_eq!(detect_snap_edge(Point::from((889.5, 350.0)), usable, &rc), None);
+
+        assert_eq!(
+            detect_snap_edge(Point::from((500.0, 60.0)), usable, &rc),
+            Some(SnapEdge::Maximize)
+        );
+        assert_eq!(detect_snap_edge(Point::from((500.0, 60.5)), usable, &rc), None);
+
+        rc.snap_top_maximize = false;
+        assert_eq!(detect_snap_edge(Point::from((500.0, 60.0)), usable, &rc), Some(SnapEdge::Top));
+
+        assert_eq!(
+            detect_snap_edge(Point::from((500.0, 640.0)), usable, &rc),
+            Some(SnapEdge::Bottom)
+        );
+        assert_eq!(detect_snap_edge(Point::from((500.0, 639.5)), usable, &rc), None);
+
+        // Corners at exact boundary + 0.5px past corner_range -> straight edge
+        assert_eq!(
+            detect_snap_edge(Point::from((110.0, 80.0)), usable, &rc),
+            Some(SnapEdge::TopLeft)
+        );
+        assert_eq!(detect_snap_edge(Point::from((110.0, 80.5)), usable, &rc), Some(SnapEdge::Left));
+        assert_eq!(
+            detect_snap_edge(Point::from((110.0, 620.0)), usable, &rc),
+            Some(SnapEdge::BottomLeft)
+        );
+        assert_eq!(
+            detect_snap_edge(Point::from((110.0, 619.5)), usable, &rc),
+            Some(SnapEdge::Left)
+        );
+        assert_eq!(
+            detect_snap_edge(Point::from((890.0, 80.0)), usable, &rc),
+            Some(SnapEdge::TopRight)
+        );
+        assert_eq!(
+            detect_snap_edge(Point::from((890.0, 80.5)), usable, &rc),
+            Some(SnapEdge::Right)
+        );
+        assert_eq!(
+            detect_snap_edge(Point::from((890.0, 620.0)), usable, &rc),
+            Some(SnapEdge::BottomRight)
+        );
+        assert_eq!(
+            detect_snap_edge(Point::from((890.0, 619.5)), usable, &rc),
+            Some(SnapEdge::Right)
+        );
+
+        // snap_corner_range < snap_range_outer uses max(corner, range)
+        rc.snap_corner_range = 5;
+        assert_eq!(
+            detect_snap_edge(Point::from((105.0, 58.0)), usable, &rc),
+            Some(SnapEdge::TopLeft)
+        );
+        assert_eq!(detect_snap_edge(Point::from((105.0, 60.5)), usable, &rc), Some(SnapEdge::Left));
+
+        assert_eq!(detect_snap_edge(Point::from((500.0, 350.0)), usable, &rc), None);
+    }
+
+    #[test]
+    fn apply_screen_edge_resistance_all_edges() {
+        let usable = rect(100, 50, 800, 600); // right=900, bottom=650
+        let size = Size::from((200, 150));
+        let prop = |x: i32, y: i32| Rectangle::new(Point::from((x, y)), size);
+
+        assert_eq!(apply_screen_edge_resistance(prop(105, 55), usable, 0), Point::from((105, 55)));
+        assert_eq!(apply_screen_edge_resistance(prop(105, 55), usable, -5), Point::from((105, 55)));
+
+        // Left edge (100)
+        assert_eq!(
+            apply_screen_edge_resistance(prop(120, 300), usable, 20),
+            Point::from((100, 300))
+        );
+        assert_eq!(
+            apply_screen_edge_resistance(prop(80, 300), usable, 20),
+            Point::from((100, 300))
+        );
+        assert_eq!(
+            apply_screen_edge_resistance(prop(121, 300), usable, 20),
+            Point::from((121, 300))
+        );
+        assert_eq!(apply_screen_edge_resistance(prop(79, 300), usable, 20), Point::from((79, 300)));
+
+        // Right edge (900 - 200 = 700)
+        assert_eq!(
+            apply_screen_edge_resistance(prop(720, 300), usable, 20),
+            Point::from((700, 300))
+        );
+        assert_eq!(
+            apply_screen_edge_resistance(prop(680, 300), usable, 20),
+            Point::from((700, 300))
+        );
+        assert_eq!(
+            apply_screen_edge_resistance(prop(721, 300), usable, 20),
+            Point::from((721, 300))
+        );
+        assert_eq!(
+            apply_screen_edge_resistance(prop(679, 300), usable, 20),
+            Point::from((679, 300))
+        );
+
+        // Top edge (50)
+        assert_eq!(apply_screen_edge_resistance(prop(300, 70), usable, 20), Point::from((300, 50)));
+        assert_eq!(apply_screen_edge_resistance(prop(300, 30), usable, 20), Point::from((300, 50)));
+        assert_eq!(apply_screen_edge_resistance(prop(300, 71), usable, 20), Point::from((300, 71)));
+        assert_eq!(apply_screen_edge_resistance(prop(300, 29), usable, 20), Point::from((300, 29)));
+
+        // Bottom edge (650 - 150 = 500)
+        assert_eq!(
+            apply_screen_edge_resistance(prop(300, 520), usable, 20),
+            Point::from((300, 500))
+        );
+        assert_eq!(
+            apply_screen_edge_resistance(prop(300, 480), usable, 20),
+            Point::from((300, 500))
+        );
+        assert_eq!(
+            apply_screen_edge_resistance(prop(300, 521), usable, 20),
+            Point::from((300, 521))
+        );
+        assert_eq!(
+            apply_screen_edge_resistance(prop(300, 479), usable, 20),
+            Point::from((300, 479))
+        );
+    }
+}

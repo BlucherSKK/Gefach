@@ -43,7 +43,7 @@ use wayland_protocols_misc::server_decoration::server::{
 use wayland_server::backend::GlobalId;
 use wayland_server::protocol::wl_surface::WlSurface;
 use wayland_server::{
-    Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource, WEnum,
+    Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource, WEnum, Weak,
 };
 
 use crate::config::DecorationMode;
@@ -111,15 +111,15 @@ impl PositionerState {
 pub struct XdgSurfaceData {
     pub wl_surface: Option<WlSurface>,
     pub geometry: Option<Rectangle<i32, Logical>>,
-    pub xdg_surface: Option<XdgSurface>,
+    pub xdg_surface: Option<Weak<XdgSurface>>,
 }
 
 #[derive(Debug, Default)]
 pub struct ToplevelInner {
     pub wl_surface: Option<WlSurface>,
-    pub xdg_surface: Option<XdgSurface>,
-    pub xdg_toplevel: Option<XdgToplevel>,
-    pub decoration: Option<ZxdgToplevelDecorationV1>,
+    pub xdg_surface: Option<Weak<XdgSurface>>,
+    pub xdg_toplevel: Option<Weak<XdgToplevel>>,
+    pub decoration: Option<Weak<ZxdgToplevelDecorationV1>>,
     pub title: String,
     pub title_serial: u64,
     pub app_id: String,
@@ -236,30 +236,24 @@ impl ToplevelHandle {
         if st.activated {
             push_state(XdgState::Activated);
         }
-        if let Some(ref deco) = st.decoration {
-            if deco.is_alive() {
-                if let Some(mode) = st.decoration_mode {
-                    deco.configure(mode);
-                }
+        if let Some(deco) = st.decoration.as_ref().and_then(|w| w.upgrade().ok()) {
+            if let Some(mode) = st.decoration_mode {
+                deco.configure(mode);
             }
         }
-        if let Some(ref tl) = st.xdg_toplevel {
-            if tl.is_alive() {
-                tl.configure(w, h, states);
-            }
+        if let Some(tl) = st.xdg_toplevel.as_ref().and_then(|w| w.upgrade().ok()) {
+            tl.configure(w, h, states);
         }
-        if let Some(ref xs) = st.xdg_surface {
-            if xs.is_alive() {
-                xs.configure(next_serial());
-            }
+        if let Some(xs) = st.xdg_surface.as_ref().and_then(|w| w.upgrade().ok()) {
+            xs.configure(next_serial());
         }
     }
 
     pub fn send_close(&self) {
-        if let Some(ref tl) = self.inner.lock().unwrap().xdg_toplevel {
-            if tl.is_alive() {
-                tl.close();
-            }
+        if let Some(tl) =
+            self.inner.lock().unwrap().xdg_toplevel.as_ref().and_then(|w| w.upgrade().ok())
+        {
+            tl.close();
         }
     }
 
@@ -396,7 +390,7 @@ impl Dispatch<XdgWmBase, ()> for GefachState {
                     xdg_surface: None,
                 }));
                 let xs = data_init.init(id, sd.clone());
-                sd.lock().unwrap().xdg_surface = Some(xs);
+                sd.lock().unwrap().xdg_surface = Some(xs.downgrade());
             }
             xdg_wm_base::Request::Pong {
                 ..
@@ -476,7 +470,7 @@ impl Dispatch<XdgSurface, Arc<Mutex<XdgSurfaceData>>> for GefachState {
                 let handle = ToplevelHandle {
                     inner: Arc::new(Mutex::new(ToplevelInner {
                         wl_surface: wl,
-                        xdg_surface: Some(resource.clone()),
+                        xdg_surface: Some(resource.downgrade()),
                         xdg_toplevel: None,
                         decoration: None,
                         title: String::new(),
@@ -494,7 +488,7 @@ impl Dispatch<XdgSurface, Arc<Mutex<XdgSurfaceData>>> for GefachState {
                     })),
                 };
                 let tl = data_init.init(id, handle.clone());
-                handle.inner.lock().unwrap().xdg_toplevel = Some(tl);
+                handle.inner.lock().unwrap().xdg_toplevel = Some(tl.downgrade());
                 handle.send_configure();
                 state.register_new_view(handle, ssd_enabled);
             }
@@ -860,7 +854,7 @@ impl Dispatch<ZxdgDecorationManagerV1, ()> for GefachState {
             deco.configure(mode);
             {
                 let mut inner = handle.inner.lock().unwrap();
-                inner.decoration = Some(deco);
+                inner.decoration = Some(deco.downgrade());
                 inner.decoration_mode = Some(mode);
             }
             handle.send_configure();

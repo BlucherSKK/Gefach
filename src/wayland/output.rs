@@ -22,7 +22,9 @@ use wayland_protocols::xdg::xdg_output::zv1::server::{
 };
 use wayland_server::backend::GlobalId;
 use wayland_server::protocol::wl_output::{self, Mode as WlMode, WlOutput};
-use wayland_server::{Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource};
+use wayland_server::{
+    Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource, Weak,
+};
 
 use crate::state::GefachState;
 use crate::types::{Point, Size, Subpixel, Transform};
@@ -46,8 +48,8 @@ pub struct OutputInner {
     pub transform: Transform,
     pub scale: f64,
     pub location: Point<i32, crate::types::Logical>,
-    pub resources: Vec<WlOutput>,
-    pub xdg_outputs: Vec<ZxdgOutputV1>,
+    pub resources: Vec<Weak<WlOutput>>,
+    pub xdg_outputs: Vec<Weak<ZxdgOutputV1>>,
 }
 
 #[derive(Clone)]
@@ -103,8 +105,8 @@ impl OutputHandle {
             .unwrap()
             .resources
             .iter()
-            .find(|r| r.is_alive() && r.client().as_ref() == Some(client))
-            .cloned()
+            .filter_map(|w| w.upgrade().ok())
+            .find(|r| r.client().as_ref() == Some(client))
     }
 
     pub fn scale(&self) -> f64 {
@@ -164,8 +166,8 @@ impl OutputHandle {
             .unwrap()
             .resources
             .iter()
-            .filter(|r| r.client().as_ref() == Some(client) && r.is_alive())
-            .cloned()
+            .filter_map(|w| w.upgrade().ok())
+            .filter(|r| r.client().as_ref() == Some(client))
             .collect()
     }
 
@@ -232,10 +234,14 @@ impl OutputHandle {
 
     fn broadcast(inner: &OutputInner) {
         for xr in &inner.xdg_outputs {
-            Self::send_to_xdg_output(inner, xr);
+            if let Ok(xr) = xr.upgrade() {
+                Self::send_to_xdg_output(inner, &xr);
+            }
         }
         for r in &inner.resources {
-            Self::send_to_wl_output(inner, r);
+            if let Ok(r) = r.upgrade() {
+                Self::send_to_wl_output(inner, &r);
+            }
         }
     }
 }
@@ -264,8 +270,8 @@ impl GlobalDispatch<WlOutput, OutputHandle> for GefachState {
     ) {
         let wl = data_init.init(resource, output.clone());
         let mut inner = output.inner.lock().unwrap();
-        inner.resources.retain(Resource::is_alive);
-        inner.resources.push(wl.clone());
+        inner.resources.retain(Weak::is_alive);
+        inner.resources.push(wl.downgrade());
         let snap = inner.clone();
         drop(inner);
         OutputHandle::send_to_wl_output(&snap, &wl);
@@ -331,8 +337,8 @@ impl Dispatch<ZxdgOutputManagerV1, ()> for GefachState {
             };
             let xo = data_init.init(id, Some(handle.clone()));
             let mut inner = handle.inner.lock().unwrap();
-            inner.xdg_outputs.retain(Resource::is_alive);
-            inner.xdg_outputs.push(xo.clone());
+            inner.xdg_outputs.retain(Weak::is_alive);
+            inner.xdg_outputs.push(xo.downgrade());
             let snap = inner.clone();
             drop(inner);
             OutputHandle::send_to_xdg_output(&snap, &xo);
@@ -369,5 +375,155 @@ impl Dispatch<ZxdgOutputV1, Option<OutputHandle>> for GefachState {
         if let Some(h) = data {
             h.inner.lock().unwrap().xdg_outputs.retain(|r| r != resource && r.is_alive());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixStream;
+    use wayland_client::protocol::wl_registry;
+    use wayland_client::{Connection, Dispatch as ClientDispatch, QueueHandle};
+    use wayland_server::Display;
+
+    use crate::output::{OutputModeInfo, OutputState};
+    use crate::state::GefachClientState;
+
+    #[derive(Default)]
+    struct OutputClient {
+        wl_out: Option<wayland_client::protocol::wl_output::WlOutput>,
+        xdg_mgr: Option<
+            wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_manager_v1::ZxdgOutputManagerV1,
+        >,
+        xdg_out: Option<
+            wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_v1::ZxdgOutputV1,
+        >,
+    }
+
+    impl ClientDispatch<wl_registry::WlRegistry, ()> for OutputClient {
+        fn event(
+            state: &mut Self,
+            reg: &wl_registry::WlRegistry,
+            event: wl_registry::Event,
+            _: &(),
+            _: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            if let wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } = event
+            {
+                match interface.as_str() {
+                    "wl_output" if state.wl_out.is_none() => {
+                        state.wl_out = Some(reg.bind(name, version.min(4), qh, ()));
+                    }
+                    "zxdg_output_manager_v1" if state.xdg_mgr.is_none() => {
+                        state.xdg_mgr = Some(reg.bind(name, version.min(3), qh, ()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    macro_rules! ignore_events {
+        ($($iface:ty),* $(,)?) => {$(
+            impl ClientDispatch<$iface, ()> for OutputClient {
+                fn event(
+                    _: &mut Self,
+                    _: &$iface,
+                    _: <$iface as wayland_client::Proxy>::Event,
+                    _: &(),
+                    _: &Connection,
+                    _: &QueueHandle<Self>,
+                ) {
+                }
+            }
+        )*};
+    }
+
+    ignore_events!(
+        wayland_client::protocol::wl_output::WlOutput,
+        wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_manager_v1::ZxdgOutputManagerV1,
+        wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_v1::ZxdgOutputV1,
+    );
+
+    #[test]
+    fn dropping_display_with_bound_outputs_releases_output_inner() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut display: Display<GefachState> = Display::new().unwrap();
+        let mut dh = display.handle();
+        let mut state = GefachState::new(
+            dh.clone(),
+            "output-cycle".into(),
+            None,
+            Some(tmp.path().to_path_buf()),
+            false,
+        );
+        let mode = OutputModeInfo {
+            width: 800,
+            height: 600,
+            refresh_mhz: 60_000,
+            preferred: true,
+        };
+        state.outputs.push(OutputState::new(
+            &dh,
+            "TEST-0".into(),
+            "test0".into(),
+            (200, 150),
+            Subpixel::Unknown,
+            vec![mode],
+            mode,
+            Point::new(0, 0),
+            Transform::Normal,
+            1.0,
+            true,
+        ));
+        let weak_inner = Arc::downgrade(&state.outputs[0].output.inner);
+
+        let (server, client) = UnixStream::pair().unwrap();
+        dh.insert_client(server, Arc::new(GefachClientState::default())).unwrap();
+        let conn = Connection::from_socket(client).unwrap();
+        let mut eq = conn.new_event_queue::<OutputClient>();
+        let qh = eq.handle();
+        let _reg = conn.display().get_registry(&qh, ());
+        let mut cli = OutputClient::default();
+
+        for _ in 0..4 {
+            let _ = conn.flush();
+            display.dispatch_clients(&mut state).unwrap();
+            let _ = display.flush_clients();
+            eq.dispatch_pending(&mut cli).unwrap();
+            if let Some(g) = eq.prepare_read() {
+                let _ = g.read();
+            }
+            eq.dispatch_pending(&mut cli).unwrap();
+        }
+        let wl_out = cli.wl_out.clone().expect("wl_output");
+        cli.xdg_out = Some(cli.xdg_mgr.as_ref().unwrap().get_xdg_output(&wl_out, &qh, ()));
+        for _ in 0..4 {
+            let _ = conn.flush();
+            display.dispatch_clients(&mut state).unwrap();
+            let _ = display.flush_clients();
+            eq.dispatch_pending(&mut cli).unwrap();
+            if let Some(g) = eq.prepare_read() {
+                let _ = g.read();
+            }
+            eq.dispatch_pending(&mut cli).unwrap();
+        }
+
+        // Drop client, state, and display without dispatching client disconnect.
+        drop(wl_out);
+        drop(cli);
+        drop(qh);
+        drop(eq);
+        drop(conn);
+        drop(dh);
+        drop(state);
+        drop(display);
+
+        assert_eq!(weak_inner.strong_count(), 0);
     }
 }

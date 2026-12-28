@@ -33,7 +33,9 @@ use wayland_server::protocol::wl_region::{self, WlRegion};
 use wayland_server::protocol::wl_subcompositor::{self, WlSubcompositor};
 use wayland_server::protocol::wl_subsurface::{self, WlSubsurface};
 use wayland_server::protocol::wl_surface::{self, WlSurface};
-use wayland_server::{Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource};
+use wayland_server::{
+    Client, DataInit, Dispatch, DisplayHandle, GlobalDispatch, New, Resource, Weak,
+};
 
 use crate::state::GefachState;
 use crate::types::{Logical, Point, Rectangle, Size};
@@ -129,9 +131,9 @@ pub struct SurfaceState {
     pub frame_callbacks: Vec<WlCallback>,
     pub pending: SurfacePending,
     pub subsurfaces: Vec<WlSurface>,
-    pub subsurface_parent: Option<WlSurface>,
+    pub subsurface_parent: Option<Weak<WlSurface>>,
     pub subsurface_pos: Point<i32, Logical>,
-    pub fractional_scales: Vec<WpFractionalScaleV1>,
+    pub fractional_scales: Vec<Weak<WpFractionalScaleV1>>,
     /// Premultiplied opacity from `wp_alpha_modifier_v1`. 1.0 is unchanged.
     pub alpha: f32,
     /// Fullscreen client asked to present without waiting for vblank.
@@ -232,9 +234,11 @@ impl SurfaceData {
         if let Some(d) = Self::of(surface) {
             let scaled = (scale.max(0.1) * 120.0).round().max(1.0) as u32;
             let mut st = d.inner.lock().unwrap();
-            st.fractional_scales.retain(Resource::is_alive);
+            st.fractional_scales.retain(Weak::is_alive);
             for fs in &st.fractional_scales {
-                fs.preferred_scale(scaled);
+                if let Ok(fs) = fs.upgrade() {
+                    fs.preferred_scale(scaled);
+                }
             }
         }
     }
@@ -596,7 +600,13 @@ impl Dispatch<WlSurface, SurfaceData> for GefachState {
             }
             wl_surface::Request::Destroy => {
                 data.inner.lock().unwrap().buffer = None;
-                let parent = data.inner.lock().unwrap().subsurface_parent.take();
+                let parent = data
+                    .inner
+                    .lock()
+                    .unwrap()
+                    .subsurface_parent
+                    .take()
+                    .and_then(|w| w.upgrade().ok());
                 if let Some(p) = parent {
                     if let Some(pd) = SurfaceData::of(&p) {
                         pd.inner.lock().unwrap().subsurfaces.retain(|s| s != resource);
@@ -662,7 +672,7 @@ impl Dispatch<WlSubcompositor, ()> for GefachState {
             if let Some(sd) = SurfaceData::of(&surface) {
                 let mut st = sd.inner.lock().unwrap();
                 st.role = SurfaceRole::Subsurface;
-                st.subsurface_parent = Some(parent.clone());
+                st.subsurface_parent = Some(parent.downgrade());
             }
             if let Some(pd) = SurfaceData::of(&parent) {
                 let mut pst = pd.inner.lock().unwrap();
@@ -699,6 +709,7 @@ impl Dispatch<WlSubsurface, WlSurface> for GefachState {
             } => {
                 if let Some(parent) = SurfaceData::of(surface)
                     .and_then(|d| d.inner.lock().unwrap().subsurface_parent.clone())
+                    .and_then(|w| w.upgrade().ok())
                 {
                     if let Some(pd) = SurfaceData::of(&parent) {
                         let mut pst = pd.inner.lock().unwrap();
@@ -718,6 +729,7 @@ impl Dispatch<WlSubsurface, WlSurface> for GefachState {
             } => {
                 if let Some(parent) = SurfaceData::of(surface)
                     .and_then(|d| d.inner.lock().unwrap().subsurface_parent.clone())
+                    .and_then(|w| w.upgrade().ok())
                 {
                     if let Some(pd) = SurfaceData::of(&parent) {
                         let mut pst = pd.inner.lock().unwrap();
@@ -730,6 +742,7 @@ impl Dispatch<WlSubsurface, WlSurface> for GefachState {
             wl_subsurface::Request::Destroy => {
                 if let Some(parent) = SurfaceData::of(surface)
                     .and_then(|d| d.inner.lock().unwrap().subsurface_parent.take())
+                    .and_then(|w| w.upgrade().ok())
                 {
                     if let Some(pd) = SurfaceData::of(&parent) {
                         pd.inner.lock().unwrap().subsurfaces.retain(|s| s != surface);
@@ -853,7 +866,7 @@ impl Dispatch<WpFractionalScaleManagerV1, ()> for GefachState {
             let fs = data_init.init(id, surface.clone());
             let scale = state.primary_output_index().map(|i| state.outputs[i].scale).unwrap_or(1.0);
             if let Some(sd) = SurfaceData::of(&surface) {
-                sd.inner.lock().unwrap().fractional_scales.push(fs.clone());
+                sd.inner.lock().unwrap().fractional_scales.push(fs.downgrade());
             }
             fs.preferred_scale((scale.max(0.1) * 120.0).round().max(1.0) as u32);
         }
@@ -872,7 +885,11 @@ impl Dispatch<WpFractionalScaleV1, WlSurface> for GefachState {
     ) {
         if let wp_fractional_scale_v1::Request::Destroy = request {
             if let Some(sd) = SurfaceData::of(surface) {
-                sd.inner.lock().unwrap().fractional_scales.retain(|r| r != resource);
+                sd.inner
+                    .lock()
+                    .unwrap()
+                    .fractional_scales
+                    .retain(|r| r != resource && r.is_alive());
             }
         }
     }

@@ -4580,7 +4580,15 @@ fn layer_shell_keyboard_interactivity_focus_and_restore() {
     drop(surf_c);
     drop(buf_c);
     drop(c);
+    drop(qh_c);
     drop(eq_c);
+    // Force EPOLLHUP synchronously even if a parallel test is mid-fork().
+    {
+        use std::os::fd::{AsFd, AsRawFd};
+        unsafe {
+            libc::shutdown(conn_c.as_fd().as_raw_fd(), libc::SHUT_RDWR);
+        }
+    }
     drop(conn_c);
     pump(&mut display, &mut state, &mut [(&conn_a, &mut eq_a, &mut a)]);
     assert_eq!(a.kb_events.last().map(String::as_str), Some("enter"));
