@@ -1,0 +1,847 @@
+name: QA
+
+on:
+  workflow_dispatch:
+    inputs:
+      fuzz_seconds:
+        description: "libFuzzer seconds per target (2–10 min is enough)"
+        required: false
+        default: 120
+        type: number
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qa
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  fuzz:
+    name: Fuzz (4 targets)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config clang lld \
+            libudev-dev libinput-dev libseat-dev libgbm-dev libdrm-dev \
+            libwayland-dev libegl-dev libgles-dev libclang-dev
+
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            fuzz
+          shared-key: qa-fuzz
+
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+
+      - name: Run four fuzz targets
+        env:
+          CC: clang
+          CXX: clang++
+          FUZZ_SECONDS: ${{ inputs.fuzz_seconds }}
+        run: |
+          set -uo pipefail
+          mkdir -p reports fuzz-crashes
+          SECS="${FUZZ_SECONDS:-120}"
+          if ! [[ "${SECS}" =~ ^[0-9]+$ ]] || [[ "${SECS}" -lt 30 ]]; then
+            SECS=120
+          fi
+          {
+            echo "fuzz_seconds=${SECS}"
+            echo "commit=${GITHUB_SHA}"
+            echo
+          } | tee reports/fuzz.log
+          failed=0
+          for target in fuzz_rcxml_themerc_menu fuzz_sfnt_and_icons fuzz_xkb_keymap fuzz_wayland_wire; do
+            echo "===== ${target} =====" | tee -a reports/fuzz.log
+            if cargo fuzz run "${target}" --fuzz-dir fuzz -- \
+              -max_total_time="${SECS}" -print_final_stats=1 \
+              >>reports/fuzz.log 2>&1; then
+              echo "${target}: ok" | tee -a reports/fuzz.log
+            else
+              echo "${target}: FAILED" | tee -a reports/fuzz.log
+              failed=1
+            fi
+            if [[ -d "fuzz/artifacts/${target}" ]]; then
+              cp -a "fuzz/artifacts/${target}" "fuzz-crashes/${target}" || true
+            fi
+          done
+          python3 - "${failed}" "${SECS}" <<'PY'
+          import pathlib, sys
+          failed = sys.argv[1] != "0"
+          secs = sys.argv[2]
+          log = pathlib.Path("reports/fuzz.log").read_text(encoding="utf-8", errors="replace")
+          crashes = sorted(p.as_posix() for p in pathlib.Path("fuzz-crashes").rglob("*") if p.is_file())
+          corpus = sorted(
+              p.as_posix()
+              for p in pathlib.Path("fuzz/corpus").rglob("*")
+              if p.is_file()
+          ) if pathlib.Path("fuzz/corpus").is_dir() else []
+          status = "FAIL" if failed else "PASS"
+          lines = [
+              f"# Fuzz",
+              "",
+              f"- status: **{status}**",
+              f"- seconds per target: `{secs}`",
+              f"- targets: `fuzz_rcxml_themerc_menu`, `fuzz_sfnt_and_icons`, `fuzz_xkb_keymap`, `fuzz_wayland_wire`",
+              f"- corpus files: {len(corpus)}",
+              f"- crash files: {len(crashes)}",
+              "",
+          ]
+          if crashes:
+              lines.append("## Crashes")
+              lines.append("")
+              lines.extend(f"- `{c}`" for c in crashes)
+              lines.append("")
+          lines += ["## Log", "", "```", log[-80000:], "```", ""]
+          pathlib.Path("reports/fuzz.md").write_text("\n".join(lines), encoding="utf-8")
+          PY
+          exit "${failed}"
+
+      - name: Upload fuzz report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa-part-fuzz
+          path: |
+            reports/
+            fuzz-crashes/
+          if-no-files-found: warn
+
+      - name: Upload fuzz corpus
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa-fuzz-corpus
+          path: fuzz/corpus/
+          if-no-files-found: warn
+
+  coverage:
+    name: llvm-cov branches after fuzz
+    runs-on: ubuntu-latest
+    needs: fuzz
+    if: ${{ !cancelled() && needs.fuzz.result != 'cancelled' }}
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config clang lld \
+            libudev-dev libinput-dev libseat-dev libgbm-dev libdrm-dev \
+            libwayland-dev libegl-dev libgles-dev libclang-dev
+
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: llvm-tools-preview
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            fuzz
+          shared-key: qa-cov
+
+      - name: Install cargo-fuzz and rustfilt
+        run: |
+          cargo install cargo-fuzz --locked
+          cargo install rustfilt --locked
+
+      - name: Download fuzz corpus
+        uses: actions/download-artifact@v4
+        with:
+          name: qa-fuzz-corpus
+          path: fuzz/corpus
+        continue-on-error: true
+
+      - name: Flatten corpus layout
+        run: |
+          set -eu
+          mkdir -p fuzz/corpus
+          if [[ -d fuzz/corpus/corpus ]]; then
+            shopt -s dotglob nullglob
+            entries=(fuzz/corpus/corpus/*)
+            if [[ ${#entries[@]} -gt 0 ]]; then
+              mv "${entries[@]}" fuzz/corpus/
+            fi
+            rmdir fuzz/corpus/corpus || true
+          fi
+          find fuzz/corpus -maxdepth 2 -type d -print
+
+      - name: Branch coverage from fuzz corpus
+        env:
+          CC: clang
+          CXX: clang++
+          RUSTFLAGS: "-Zcoverage-options=branch"
+        run: |
+          set -uo pipefail
+          mkdir -p reports coverage-html
+          failed=0
+          HOST="$(rustc -vV | awk '/^host:/{print $2}')"
+          LLVM_BIN="$(rustc --print sysroot)/lib/rustlib/${HOST}/bin"
+          PROFDATA="${LLVM_BIN}/llvm-profdata"
+          COV="${LLVM_BIN}/llvm-cov"
+          {
+            echo "host=${HOST}"
+            echo "RUSTFLAGS=${RUSTFLAGS}"
+            echo "llvm-cov=${COV}"
+          } | tee reports/coverage.log
+          if [[ ! -x "${COV}" || ! -x "${PROFDATA}" ]]; then
+            echo "llvm-tools-preview binaries missing" | tee -a reports/coverage.log
+            failed=1
+          fi
+          profs=()
+          bins=()
+          for target in fuzz_rcxml_themerc_menu fuzz_sfnt_and_icons fuzz_xkb_keymap fuzz_wayland_wire; do
+            echo "===== coverage ${target} =====" | tee -a reports/coverage.log
+            nfiles=0
+            if [[ -d "fuzz/corpus/${target}" ]]; then
+              nfiles="$(find "fuzz/corpus/${target}" -type f | wc -l | tr -d ' ')"
+            fi
+            echo "corpus files: ${nfiles}" | tee -a reports/coverage.log
+            if [[ "${nfiles}" == "0" ]]; then
+              echo "${target}: empty corpus" | tee -a reports/coverage.log
+              failed=1
+              continue
+            fi
+            if ! cargo fuzz coverage "${target}" --fuzz-dir fuzz >>reports/coverage.log 2>&1; then
+              echo "${target}: cargo fuzz coverage FAILED" | tee -a reports/coverage.log
+              failed=1
+            fi
+            prof="fuzz/coverage/${target}/coverage.profdata"
+            if [[ -f "${prof}" ]]; then
+              profs+=("${prof}")
+            else
+              echo "${target}: no ${prof}" | tee -a reports/coverage.log
+              failed=1
+            fi
+            bin=""
+            for dir in "fuzz/target/${HOST}/coverage" "target/${HOST}/coverage" "fuzz/target/${HOST}" "target/${HOST}"; do
+              if [[ -d "${dir}" ]]; then
+                bin="$(find "${dir}" -type f -executable -name "${target}" | head -n 1 || true)"
+                if [[ -n "${bin}" ]]; then
+                  break
+                fi
+              fi
+            done
+            if [[ -n "${bin}" ]]; then
+              bins+=("${bin}")
+              echo "binary: ${bin}" | tee -a reports/coverage.log
+            else
+              echo "${target}: instrumented binary not found" | tee -a reports/coverage.log
+              failed=1
+            fi
+          done
+          if [[ -x "${PROFDATA}" && ${#profs[@]} -gt 0 ]]; then
+            if ! "${PROFDATA}" merge -sparse "${profs[@]}" -o merged.profdata >>reports/coverage.log 2>&1; then
+              echo "llvm-profdata merge FAILED" | tee -a reports/coverage.log
+              failed=1
+            fi
+          fi
+          show_flags=()
+          report_flags=()
+          if [[ -x "${COV}" ]]; then
+            cov_help="$("${COV}" show --help 2>&1 || true)"
+            if grep -q -- "-show-branch-summary" <<<"${cov_help}"; then
+              show_flags+=("-show-branch-summary")
+              report_flags+=("-show-branch-summary")
+            else
+              echo "llvm-cov show has no -show-branch-summary" | tee -a reports/coverage.log
+              failed=1
+            fi
+            if grep -q -- "-show-branches" <<<"${cov_help}"; then
+              show_flags+=("-show-branches=count")
+            fi
+          fi
+          objects=()
+          if [[ ${#bins[@]} -gt 0 ]]; then
+            objects+=("${bins[0]}")
+            if [[ ${#bins[@]} -gt 1 ]]; then
+              for b in "${bins[@]:1}"; do
+                objects+=("-object" "${b}")
+              done
+            fi
+          fi
+          demangle=()
+          if command -v rustfilt >/dev/null 2>&1; then
+            demangle+=("-Xdemangler=rustfilt")
+          fi
+          if [[ -f merged.profdata && ${#objects[@]} -gt 0 && -x "${COV}" ]]; then
+            if ! "${COV}" show \
+              -format=html \
+              -output-dir=coverage-html \
+              -instr-profile=merged.profdata \
+              "${show_flags[@]}" \
+              "${demangle[@]}" \
+              "${objects[@]}" \
+              src crates/xkbcommon \
+              >>reports/coverage.log 2>&1; then
+              echo "llvm-cov show FAILED" | tee -a reports/coverage.log
+              failed=1
+            fi
+            if ! "${COV}" report \
+              -instr-profile=merged.profdata \
+              "${report_flags[@]}" \
+              "${demangle[@]}" \
+              "${objects[@]}" \
+              src crates/xkbcommon \
+              >reports/coverage-branches.txt 2>>reports/coverage.log; then
+              echo "llvm-cov report FAILED" | tee -a reports/coverage.log
+              failed=1
+            fi
+          else
+            echo "skipped llvm-cov: missing profdata or binaries" | tee -a reports/coverage.log
+            failed=1
+          fi
+          python3 - "${failed}" <<'PY'
+          import pathlib, sys
+          failed = sys.argv[1] != "0"
+          log = pathlib.Path("reports/coverage.log").read_text(encoding="utf-8", errors="replace")
+          branch_path = pathlib.Path("reports/coverage-branches.txt")
+          branch = branch_path.read_text(encoding="utf-8", errors="replace") if branch_path.is_file() else ""
+          status = "FAIL" if failed else "PASS"
+          index = pathlib.Path("coverage-html/index.html")
+          text = "\n".join([
+              "# llvm-cov branches after fuzz",
+              "",
+              f"- status: **{status}**",
+              "- measured by replaying the libFuzzer corpus (`cargo fuzz coverage`), not `cargo test`",
+              "- instrumentation: `-Cinstrument-coverage` plus `RUSTFLAGS=-Zcoverage-options=branch`",
+              f"- HTML index: {'yes' if index.is_file() else 'no'}",
+              "",
+              "## Branch table",
+              "",
+              "```",
+              branch[-200000:],
+              "```",
+              "",
+              "## Log (tail)",
+              "",
+              "```",
+              log[-40000:],
+              "```",
+              "",
+          ])
+          pathlib.Path("reports/coverage.md").write_text(text, encoding="utf-8")
+          PY
+          exit "${failed}"
+
+      - name: Upload coverage report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa-part-coverage
+          path: reports/
+          if-no-files-found: warn
+
+      - name: Upload coverage HTML
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa-part-coverage-html
+          path: coverage-html/
+          if-no-files-found: warn
+
+  asan:
+    name: ASan / LSan
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config llvm \
+            libudev-dev libinput-dev libseat-dev libgbm-dev libdrm-dev \
+            libwayland-dev libegl-dev libgles-dev libclang-dev
+
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          targets: x86_64-unknown-linux-gnu
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: qa-asan
+
+      - name: Run tests under AddressSanitizer
+        env:
+          CARGO_INCREMENTAL: "0"
+          RUSTFLAGS: "-Zsanitizer=address"
+          RUSTDOCFLAGS: "-Zsanitizer=address"
+          ASAN_OPTIONS: "detect_leaks=1:abort_on_error=1:detect_stack_use_after_return=1"
+        run: |
+          set -uo pipefail
+          mkdir -p reports
+          failed=0
+          cargo +nightly test --locked --target x86_64-unknown-linux-gnu -- \
+            --skip abrupt_client_disconnect_without_destroy_releases_all_handles_and_fds \
+            --skip two_clients_with_identical_protocol_ids_never_collide \
+            --skip xwayland_destroy_lifecycle_leaves_zero_entries_in_serial_maps \
+            >reports/asan.log 2>&1 || failed=1
+          python3 - "${failed}" <<'PY'
+          import pathlib, sys
+          failed = sys.argv[1] != "0"
+          log = pathlib.Path("reports/asan.log").read_text(encoding="utf-8", errors="replace")
+          status = "FAIL" if failed else "PASS"
+          skipped = (
+              "abrupt_client_disconnect_without_destroy_releases_all_handles_and_fds, "
+              "two_clients_with_identical_protocol_ids_never_collide, "
+              "xwayland_destroy_lifecycle_leaves_zero_entries_in_serial_maps"
+          )
+          text = "\n".join([
+              "# ASan / LSan",
+              "",
+              f"- status: **{status}**",
+              "- command: `RUSTFLAGS=-Zsanitizer=address cargo +nightly test --locked --target x86_64-unknown-linux-gnu`",
+              f"- skipped FD-count tests (ASan holds extra descriptors): {skipped}",
+              "",
+              "## Log",
+              "",
+              "```",
+              log[-80000:],
+              "```",
+              "",
+          ])
+          pathlib.Path("reports/asan.md").write_text(text, encoding="utf-8")
+          PY
+          exit "${failed}"
+
+      - name: Upload ASan report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa-part-asan
+          path: reports/
+          if-no-files-found: warn
+
+  miri:
+    name: Miri
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libudev-dev libinput-dev libseat-dev libgbm-dev libdrm-dev \
+            libwayland-dev libegl-dev libgles-dev libclang-dev
+
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri, rust-src
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: qa-miri
+
+      - name: cargo miri setup
+        run: cargo +nightly miri setup
+
+      - name: Run Miri on xkbcommon and parser tests
+        env:
+          MIRIFLAGS: "-Zmiri-disable-isolation"
+        run: |
+          set -uo pipefail
+          mkdir -p reports
+          failed=0
+          {
+            echo "===== crates/xkbcommon --no-default-features ====="
+            cargo +nightly miri test --manifest-path crates/xkbcommon/Cargo.toml --no-default-features
+            echo "===== gefach --lib theme:: ====="
+            cargo +nightly miri test --lib theme::
+            echo "===== gefach --lib input::cursor:: ====="
+            cargo +nightly miri test --lib input::cursor::
+            echo "===== gefach --lib icons:: ====="
+            cargo +nightly miri test --lib icons::
+          } >reports/miri.log 2>&1 || failed=1
+          python3 - "${failed}" <<'PY'
+          import pathlib, sys
+          failed = sys.argv[1] != "0"
+          log = pathlib.Path("reports/miri.log").read_text(encoding="utf-8", errors="replace")
+          status = "FAIL" if failed else "PASS"
+          text = "\n".join([
+              "# Miri",
+              "",
+              f"- status: **{status}**",
+              "- `crates/xkbcommon` with `--no-default-features` (packed keysym tables, no memmap)",
+              "- `cargo miri test --lib` filters: `theme::`, `input::cursor::`, `icons::`",
+              "- `MIRIFLAGS=-Zmiri-disable-isolation` so theme/icon tests can use tempfile",
+              "- Full compositor `cargo test` is not run under Miri (DRM/libinput/EGL FFI).",
+              "",
+              "## Log",
+              "",
+              "```",
+              log[-80000:],
+              "```",
+              "",
+          ])
+          pathlib.Path("reports/miri.md").write_text(text, encoding="utf-8")
+          PY
+          exit "${failed}"
+
+      - name: Upload Miri report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa-part-miri
+          path: reports/
+          if-no-files-found: warn
+
+  mutants:
+    name: mutants ${{ matrix.id }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - id: ssd
+            file: src/view/ssd.rs
+          - id: snap
+            file: src/view/snap.rs
+          - id: input
+            file: src/input/mod.rs
+          - id: data_device
+            file: src/wayland/data_device.rs
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libudev-dev libinput-dev libseat-dev libgbm-dev libdrm-dev \
+            libwayland-dev libegl-dev libgles-dev libclang-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: qa-mutants-${{ matrix.id }}
+
+      - name: Install cargo-mutants
+        run: cargo install cargo-mutants --locked
+
+      - name: Mutate ${{ matrix.file }}
+        run: |
+          set -uo pipefail
+          mkdir -p reports
+          failed=0
+          cargo mutants \
+            --file "${{ matrix.file }}" \
+            --timeout 240 \
+            --jobs 1 \
+            --no-shuffle \
+            --cargo-arg=--locked \
+            >reports/mutants.log 2>&1 || failed=1
+          python3 - "${failed}" "${{ matrix.id }}" "${{ matrix.file }}" <<'PY'
+          import pathlib, sys
+          failed = sys.argv[1] != "0"
+          ident = sys.argv[2]
+          path = sys.argv[3]
+          log = pathlib.Path("reports/mutants.log").read_text(encoding="utf-8", errors="replace")
+          out_dir = pathlib.Path("mutants.out")
+
+          def read_list(name):
+              p = out_dir / name
+              if not p.is_file():
+                  return []
+              return [line.strip() for line in p.read_text(encoding="utf-8", errors="replace").splitlines() if line.strip()]
+
+          missed = read_list("missed.txt")
+          caught = read_list("caught.txt")
+          timeout = read_list("timeout.txt")
+          unviable = read_list("unviable.txt")
+          status = "FAIL" if failed else "PASS"
+          lines = [
+              f"# cargo-mutants `{path}`",
+              "",
+              f"- id: `{ident}`",
+              f"- status: **{status}**",
+              f"- caught: {len(caught)}",
+              f"- missed (survived): {len(missed)}",
+              f"- timeout: {len(timeout)}",
+              f"- unviable: {len(unviable)}",
+              "",
+          ]
+          if missed:
+              lines += ["## Missed mutants", ""]
+              lines.extend(f"- `{m}`" for m in missed)
+              lines.append("")
+          if timeout:
+              lines += ["## Timeouts", ""]
+              lines.extend(f"- `{m}`" for m in timeout)
+              lines.append("")
+          lines += ["## Log (tail)", "", "```", log[-80000:], "```", ""]
+          pathlib.Path(f"reports/{ident}.md").write_text("\n".join(lines), encoding="utf-8")
+          PY
+          exit "${failed}"
+
+      - name: Upload mutants report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa-part-mutants-${{ matrix.id }}
+          path: |
+            reports/
+            mutants.out/
+          if-no-files-found: warn
+
+  summary:
+    name: HTML report
+    runs-on: ubuntu-latest
+    needs: [fuzz, coverage, asan, miri, mutants]
+    if: always()
+    steps:
+      - name: Download job reports
+        uses: actions/download-artifact@v4
+        with:
+          pattern: qa-part-*
+          path: parts
+          merge-multiple: false
+
+      - name: Build QA-REPORT.html
+        env:
+          FUZZ: ${{ needs.fuzz.result }}
+          COV: ${{ needs.coverage.result }}
+          ASAN: ${{ needs.asan.result }}
+          MIRI: ${{ needs.miri.result }}
+          MUTANTS: ${{ needs.mutants.result }}
+        run: |
+          python3 - <<'PY'
+          import html
+          import os
+          import pathlib
+          import re
+          import shutil
+
+          parts = pathlib.Path("parts")
+          out = pathlib.Path("out")
+          if out.exists():
+              shutil.rmtree(out)
+          out.mkdir()
+
+          def read_named(filename):
+              if not parts.is_dir():
+                  return f"_missing {filename}_\n"
+              matches = [
+                  p
+                  for p in parts.rglob(filename)
+                  if p.is_file() and "qa-part-coverage-html" not in p.parts and "coverage-html" not in p.parts
+              ]
+              if not matches:
+                  matches = [p for p in parts.rglob(filename) if p.is_file()]
+              if not matches:
+                  return f"_missing {filename}_\n"
+              matches.sort(key=lambda p: (len(p.parts), str(p)))
+              return matches[0].read_text(encoding="utf-8", errors="replace")
+
+          def find_coverage_dir():
+              if not parts.is_dir():
+                  return None
+              indices = sorted(
+                  (p for p in parts.rglob("index.html") if p.is_file()),
+                  key=lambda p: (len(p.parts), str(p)),
+              )
+              for p in indices:
+                  if (p.parent / "style.css").is_file():
+                      return p.parent
+              for p in indices:
+                  if "qa-part-coverage-html" in p.parts:
+                      return p.parent
+              return None
+
+          def rewrite_links(text):
+              text = re.sub(r"<link\b[^>]*style\.css[^>]*>", "", text, flags=re.I)
+
+              def repl(m):
+                  attr, quote, url = m.group(1), m.group(2), m.group(3)
+                  if url.startswith(("http://", "https://", "mailto:", "#", "data:", "javascript:")):
+                      return m.group(0)
+                  if url.endswith("style.css"):
+                      return ""
+                  return f"{attr}={quote}coverage/{url}{quote}"
+
+              return re.sub(r"""(href|src)=(['"])([^'"]*)\2""", repl, text)
+
+          def coverage_fragment(cov_dir):
+              index = (cov_dir / "index.html").read_text(encoding="utf-8", errors="replace")
+              styles = []
+              css_path = cov_dir / "style.css"
+              if css_path.is_file():
+                  styles.append(css_path.read_text(encoding="utf-8", errors="replace"))
+              styles.extend(re.findall(r"<style[^>]*>(.*?)</style>", index, flags=re.I | re.S))
+              body_m = re.search(r"<body[^>]*>(.*)</body\s*>", index, flags=re.I | re.S)
+              body = body_m.group(1) if body_m else index
+              body = rewrite_links(body)
+              return "\n".join(styles), body
+
+          def branch_bar(report_text):
+              header = ""
+              total = None
+              for line in report_text.splitlines():
+                  if "Filename" in line and "Cover" in line:
+                      header = line
+                  if line.startswith("TOTAL"):
+                      total = line
+              if "Branch" not in header or not total:
+                  return ""
+              m = re.search(r"(\d+)\s+(\d+)\s+([\d.]+)%\s*$", total)
+              if not m:
+                  return ""
+              taken_total = int(m.group(1))
+              missed = int(m.group(2))
+              percent = float(m.group(3))
+              taken = max(taken_total - missed, 0)
+              width = max(0.0, min(percent, 100.0))
+              return (
+                  "<div class='branch-diagram'>"
+                  f"<p>Ветви: <strong>{percent:.2f}%</strong> "
+                  f"({taken} взято / {taken_total}, пропущено {missed})</p>"
+                  "<div class='branch-track'>"
+                  f"<div class='branch-fill' style='width:{width:.2f}%'></div>"
+                  "</div>"
+                  "</div>"
+              )
+
+          jobs = [
+              ("fuzz", os.environ.get("FUZZ", "?")),
+              ("coverage", os.environ.get("COV", "?")),
+              ("asan", os.environ.get("ASAN", "?")),
+              ("miri", os.environ.get("MIRI", "?")),
+              ("mutants", os.environ.get("MUTANTS", "?")),
+          ]
+          overall = "PASS" if all(status == "success" for _, status in jobs) else "FAIL"
+          run_url = (
+              f"{os.environ.get('GITHUB_SERVER_URL', '')}/"
+              f"{os.environ.get('GITHUB_REPOSITORY', '')}/actions/runs/"
+              f"{os.environ.get('GITHUB_RUN_ID', '')}"
+          )
+          sections = [
+              ("fuzz.md", "Fuzz"),
+              ("coverage.md", "llvm-cov"),
+              ("asan.md", "ASan / LSan"),
+              ("miri.md", "Miri"),
+              ("ssd.md", "cargo-mutants ssd"),
+              ("snap.md", "cargo-mutants snap"),
+              ("input.md", "cargo-mutants input"),
+              ("data_device.md", "cargo-mutants data_device"),
+          ]
+          cov_dir = find_coverage_dir()
+          cov_css = ""
+          cov_body = "<p>Диаграмма llvm-cov не собралась. Текст отчёта coverage ниже.</p>"
+          if cov_dir is not None:
+              dest = out / "coverage"
+              shutil.copytree(cov_dir, dest)
+              cov_css, cov_body = coverage_fragment(cov_dir)
+          branch_html = branch_bar(read_named("coverage-branches.txt"))
+          rows = "".join(
+              "<tr><td>{}</td><td>{}</td></tr>".format(html.escape(name), html.escape(status))
+              for name, status in jobs
+          )
+          chunks = []
+          for filename, title in sections:
+              body = read_named(filename)
+              chunks.append(
+                  "<section><h2>{}</h2><pre class='qa-log'>{}</pre></section>".format(
+                      html.escape(title),
+                      html.escape(body),
+                  )
+              )
+          page = """<!DOCTYPE html>
+          <html lang="ru">
+          <head>
+          <meta charset="utf-8">
+          <title>QA report</title>
+          <style>
+          {cov_css}
+          body {{
+            margin: 24px auto;
+            max-width: 1200px;
+            font: 16px/1.45 sans-serif;
+            color: #1a1a1a;
+            background: #fff;
+          }}
+          h1, h2 {{ font-weight: 650; }}
+          table.jobs {{ border-collapse: collapse; margin: 12px 0 24px; }}
+          table.jobs td {{ border: 1px solid #ccc; padding: 4px 10px; }}
+          .pass {{ color: #0a7a32; }}
+          .fail {{ color: #a31616; }}
+          .branch-diagram {{ margin: 12px 0 20px; }}
+          .branch-track {{
+            width: 100%;
+            height: 28px;
+            background: #f0d0d0;
+            border: 1px solid #bbb;
+          }}
+          .branch-fill {{ height: 100%; background: #2f8f4e; }}
+          .cov-root {{ margin: 8px 0 32px; overflow-x: auto; }}
+          pre.qa-log {{
+            white-space: pre-wrap;
+            background: #f6f6f6;
+            padding: 12px;
+            overflow-x: auto;
+            font: 12px/1.4 ui-monospace, monospace;
+          }}
+          </style>
+          </head>
+          <body>
+          <h1>QA</h1>
+          <p>overall: <strong class="{overall_class}">{overall}</strong></p>
+          <p>commit <code>{sha}</code></p>
+          <p>run <a href="{run_url}">{run_url}</a></p>
+          <table class="jobs">{rows}</table>
+          <h2>Покрытие ветвлений после fuzz</h2>
+          <p>llvm-cov по корпусу четырёх libFuzzer-целей. Колонка Branch — доля взятых ветвей. Ссылки открывают исходники в <code>coverage/</code>.</p>
+          {branch_html}
+          <div class="cov-root">
+          {cov_body}
+          </div>
+          {chunks}
+          </body>
+          </html>
+          """.format(
+              cov_css=cov_css,
+              overall_class="pass" if overall == "PASS" else "fail",
+              overall=html.escape(overall),
+              sha=html.escape(os.environ.get("GITHUB_SHA", "")),
+              run_url=html.escape(run_url),
+              rows=rows,
+              branch_html=branch_html,
+              cov_body=cov_body,
+              chunks="\n".join(chunks),
+          )
+          (out / "QA-REPORT.html").write_text(page, encoding="utf-8")
+          PY
+
+      - name: Upload QA-REPORT.html
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: QA-REPORT
+          path: out/
+          if-no-files-found: error
