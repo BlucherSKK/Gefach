@@ -2507,7 +2507,11 @@ mod tests {
         view.placed = true;
         state.views.push(view);
 
-        // Click on client area when pointer focus is None must set pointer focus (L840)
+        // Click on client area when pointer focus is None must set pointer focus.
+        // Default Client/Left/Press runs Focus first, which already syncs the
+        // pointer, so `!=` and `==` at the later motion check look the same.
+        // With no mousebind, only the `!=` branch enters the surface.
+        state.rc.mousebinds.clear();
         assert!(state.seat.pointer.focused_surface().is_none());
         state.cursor_pos = Point::from((250.0, 220.0));
         handle_input_event(
@@ -2565,5 +2569,215 @@ mod tests {
         assert!(!state.data_device_state.drag_grabbing());
 
         drop((c_dd, c_rel, c_ptr, c_surf, cli, qh, eq, conn, srv_surf, srv_client, state, display));
+    }
+
+    #[test]
+    fn cycle_release_keeps_open_while_opener_is_held() {
+        let (_disp, mut state, _tmp) = make_input_state();
+        let v1 = add_test_view(
+            &mut state,
+            Rectangle::new(Point::from((10, 10)), Size::from((80, 60))),
+            true,
+        );
+        let _v2 = add_test_view(
+            &mut state,
+            Rectangle::new(Point::from((200, 10)), Size::from((80, 60))),
+            true,
+        );
+        state.focus_view(Some(v1));
+        // `a` is pressed before the cycle, so its release is not swallowed and
+        // reaches the opener check. `&&` keeps the switcher while Alt is held.
+        // `||` commits, because the opener set is already non-empty.
+        state.rc.keybinds = vec![make_keybind("A-Tab", false, false, vec![Action::NextWindow])];
+
+        press_key(&mut state, KEY_LEFTALT, 1);
+        press_key(&mut state, KEY_A, 2);
+        press_key(&mut state, KEY_TAB, 3);
+        assert!(state.cycle.is_some());
+        assert!(state.cycle.as_ref().unwrap().held_mods.contains(Modifiers::ALT));
+
+        release_key(&mut state, KEY_A, 4);
+        assert!(
+            state.cycle.is_some(),
+            "releasing a key held from before the cycle must not commit while Alt is held"
+        );
+
+        release_key(&mut state, KEY_TAB, 5);
+        release_key(&mut state, KEY_LEFTALT, 6);
+        assert!(state.cycle.is_none(), "releasing Alt commits the switcher");
+    }
+
+    #[test]
+    fn ime_grab_forwards_only_unbound_presses() {
+        use std::os::unix::net::UnixStream;
+        use std::sync::Arc;
+        use wayland_client::protocol::{wl_registry, wl_seat::WlSeat as CSeat};
+        use wayland_client::{Connection, Dispatch as CDisp, Proxy, QueueHandle};
+        use wayland_protocols_misc::zwp_input_method_v2::client::{
+            zwp_input_method_keyboard_grab_v2::{
+                self as c_grab, ZwpInputMethodKeyboardGrabV2 as CGrab,
+            },
+            zwp_input_method_manager_v2::ZwpInputMethodManagerV2 as CImMgr,
+            zwp_input_method_v2::ZwpInputMethodV2 as CIm,
+        };
+
+        #[derive(Default)]
+        struct ImCli {
+            seat: Option<CSeat>,
+            mgr: Option<CImMgr>,
+            keys: Vec<(u32, bool)>,
+        }
+
+        impl CDisp<wl_registry::WlRegistry, ()> for ImCli {
+            fn event(
+                s: &mut Self,
+                reg: &wl_registry::WlRegistry,
+                ev: wl_registry::Event,
+                _: &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = ev
+                {
+                    match interface.as_str() {
+                        "wl_seat" => s.seat = Some(reg.bind(name, version.min(5), qh, ())),
+                        "zwp_input_method_manager_v2" => {
+                            s.mgr = Some(reg.bind(name, version.min(1), qh, ()));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        impl CDisp<CSeat, ()> for ImCli {
+            fn event(
+                _: &mut Self,
+                _: &CSeat,
+                _: <CSeat as Proxy>::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl CDisp<CImMgr, ()> for ImCli {
+            fn event(
+                _: &mut Self,
+                _: &CImMgr,
+                _: <CImMgr as Proxy>::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl CDisp<CIm, ()> for ImCli {
+            fn event(
+                _: &mut Self,
+                _: &CIm,
+                _: <CIm as Proxy>::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+        impl CDisp<CGrab, ()> for ImCli {
+            fn event(
+                s: &mut Self,
+                _: &CGrab,
+                ev: c_grab::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let c_grab::Event::Key {
+                    key,
+                    state,
+                    ..
+                } = ev
+                {
+                    let pressed = matches!(
+                        state,
+                        wayland_client::WEnum::Value(
+                            wayland_client::protocol::wl_keyboard::KeyState::Pressed
+                        )
+                    );
+                    s.keys.push((key, pressed));
+                }
+            }
+        }
+
+        let (mut display, mut state, _tmp) = make_input_state();
+        let (srv_sock, cli_sock) = UnixStream::pair().unwrap();
+        display
+            .handle()
+            .insert_client(srv_sock, Arc::new(crate::state::GefachClientState::default()))
+            .unwrap();
+        let conn = Connection::from_socket(cli_sock).unwrap();
+        let mut eq = conn.new_event_queue::<ImCli>();
+        let qh = eq.handle();
+        let _reg = conn.display().get_registry(&qh, ());
+        let mut cli = ImCli::default();
+
+        let pump = |display: &mut Display<GefachState>,
+                    state: &mut GefachState,
+                    conn: &Connection,
+                    eq: &mut wayland_client::EventQueue<ImCli>,
+                    cli: &mut ImCli| {
+            for _ in 0..4 {
+                let _ = conn.flush();
+                let _ = display.dispatch_clients(state);
+                let _ = display.flush_clients();
+                let _ = eq.dispatch_pending(cli);
+                if let Some(g) = eq.prepare_read() {
+                    let _ = g.read();
+                }
+                let _ = eq.dispatch_pending(cli);
+            }
+        };
+
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+        let im = cli.mgr.as_ref().expect("input method global").get_input_method(
+            cli.seat.as_ref().unwrap(),
+            &qh,
+            (),
+        );
+        let _grab = im.grab_keyboard(&qh, ());
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+        assert!(crate::protocols::input_ext::ime_grabbed(&state));
+
+        state.rc.keybinds = vec![make_keybind(
+            "a",
+            false,
+            false,
+            vec![Action::GoToDesktop {
+                to: "2".into(),
+                wrap: false,
+            }],
+        )];
+        state.workspaces.current = 0;
+
+        // Unbound press is forwarded as pressed, release as released.
+        // `!is_release` deleted would mark the press as released.
+        press_key(&mut state, 48, 10);
+        release_key(&mut state, 48, 11);
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+        assert_eq!(cli.keys, vec![(48, true), (48, false)]);
+
+        // A matched bind is intercepted: the action runs and the grab sees nothing.
+        // `&&` → `||` would still forward the key while ime_grabbed is true.
+        press_key(&mut state, KEY_A, 12);
+        release_key(&mut state, KEY_A, 13);
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+        assert_eq!(state.workspaces.current, 1);
+        assert_eq!(cli.keys, vec![(48, true), (48, false)]);
+
+        drop((im, _grab, cli, qh, eq, conn, state, display));
     }
 }

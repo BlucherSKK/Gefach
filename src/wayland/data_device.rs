@@ -2900,6 +2900,19 @@ mod tests {
         assert_eq!(cb.log.dnd_enters.len(), 1);
         assert_eq!(cb.log.dnd_enters[0].1, 10.0);
         assert_eq!(cb.log.dnd_enters[0].2, 20.0);
+        // Enter calls refresh_action before the destination sets actions.
+        // `dropped || !grabbing || !dest_set` must return; `||` → `&&` on the
+        // last operator would still send wl_data_source.action here.
+        assert!(
+            ca.log.source_actions_ev.is_empty(),
+            "no source action before dest_actions_set: {:?}",
+            ca.log.source_actions_ev
+        );
+        assert!(
+            cb.log.offer_actions.is_empty(),
+            "no offer action before dest_actions_set: {:?}",
+            cb.log.offer_actions
+        );
         let enter_serial = cb.log.dnd_enters[0].0;
         let dnd_offer = cb.log.dnd_enters[0].3.clone().expect("drag offer");
         assert_eq!(cb.log.offer_mimes_wl(&dnd_offer), vec!["text/uri-list"]);

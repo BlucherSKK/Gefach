@@ -1310,5 +1310,69 @@ mod tests {
             }
         }
         assert!(max_y >= min_y && max_y - min_y < 20, "vertical span = {}", max_y - min_y);
+
+        // Bitmap fallback makes `+ 2.0` vs `* 2.0` differ in glyph height.
+        // Size 10 becomes 12 (cell ≈ 10px). `* 2` becomes 20 (cell ≈ 17px).
+        // Inactive size stays unused so the active arm is the one measured.
+        let bitmap = FontRenderer::without_system_font();
+        rc.title_buttons_left.clear();
+        rc.title_buttons_right.clear();
+        rc.corner_radius = 0;
+        rc.show_title = true;
+        rc.font_active_window.size = 10.0;
+        rc.font_inactive_window.size = 40.0;
+        theme.titlebar_padding_width = 9;
+        theme.window_label_text_justify = Justification::Left;
+        let (plus_buf, _, _) =
+            render_ssd(client_sz, "MMMMM", true, false, false, None, metrics, &theme, &rc, &bitmap)
+                .titlebar
+                .unwrap();
+        let mut ink_top = i32::MAX;
+        let mut ink_bot = i32::MIN;
+        let mut ink_left = i32::MAX;
+        let mut ink_right = i32::MIN;
+        for y in 0..plus_buf.height {
+            for x in 0..plus_buf.width {
+                let p = pixel_at(&plus_buf, x, y);
+                if p[0] > 100 && p[1] > 100 && p[2] > 100 {
+                    ink_top = ink_top.min(y);
+                    ink_bot = ink_bot.max(y);
+                    ink_left = ink_left.min(x);
+                    ink_right = ink_right.max(x);
+                }
+            }
+        }
+        let ink_h = ink_bot - ink_top;
+        let ink_w = ink_right - ink_left;
+        assert!(
+            (7..=12).contains(&ink_h),
+            "font size 10 + 2 bitmap height {ink_h} (top {ink_top} bot {ink_bot})"
+        );
+        assert!(
+            (30..=48).contains(&ink_w),
+            "font size 10 + 2 bitmap width {ink_w} (left {ink_left} right {ink_right})"
+        );
+
+        // Inactive arm uses font_inactive_window, not the active size.
+        rc.font_active_window.size = 40.0;
+        rc.font_inactive_window.size = 8.0;
+        let (inactive_buf, _, _) = render_ssd(
+            client_sz, "MMMMM", false, false, false, None, metrics, &theme, &rc, &bitmap,
+        )
+        .titlebar
+        .unwrap();
+        let mut in_top = i32::MAX;
+        let mut in_bot = i32::MIN;
+        for y in 0..inactive_buf.height {
+            for x in 0..inactive_buf.width {
+                let p = pixel_at(&inactive_buf, x, y);
+                if p[0] > 100 && p[1] > 100 && p[2] > 100 {
+                    in_top = in_top.min(y);
+                    in_bot = in_bot.max(y);
+                }
+            }
+        }
+        let in_h = in_bot - in_top;
+        assert!((6..=11).contains(&in_h), "inactive size 8 + 2 clamps to 10px, height {in_h}");
     }
 }

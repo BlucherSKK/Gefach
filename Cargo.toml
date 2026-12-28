@@ -30,7 +30,7 @@ wayland-server = "0.31"
 wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["server", "client", "staging", "unstable"] }
 wayland-protocols-wlr = { version = "0.3", features = ["server", "client"] }
-wayland-protocols-misc = { version = "0.3", features = ["server"] }
+wayland-protocols-misc = { version = "0.3", features = ["server", "client"] }
 drm = "0.14"
 drm-fourcc = "2.2"
 gbm = { version = "0.18", default-features = false, features = ["drm-support"] }
