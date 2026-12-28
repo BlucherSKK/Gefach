@@ -408,6 +408,8 @@ pub struct RcXml {
     pub primary_selection: bool,
     /// `yes` keeps `Xwayland` running, `lazy` starts it on the first X client, `no` disables it.
     pub xwayland: XwaylandMode,
+    /// `yes` paints only the frame of the window currently dragged with the pointer.
+    pub disable_floating_render: bool,
 
     // placement
     pub placement_policy: PlacementPolicy,
@@ -516,6 +518,7 @@ impl Default for RcXml {
             reuse_output_mode: false,
             primary_selection: true,
             xwayland: XwaylandMode::Always,
+            disable_floating_render: false,
 
             placement_policy: PlacementPolicy::Cascade,
             cascade_offset_x: 40,
@@ -688,6 +691,9 @@ impl RcXml {
                 "reuseOutputMode" => self.reuse_output_mode = parse_bool(text, false),
                 "primarySelection" => self.primary_selection = parse_bool(text, true),
                 "xwayland" => self.xwayland = XwaylandMode::parse(text),
+                "disableFloatingRender" => {
+                    self.disable_floating_render = parse_bool(text, false);
+                }
                 _ => {}
             }
         }
@@ -1526,6 +1532,27 @@ mod tests {
         let mut rc = RcXml::default();
         rc.merge_xml(xml).expect("xml");
         rc
+    }
+
+    #[test]
+    fn disable_floating_render_defaults_to_no() {
+        let rc = RcXml::default();
+        assert!(!rc.disable_floating_render);
+
+        let rc = merge(
+            r#"<openbox_config><core><disableFloatingRender>yes</disableFloatingRender></core></openbox_config>"#,
+        );
+        assert!(rc.disable_floating_render);
+
+        let rc = merge(
+            r#"<openbox_config><core><disableFloatingRender>YES</disableFloatingRender></core></openbox_config>"#,
+        );
+        assert!(rc.disable_floating_render);
+
+        let rc = merge(
+            r#"<openbox_config><core><disableFloatingRender>no</disableFloatingRender></core></openbox_config>"#,
+        );
+        assert!(!rc.disable_floating_render);
     }
 
     #[test]

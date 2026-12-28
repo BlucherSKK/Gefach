@@ -4,6 +4,8 @@
     <gap>0</gap>
     <autoEnableOutputs>yes</autoEnableOutputs>
     <primarySelection>yes</primarySelection>
+    <!-- yes: while a window is dragged with the pointer, paint only its frame -->
+    <disableFloatingRender>no</disableFloatingRender>
   </core>
 
   <environment>

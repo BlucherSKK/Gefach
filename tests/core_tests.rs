@@ -5754,3 +5754,289 @@ fn firefox_copy_reuses_one_data_source_on_two_devices() {
     );
     assert_eq!(clip.cancelled, 0, "reusing the source must not cancel it");
 }
+
+#[test]
+fn disable_floating_render_paints_only_the_dragged_frame() {
+    use std::os::fd::AsFd;
+    use std::os::unix::net::UnixStream;
+    use std::sync::{Arc, Mutex};
+
+    use wayland_client::protocol::{wl_compositor, wl_registry, wl_shm, wl_shm_pool, wl_surface};
+    use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
+    use wayland_server::Display;
+    use wayland_server::Resource;
+    use wayland_server::protocol::wl_surface::WlSurface;
+
+    use gefach::output::{OutputModeInfo, OutputState};
+    use gefach::render::{RenderItem, collect_output_render_items};
+    use gefach::state::{GefachClientState, GefachState, InteractiveMove, InteractiveResize};
+    use gefach::types::Subpixel;
+    use gefach::view::ssd::ResizeEdge;
+    use gefach::wayland::xdg_shell::{ToplevelHandle, ToplevelInner};
+
+    #[derive(Default)]
+    struct Client {
+        compositor: Option<wl_compositor::WlCompositor>,
+        shm: Option<wl_shm::WlShm>,
+    }
+
+    impl Dispatch<wl_registry::WlRegistry, ()> for Client {
+        fn event(
+            state: &mut Self,
+            reg: &wl_registry::WlRegistry,
+            ev: wl_registry::Event,
+            _: &(),
+            _: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            if let wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } = ev
+            {
+                match interface.as_str() {
+                    "wl_compositor" => {
+                        state.compositor = Some(reg.bind(name, version.min(6), qh, ()));
+                    }
+                    "wl_shm" => state.shm = Some(reg.bind(name, version.min(1), qh, ())),
+                    _ => {}
+                }
+            }
+        }
+    }
+    impl Dispatch<wl_compositor::WlCompositor, ()> for Client {
+        fn event(
+            _: &mut Self,
+            _: &wl_compositor::WlCompositor,
+            _: wl_compositor::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<wl_surface::WlSurface, ()> for Client {
+        fn event(
+            _: &mut Self,
+            _: &wl_surface::WlSurface,
+            _: wl_surface::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<wl_shm::WlShm, ()> for Client {
+        fn event(
+            _: &mut Self,
+            _: &wl_shm::WlShm,
+            _: wl_shm::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<wl_shm_pool::WlShmPool, ()> for Client {
+        fn event(
+            _: &mut Self,
+            _: &wl_shm_pool::WlShmPool,
+            _: wl_shm_pool::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<wayland_client::protocol::wl_buffer::WlBuffer, ()> for Client {
+        fn event(
+            _: &mut Self,
+            _: &wayland_client::protocol::wl_buffer::WlBuffer,
+            _: wayland_client::protocol::wl_buffer::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut display: Display<GefachState> = Display::new().unwrap();
+    let dh = display.handle();
+    let mut state = GefachState::new(
+        dh.clone(),
+        "float-frame".into(),
+        None,
+        Some(tmp.path().to_path_buf()),
+        false,
+    );
+    state.boot_splash = false;
+    let mode = OutputModeInfo {
+        width: 1280,
+        height: 720,
+        refresh_mhz: 60_000,
+        preferred: true,
+    };
+    state.outputs.push(OutputState::new(
+        &dh,
+        "TEST-1".into(),
+        "test".into(),
+        (320, 180),
+        Subpixel::Unknown,
+        vec![mode],
+        mode,
+        Point::new(0, 0),
+        Transform::Normal,
+        1.0,
+        true,
+    ));
+
+    let (srv, cli) = UnixStream::pair().unwrap();
+    let server_client =
+        display.handle().insert_client(srv, Arc::new(GefachClientState::default())).unwrap();
+    let server_id = server_client.id();
+    let conn = Connection::from_socket(cli).unwrap();
+    let mut eq = conn.new_event_queue::<Client>();
+    let qh = eq.handle();
+    let _reg = conn.display().get_registry(&qh, ());
+    let mut client = Client::default();
+    for _ in 0..4 {
+        conn.flush().unwrap();
+        display.dispatch_clients(&mut state).unwrap();
+        state.after_dispatch();
+        display.flush_clients().unwrap();
+        eq.dispatch_pending(&mut client).unwrap();
+        if let Some(guard) = eq.prepare_read() {
+            let _ = guard.read();
+        }
+        eq.dispatch_pending(&mut client).unwrap();
+    }
+
+    let (w, h) = (200i32, 120i32);
+
+    let server_of = |display: &Display<GefachState>, proxy: &wl_surface::WlSurface| -> WlSurface {
+        let object = display
+            .handle()
+            .backend_handle()
+            .object_for_protocol_id(
+                server_id.clone(),
+                <WlSurface as Resource>::interface(),
+                <wl_surface::WlSurface as Proxy>::id(proxy).protocol_id(),
+            )
+            .unwrap();
+        <WlSurface as Resource>::from_id(&display.handle(), object).unwrap()
+    };
+
+    let mut map = |display: &mut Display<GefachState>,
+                   state: &mut GefachState,
+                   at: Point<i32, gefach::types::Logical>|
+     -> (u64, WlSurface) {
+        let stride = w * 4;
+        let bytes = (stride * h) as usize;
+        let file = tempfile::tempfile().unwrap();
+        file.set_len(bytes as u64).unwrap();
+        let pool = client.shm.as_ref().unwrap().create_pool(file.as_fd(), bytes as i32, &qh, ());
+        let buf = pool.create_buffer(0, w, h, stride, wl_shm::Format::Argb8888, &qh, ());
+        pool.destroy();
+        let surf = client.compositor.as_ref().unwrap().create_surface(&qh, ());
+        surf.attach(Some(&buf), 0, 0);
+        surf.commit();
+        for _ in 0..4 {
+            conn.flush().unwrap();
+            display.dispatch_clients(state).unwrap();
+            state.after_dispatch();
+            display.flush_clients().unwrap();
+            eq.dispatch_pending(&mut client).unwrap();
+            if let Some(guard) = eq.prepare_read() {
+                let _ = guard.read();
+            }
+            eq.dispatch_pending(&mut client).unwrap();
+        }
+        let server = server_of(display, &surf);
+        let handle = ToplevelHandle {
+            inner: Arc::new(Mutex::new(ToplevelInner {
+                wl_surface: Some(server.clone()),
+                geometry: Some(Rectangle::new(Point::new(0, 0), Size::new(w, h))),
+                title: "Frame".into(),
+                title_serial: 1,
+                ..ToplevelInner::default()
+            })),
+        };
+        let id = state.register_new_view(handle, true);
+        let idx = state.view_index_by_id(id).unwrap();
+        state.views[idx].location = at;
+        state.views[idx].placed = true;
+        (id, server)
+    };
+
+    let (id_a, surf_a) = map(&mut display, &mut state, Point::new(40, 80));
+    let (id_b, surf_b) = map(&mut display, &mut state, Point::new(360, 80));
+
+    let painted = |state: &mut GefachState, surface: &WlSurface| -> bool {
+        collect_output_render_items(state, "TEST-1", false).iter().any(|item| match item {
+            RenderItem::Surface {
+                surface: got,
+                ..
+            } => got == surface,
+            _ => false,
+        })
+    };
+    let solid_count = |state: &mut GefachState| -> usize {
+        collect_output_render_items(state, "TEST-1", false)
+            .iter()
+            .filter(|item| matches!(item, RenderItem::Solid { .. }))
+            .count()
+    };
+
+    assert!(!state.rc.disable_floating_render);
+    state.interactive_move = Some(InteractiveMove {
+        view_id: id_a,
+        start_cursor: Point::from((0.0, 0.0)),
+        start_location: Point::new(40, 80),
+        pending_snap: None,
+    });
+    assert!(painted(&mut state, &surf_a), "default keeps the dragged buffer");
+    assert!(painted(&mut state, &surf_b));
+
+    state.rc.disable_floating_render = true;
+    assert!(!painted(&mut state, &surf_a), "the dragged buffer is omitted");
+    assert!(painted(&mut state, &surf_b), "a resting window still paints");
+    let with_ssd = solid_count(&mut state);
+    assert!(with_ssd >= 3, "server borders stay, count {with_ssd}");
+
+    state.interactive_move = None;
+    state.interactive_resize = Some(InteractiveResize {
+        view_id: id_a,
+        edges: ResizeEdge::Right,
+        start_cursor: Point::from((0.0, 0.0)),
+        start_client: Rectangle::new(Point::new(40, 80), Size::new(w, h)),
+        last_configured_size: Size::new(w, h),
+    });
+    assert!(painted(&mut state, &surf_a), "resize still draws contents");
+    state.interactive_resize = None;
+
+    state.toplevel_drag_view = Some(id_b);
+    assert!(painted(&mut state, &surf_a));
+    assert!(!painted(&mut state, &surf_b), "a toplevel drag hides that buffer");
+    state.toplevel_drag_view = None;
+    assert!(painted(&mut state, &surf_a));
+    assert!(painted(&mut state, &surf_b));
+
+    let idx = state.view_index_by_id(id_a).unwrap();
+    state.views[idx].ssd_enabled = false;
+    state.views[idx].mark_ssd_dirty();
+    let resting = solid_count(&mut state);
+    state.interactive_move = Some(InteractiveMove {
+        view_id: id_a,
+        start_cursor: Point::from((0.0, 0.0)),
+        start_location: Point::new(40, 80),
+        pending_snap: None,
+    });
+    assert!(!painted(&mut state, &surf_a));
+    let outlined = solid_count(&mut state);
+    assert!(
+        outlined >= resting + 4,
+        "a window without SSD gets a hollow outline ({resting} -> {outlined})"
+    );
+}

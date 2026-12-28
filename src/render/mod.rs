@@ -59,6 +59,47 @@ fn intersects(a: Rectangle<i32, Logical>, b: Rectangle<i32, Logical>) -> bool {
         && a.loc.y + a.size.h > b.loc.y
 }
 
+/// Window whose client buffer is omitted while `<core><disableFloatingRender>` is `yes`.
+fn hides_dragged_content(
+    enabled: bool,
+    moving_id: Option<u64>,
+    drag_id: Option<u64>,
+    view_id: u64,
+) -> bool {
+    enabled && (Some(view_id) == moving_id || Some(view_id) == drag_id)
+}
+
+fn push_rect_outline(
+    items: &mut Vec<RenderItem>,
+    viewport: Rectangle<i32, Logical>,
+    rect: Rectangle<i32, Logical>,
+    thickness: i32,
+    color: Color32F,
+) {
+    let t = thickness.max(1).min(rect.size.w).min(rect.size.h);
+    if rect.size.w <= 0 || rect.size.h <= 0 || t <= 0 {
+        return;
+    }
+    let x = rect.loc.x;
+    let y = rect.loc.y;
+    let w = rect.size.w;
+    let h = rect.size.h;
+    push_solid_culled(items, viewport, Rectangle::new(Point::new(x, y), Size::new(w, t)), color);
+    push_solid_culled(
+        items,
+        viewport,
+        Rectangle::new(Point::new(x, y + h - t), Size::new(w, t)),
+        color,
+    );
+    push_solid_culled(items, viewport, Rectangle::new(Point::new(x, y), Size::new(t, h)), color);
+    push_solid_culled(
+        items,
+        viewport,
+        Rectangle::new(Point::new(x + w - t, y), Size::new(t, h)),
+        color,
+    );
+}
+
 #[inline]
 fn push_solid_culled(
     items: &mut Vec<RenderItem>,
@@ -261,9 +302,13 @@ pub fn collect_output_render_items(
     }
 
     let current_ws = state.workspaces.current;
+    let hide_floating = state.rc.disable_floating_render;
+    let moving_id = state.interactive_move.as_ref().map(|mv| mv.view_id);
+    let drag_id = state.toplevel_drag_view;
 
     // Check if an opaque fullscreen view completely covers this output so occluded
-    // background layers and views underneath can be skipped.
+    // background layers and views underneath can be skipped. A window drawn as a
+    // frame only does not cover what is behind it.
     let mut occluding: Option<(crate::view::StackingLayer, usize)> = None;
     for layer in [
         crate::view::StackingLayer::Top,
@@ -276,7 +321,9 @@ pub fn collect_output_render_items(
             .enumerate()
             .rev()
             .find(|(_, v)| {
-                v.stacking == layer && view_is_opaque_fullscreen_covering(v, current_ws, out_geo)
+                v.stacking == layer
+                    && !hides_dragged_content(hide_floating, moving_id, drag_id, v.id)
+                    && view_is_opaque_fullscreen_covering(v, current_ws, out_geo)
             })
             .map(|(i, _)| i)
         {
@@ -345,9 +392,13 @@ pub fn collect_output_render_items(
                 let shaded = view.shaded;
                 let metrics = view.ssd_metrics(theme, rc);
                 let client_size = view.client_geometry().size;
+                let hide_content =
+                    hides_dragged_content(hide_floating, moving_id, drag_id, view.id);
+                let mut drew_frame = false;
 
                 if let Some(ssd) = view.ensure_ssd_cache(is_active, theme, rc, font) {
                     if let Some((ref buf, offset, sz)) = ssd.titlebar {
+                        drew_frame = true;
                         push_pixel_culled(
                             &mut items,
                             viewport,
@@ -360,6 +411,7 @@ pub fn collect_output_render_items(
 
                 // Side and bottom borders are emitted as zero-texture Solid quads.
                 if !shaded && metrics.border_width > 0 && client_size.h > 0 {
+                    drew_frame = true;
                     let bw = metrics.border_width;
                     let outer_w = (client_size.w + bw * 2).max(1);
                     let border_color = if is_active {
@@ -397,7 +449,26 @@ pub fn collect_output_render_items(
                     );
                 }
 
-                if !shaded {
+                // No server frame (client decorations or none): keep a hollow outline
+                // so the dragged window does not disappear with its buffer.
+                if hide_content && !drew_frame && !shaded && client_size.w > 0 && client_size.h > 0
+                {
+                    let color = if is_active {
+                        theme.active.border_color
+                    } else {
+                        theme.inactive.border_color
+                    }
+                    .to_color32f();
+                    push_rect_outline(
+                        &mut items,
+                        viewport,
+                        Rectangle::new(to_local(view_loc), client_size),
+                        theme.border_width.max(1),
+                        color,
+                    );
+                }
+
+                if !shaded && !hide_content {
                     if let Some(surface) = view.toplevel.try_wl_surface() {
                         let win_geo = view.toplevel.geometry();
                         let origin = to_local(Point::new(
@@ -708,5 +779,19 @@ pub fn backdrop_color(output_index: usize) -> [f32; 4] {
         1 => [0.19, 0.16, 0.28, 1.0],
         2 => [0.14, 0.24, 0.22, 1.0],
         _ => [0.18, 0.20, 0.24, 1.0],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::hides_dragged_content;
+
+    #[test]
+    fn only_the_pointer_dragged_window_hides_its_buffer() {
+        assert!(!hides_dragged_content(false, Some(1), Some(2), 1));
+        assert!(hides_dragged_content(true, Some(1), None, 1));
+        assert!(hides_dragged_content(true, None, Some(2), 2));
+        assert!(!hides_dragged_content(true, Some(1), Some(2), 3));
+        assert!(!hides_dragged_content(true, None, None, 1));
     }
 }
