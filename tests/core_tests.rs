@@ -2613,7 +2613,7 @@ fn classic_osd_draws_app_icon_and_fallback() {
     let swizzle_rb =
         matches!(buf.format, gefach::types::Fourcc::ABGR8888 | gefach::types::Fourcc::XBGR8888);
     let has = |r: u8, g: u8, b: u8| {
-        buf.bytes.chunks_exact(4).any(|px| {
+        buf.bytes.lock().chunks_exact(4).any(|px| {
             let (pr, pg, pb) = if swizzle_rb {
                 (px[0], px[1], px[2])
             } else {

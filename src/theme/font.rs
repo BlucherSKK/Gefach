@@ -18,7 +18,8 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -404,10 +405,37 @@ fn is_regular_style_name(stem_lower: &str) -> i32 {
 }
 
 fn read_sfnt_family_name(path: &Path) -> Option<String> {
-    let file = File::open(path).ok()?;
-    let mut bytes = Vec::new();
-    file.take(16 * 1024 * 1024).read_to_end(&mut bytes).ok()?;
-    sfnt_family_name(&bytes)
+    let mut file = File::open(path).ok()?;
+    let mut header = [0u8; 12];
+    file.read_exact(&mut header).ok()?;
+    let tag = &header[0..4];
+    if tag != [0, 1, 0, 0] && tag != b"OTTO" && tag != b"true" {
+        return None;
+    }
+    let num_tables = u16::from_be_bytes([header[4], header[5]]) as usize;
+    if num_tables == 0 || num_tables > 64 {
+        return None;
+    }
+    let mut dir = vec![0u8; num_tables * 16];
+    file.read_exact(&mut dir).ok()?;
+    let mut name_offset = None;
+    let mut name_len = 0usize;
+    for chunk in dir.chunks_exact(16) {
+        if &chunk[0..4] == b"name" {
+            name_offset =
+                Some(u32::from_be_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]) as u64);
+            name_len = u32::from_be_bytes([chunk[12], chunk[13], chunk[14], chunk[15]]) as usize;
+            break;
+        }
+    }
+    let offset = name_offset?;
+    if name_len < 6 || name_len > 256 * 1024 {
+        return None;
+    }
+    file.seek(SeekFrom::Start(offset)).ok()?;
+    let mut data = vec![0u8; name_len];
+    file.read_exact(&mut data).ok()?;
+    family_from_name_table(&data)
 }
 
 /// Family name from an SFNT (`name` id 16, else id 1). Garbage returns `None`.
@@ -443,6 +471,13 @@ pub fn sfnt_family_name(bytes: &[u8]) -> Option<String> {
         return None;
     }
     let data = &bytes[offset..name_end];
+    family_from_name_table(data)
+}
+
+fn family_from_name_table(data: &[u8]) -> Option<String> {
+    if data.len() < 6 {
+        return None;
+    }
     let count = u16::from_be_bytes([data[2], data[3]]) as usize;
     let str_offset = u16::from_be_bytes([data[4], data[5]]) as usize;
     let mut family_1 = None;
@@ -489,8 +524,138 @@ pub fn sfnt_family_name(bytes: &[u8]) -> Option<String> {
 }
 
 fn load_font_file(path: &Path) -> Option<FontArc> {
+    if let Some(mapped) = MappedFont::open(path) {
+        let font = FontArc::new(mapped);
+        return has_basic_latin_outlines(&font).then_some(font);
+    }
     let data = fs::read(path).ok()?;
     ab_glyph::FontVec::try_from_vec(data).ok().map(FontArc::from).filter(has_basic_latin_outlines)
+}
+
+struct MappedBytes {
+    ptr: *mut u8,
+    len: usize,
+}
+
+unsafe impl Send for MappedBytes {}
+unsafe impl Sync for MappedBytes {}
+
+impl Drop for MappedBytes {
+    fn drop(&mut self) {
+        unsafe {
+            libc::munmap(self.ptr.cast(), self.len);
+        }
+    }
+}
+
+/// File-backed font. The parsed face borrows the mapping, which stays out of
+/// the anonymous heap and can be reclaimed by the kernel.
+struct MappedFont {
+    face: ab_glyph::FontRef<'static>,
+    _keep: Arc<MappedBytes>,
+}
+
+impl MappedFont {
+    fn open(path: &Path) -> Option<Self> {
+        let file = File::open(path).ok()?;
+        let len = file.metadata().ok()?.len();
+        if len == 0 || len > 64 * 1024 * 1024 {
+            return None;
+        }
+        let len = len as usize;
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                len,
+                libc::PROT_READ,
+                libc::MAP_PRIVATE,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        if ptr == libc::MAP_FAILED {
+            return None;
+        }
+        let keep = Arc::new(MappedBytes {
+            ptr: ptr.cast(),
+            len,
+        });
+        let slice = unsafe { std::slice::from_raw_parts(keep.ptr, keep.len) };
+        let face = ab_glyph::FontRef::try_from_slice(slice).ok()?;
+        // The face points into the mapping, not into `MappedBytes`. Moving the
+        // struct does not move those pages. `face` is dropped before `_keep`.
+        let face: ab_glyph::FontRef<'static> = unsafe { std::mem::transmute(face) };
+        Some(Self {
+            face,
+            _keep: keep,
+        })
+    }
+}
+
+impl Font for MappedFont {
+    fn units_per_em(&self) -> Option<f32> {
+        self.face.units_per_em()
+    }
+
+    fn ascent_unscaled(&self) -> f32 {
+        self.face.ascent_unscaled()
+    }
+
+    fn descent_unscaled(&self) -> f32 {
+        self.face.descent_unscaled()
+    }
+
+    fn line_gap_unscaled(&self) -> f32 {
+        self.face.line_gap_unscaled()
+    }
+
+    fn italic_angle(&self) -> f32 {
+        self.face.italic_angle()
+    }
+
+    fn glyph_id(&self, c: char) -> GlyphId {
+        self.face.glyph_id(c)
+    }
+
+    fn h_advance_unscaled(&self, id: GlyphId) -> f32 {
+        self.face.h_advance_unscaled(id)
+    }
+
+    fn h_side_bearing_unscaled(&self, id: GlyphId) -> f32 {
+        self.face.h_side_bearing_unscaled(id)
+    }
+
+    fn v_advance_unscaled(&self, id: GlyphId) -> f32 {
+        self.face.v_advance_unscaled(id)
+    }
+
+    fn v_side_bearing_unscaled(&self, id: GlyphId) -> f32 {
+        self.face.v_side_bearing_unscaled(id)
+    }
+
+    fn kern_unscaled(&self, first: GlyphId, second: GlyphId) -> f32 {
+        self.face.kern_unscaled(first, second)
+    }
+
+    fn outline(&self, id: GlyphId) -> Option<ab_glyph::Outline> {
+        self.face.outline(id)
+    }
+
+    fn glyph_count(&self) -> usize {
+        self.face.glyph_count()
+    }
+
+    fn codepoint_ids(&self) -> ab_glyph::CodepointIdIter<'_> {
+        self.face.codepoint_ids()
+    }
+
+    fn glyph_raster_image2(
+        &self,
+        id: GlyphId,
+        pixel_size: u16,
+    ) -> Option<ab_glyph::v2::GlyphImage<'_>> {
+        self.face.glyph_raster_image2(id, pixel_size)
+    }
 }
 
 fn find_system_font(candidates: &[&str]) -> Option<FontArc> {

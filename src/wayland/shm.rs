@@ -15,7 +15,6 @@
 //! Direct `wl_shm`, `wl_shm_pool`, `wl_buffer`, and `wp_single_pixel_buffer_manager_v1` implementation.
 
 use std::os::unix::io::{AsRawFd, OwnedFd};
-use std::ptr::NonNull;
 use std::sync::{Arc, Mutex};
 
 use wayland_protocols::wp::single_pixel_buffer::v1::server::wp_single_pixel_buffer_manager_v1::{
@@ -32,38 +31,30 @@ use wayland_server::{
 use crate::state::GefachState;
 use crate::wayland::dmabuf::DmabufData;
 
+/// A client `wl_shm_pool` kept as an fd. The bytes are mapped only while a
+/// buffer is copied into a texture or a screencopy target, then unmapped.
 #[derive(Debug)]
 pub struct ShmPoolMapping {
-    ptr: NonNull<u8>,
-    len: usize,
     fd: OwnedFd,
+    len: usize,
 }
-
-unsafe impl Send for ShmPoolMapping {}
-unsafe impl Sync for ShmPoolMapping {}
 
 impl ShmPoolMapping {
     pub fn new(fd: OwnedFd, size: usize) -> Option<Self> {
         if size == 0 {
             return None;
         }
-        let ptr = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                size,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED,
-                fd.as_raw_fd(),
-                0,
-            )
-        };
-        if ptr == libc::MAP_FAILED {
+        let file_len = file_len(fd.as_raw_fd())?;
+        if file_len < size as u64 {
             return None;
         }
+        // A write-sealed memfd rejects `PROT_WRITE`. Probe with read-only so
+        // `create_pool` still fails on a bad fd, then drop the mapping.
+        let probe = page_size().min(size);
+        drop(map_file_range(fd.as_raw_fd(), 0, probe, libc::PROT_READ)?);
         Some(Self {
-            ptr: NonNull::new(ptr.cast::<u8>())?,
-            len: size,
             fd,
+            len: size,
         })
     }
 
@@ -71,32 +62,14 @@ impl ShmPoolMapping {
         if new_size <= self.len {
             return true;
         }
-        let new_ptr = unsafe {
-            libc::mmap(
-                std::ptr::null_mut(),
-                new_size,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_SHARED,
-                self.fd.as_raw_fd(),
-                0,
-            )
-        };
-        if new_ptr == libc::MAP_FAILED {
-            return false;
-        }
-        unsafe {
-            libc::munmap(self.ptr.as_ptr().cast(), self.len);
-        }
-        let Some(nn) = NonNull::new(new_ptr.cast::<u8>()) else {
+        let Some(file_len) = file_len(self.fd.as_raw_fd()) else {
             return false;
         };
-        self.ptr = nn;
+        if file_len < new_size as u64 {
+            return false;
+        }
         self.len = new_size;
         true
-    }
-
-    pub fn as_ptr(&self) -> *mut u8 {
-        self.ptr.as_ptr()
     }
 
     pub fn len(&self) -> usize {
@@ -104,12 +77,82 @@ impl ShmPoolMapping {
     }
 }
 
-impl Drop for ShmPoolMapping {
+fn page_size() -> usize {
+    static PAGE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let cached = PAGE.load(std::sync::atomic::Ordering::Relaxed);
+    if cached != 0 {
+        return cached;
+    }
+    let n = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    let n = if n > 0 {
+        n as usize
+    } else {
+        4096
+    };
+    PAGE.store(n, std::sync::atomic::Ordering::Relaxed);
+    n
+}
+
+fn file_len(fd: i32) -> Option<u64> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut st) } != 0 || st.st_size < 0 {
+        return None;
+    }
+    Some(st.st_size as u64)
+}
+
+struct MappedRange {
+    ptr: *mut libc::c_void,
+    len: usize,
+    delta: usize,
+}
+
+impl Drop for MappedRange {
     fn drop(&mut self) {
         unsafe {
-            libc::munmap(self.ptr.as_ptr().cast(), self.len);
+            libc::munmap(self.ptr, self.len);
         }
     }
+}
+
+impl MappedRange {
+    fn bytes(&self, needed: usize) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.ptr.cast::<u8>().add(self.delta), needed) }
+    }
+
+    fn bytes_mut(&mut self, needed: usize) -> &mut [u8] {
+        unsafe { std::slice::from_raw_parts_mut(self.ptr.cast::<u8>().add(self.delta), needed) }
+    }
+}
+
+/// Map `[offset, offset + len)` of `fd`. The kernel requires a page-aligned
+/// offset, so the mapping starts on the previous page and `delta` skips the pad.
+fn map_file_range(fd: i32, offset: usize, len: usize, prot: i32) -> Option<MappedRange> {
+    if len == 0 {
+        return None;
+    }
+    let page = page_size();
+    let aligned = offset & !(page - 1);
+    let delta = offset - aligned;
+    let map_len = delta.checked_add(len)?;
+    let ptr = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            map_len,
+            prot,
+            libc::MAP_SHARED,
+            fd,
+            aligned as libc::off_t,
+        )
+    };
+    if ptr == libc::MAP_FAILED {
+        return None;
+    }
+    Some(MappedRange {
+        ptr,
+        len: map_len,
+        delta,
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -185,8 +228,10 @@ pub fn with_shm_buffer_contents<R>(
     if end > guard.len() || spec.width <= 0 || spec.height <= 0 {
         return None;
     }
-    let slice = unsafe { std::slice::from_raw_parts(guard.as_ptr().add(offset), needed) };
-    Some(f(slice, spec))
+    let mapped = map_file_range(guard.fd.as_raw_fd(), offset, needed, libc::PROT_READ)?;
+    let out = f(mapped.bytes(needed), spec);
+    drop(mapped);
+    Some(out)
 }
 
 /// Access a `wl_shm` buffer's pixels safely for writing (e.g. `zwlr_screencopy_frame_v1`).
@@ -206,8 +251,11 @@ pub fn with_shm_buffer_contents_mut<R>(
     if end > guard.len() || spec.width <= 0 || spec.height <= 0 {
         return None;
     }
-    let slice = unsafe { std::slice::from_raw_parts_mut(guard.as_ptr().add(offset), needed) };
-    Some(f(slice, spec))
+    let mut mapped =
+        map_file_range(guard.fd.as_raw_fd(), offset, needed, libc::PROT_READ | libc::PROT_WRITE)?;
+    let out = f(mapped.bytes_mut(needed), spec);
+    drop(mapped);
+    Some(out)
 }
 
 impl GlobalDispatch<WlShm, ()> for GefachState {
@@ -386,5 +434,48 @@ impl Dispatch<WpSinglePixelBufferManagerV1, ()> for GefachState {
                 },
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn map_span_is_page_aligned() {
+        let page = 4096usize;
+        let offset = page + 128;
+        let len = 64;
+        let aligned = offset & !(page - 1);
+        assert_eq!(aligned, page);
+        assert_eq!(offset - aligned + len, 192);
+    }
+
+    #[test]
+    fn write_sealed_pool_stays_readable() {
+        let fd = rustix::fs::memfd_create(
+            c"gefach-shm-test",
+            rustix::fs::MemfdFlags::CLOEXEC | rustix::fs::MemfdFlags::ALLOW_SEALING,
+        )
+        .unwrap();
+        let raw = fd.as_raw_fd();
+        assert_eq!(unsafe { libc::ftruncate(raw, 8192) }, 0);
+        {
+            let mut mapped =
+                map_file_range(raw, 0, 8192, libc::PROT_READ | libc::PROT_WRITE).unwrap();
+            mapped.bytes_mut(8192).fill(0x5a);
+        }
+        rustix::fs::fcntl_add_seals(
+            &fd,
+            rustix::fs::SealFlags::SHRINK
+                | rustix::fs::SealFlags::GROW
+                | rustix::fs::SealFlags::WRITE
+                | rustix::fs::SealFlags::SEAL,
+        )
+        .unwrap();
+        assert!(map_file_range(raw, 100, 16, libc::PROT_READ | libc::PROT_WRITE).is_none());
+        let pool = ShmPoolMapping::new(fd, 8192).unwrap();
+        let view = map_file_range(pool.fd.as_raw_fd(), 4000, 32, libc::PROT_READ).unwrap();
+        assert!(view.bytes(32).iter().all(|b| *b == 0x5a));
     }
 }

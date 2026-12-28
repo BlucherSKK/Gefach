@@ -111,7 +111,7 @@ struct CachedTexture {
 }
 
 struct CachedPixelTex {
-    owner: Weak<Vec<u8>>,
+    owner: Weak<()>,
     entry: CachedTexture,
 }
 
@@ -143,9 +143,14 @@ pub struct GlesRenderer {
     u_tex_alpha: glow::UniformLocation,
     u_solid_proj: glow::UniformLocation,
     /// Reused `glReadPixels` storage. Capture used to allocate two full-frame
-    /// buffers on every screencopy.
+    /// buffers on every screencopy. Both are dropped after a few frames with
+    /// no capture session.
     readback_src: Vec<u8>,
     readback_dst: Vec<u8>,
+    capture_idle: u32,
+    captured_this_frame: bool,
+    /// Single-GPU sessions drop the CPU copy once the texture is resident.
+    release_cpu_copies: bool,
 }
 
 impl GlesRenderer {
@@ -211,8 +216,17 @@ impl GlesRenderer {
                 u_solid_proj,
                 readback_src: Vec::new(),
                 readback_dst: Vec::new(),
+                capture_idle: 0,
+                captured_this_frame: false,
+                release_cpu_copies: false,
             })
         }
+    }
+
+    /// Drop CPU pixel copies after they have been uploaded. Unsafe on a second
+    /// GPU, which would upload the emptied buffer.
+    pub fn enable_cpu_release(&mut self) {
+        self.release_cpu_copies = true;
     }
 
     /// Release every cached GL texture and EGLImage on shutdown while the EGL context is current.
@@ -238,6 +252,16 @@ impl GlesRenderer {
         items: &[RenderItem],
     ) {
         self.frame_gen = self.frame_gen.wrapping_add(1);
+        if self.captured_this_frame {
+            self.captured_this_frame = false;
+            self.capture_idle = 0;
+        } else {
+            self.capture_idle = self.capture_idle.saturating_add(1);
+            if self.capture_idle == 4 {
+                self.readback_src = Vec::new();
+                self.readback_dst = Vec::new();
+            }
+        }
         let (lw, lh) = transform.transform_size(fb_width.max(1), fb_height.max(1));
         let proj = build_output_projection(lw as f32, lh as f32, transform);
 
@@ -441,11 +465,50 @@ impl GlesRenderer {
         fb_height: i32,
         transform: Transform,
     ) -> (&[u8], u32, u32) {
+        self.captured_this_frame = true;
+        self.capture_idle = 0;
         let fw_i = fb_width.max(1);
         let fh_i = fb_height.max(1);
         let fw = fw_i as usize;
         let fh = fh_i as usize;
         let src_bytes = fw * fh * 4;
+        let (lw_i, lh_i) = transform.transform_size(fw_i, fh_i);
+        let lw = lw_i.max(1) as usize;
+        let lh = lh_i.max(1) as usize;
+        let dst_bytes = lw * lh * 4;
+        if matches!(transform, Transform::Normal) {
+            grow_bytes(&mut self.readback_dst, src_bytes);
+            let bgra = unsafe {
+                let gl = &self.gl;
+                let dst = &mut self.readback_dst[..src_bytes];
+                while gl.get_error() != glow::NO_ERROR {}
+                gl.read_pixels(
+                    0,
+                    0,
+                    fw_i,
+                    fh_i,
+                    GL_BGRA,
+                    glow::UNSIGNED_BYTE,
+                    glow::PixelPackData::Slice(Some(dst)),
+                );
+                let ok = gl.get_error() == glow::NO_ERROR;
+                if !ok {
+                    while gl.get_error() != glow::NO_ERROR {}
+                    gl.read_pixels(
+                        0,
+                        0,
+                        fw_i,
+                        fh_i,
+                        glow::RGBA,
+                        glow::UNSIGNED_BYTE,
+                        glow::PixelPackData::Slice(Some(dst)),
+                    );
+                }
+                ok
+            };
+            flip_rows_inplace(&mut self.readback_dst[..src_bytes], fw, fh, bgra);
+            return (&self.readback_dst[..src_bytes], lw as u32, lh as u32);
+        }
         grow_bytes(&mut self.readback_src, src_bytes);
         let bgra = unsafe {
             let gl = &self.gl;
@@ -475,10 +538,6 @@ impl GlesRenderer {
             }
             ok
         };
-        let (lw_i, lh_i) = transform.transform_size(fw_i, fh_i);
-        let lw = lw_i.max(1) as usize;
-        let lh = lh_i.max(1) as usize;
-        let dst_bytes = lw * lh * 4;
         grow_bytes(&mut self.readback_dst, dst_bytes);
         swizzle_readback(
             &self.readback_src[..src_bytes],
@@ -760,21 +819,27 @@ impl GlesRenderer {
         if !self.pixel_cache.contains_key(&buffer.id) {
             let swizzle_rb = matches!(buffer.format, Fourcc::ARGB8888 | Fourcc::XRGB8888);
             let force_opaque = matches!(buffer.format, Fourcc::XRGB8888 | Fourcc::XBGR8888);
-            if let Ok(tex) = self.upload_rgba_texture(
-                &buffer.bytes,
+            let pixels = buffer.bytes.lock();
+            let uploaded = self.upload_rgba_texture(
+                &pixels,
                 buffer.width,
                 buffer.height,
                 swizzle_rb,
                 force_opaque,
-            ) {
+            );
+            drop(pixels);
+            if let Ok(tex) = uploaded {
                 self.pixel_cache.insert(
                     buffer.id,
                     CachedPixelTex {
-                        owner: std::sync::Arc::downgrade(&buffer.bytes),
+                        owner: buffer.texture_owner(),
                         entry: tex,
                     },
                 );
             }
+        }
+        if self.release_cpu_copies && self.pixel_cache.contains_key(&buffer.id) {
+            buffer.bytes.discard();
         }
         if let Some(cached) = self.pixel_cache.get(&buffer.id) {
             let entry = &cached.entry;
@@ -1095,6 +1160,37 @@ fn grow_bytes(buf: &mut Vec<u8>, n: usize) {
     }
 }
 
+/// Turn a bottom-up GL read into top-down XRGB inside the same buffer.
+fn flip_rows_inplace(buf: &mut [u8], width: usize, height: usize, bgra: bool) {
+    let stride = width.saturating_mul(4);
+    if stride == 0 || buf.len() < stride.saturating_mul(height) {
+        return;
+    }
+    let mut row = vec![0u8; stride];
+    for y in 0..height / 2 {
+        let top = y * stride;
+        let bottom = (height - 1 - y) * stride;
+        row.copy_from_slice(&buf[top..top + stride]);
+        buf.copy_within(bottom..bottom + stride, top);
+        buf[bottom..bottom + stride].copy_from_slice(&row);
+        fix_readback_row(&mut buf[top..top + stride], bgra);
+        fix_readback_row(&mut buf[bottom..bottom + stride], bgra);
+    }
+    if height % 2 == 1 {
+        let mid = (height / 2) * stride;
+        fix_readback_row(&mut buf[mid..mid + stride], bgra);
+    }
+}
+
+fn fix_readback_row(row: &mut [u8], bgra: bool) {
+    for px in row.chunks_exact_mut(4) {
+        if !bgra {
+            px.swap(0, 2);
+        }
+        px[3] = 255;
+    }
+}
+
 fn fb_pixel(transform: Transform, lx: usize, ly: usize, fw: usize, fh: usize) -> (usize, usize) {
     match transform {
         Transform::Normal => (lx, fh - 1 - ly),
@@ -1351,5 +1447,9 @@ mod tests {
         swizzle_readback(&src, &mut dst, 1, 2, 1, 2, Transform::Normal, true);
         assert_eq!(&dst[0..4], &[255, 0, 0, 255]);
         assert_eq!(&dst[4..8], &[0, 0, 255, 255]);
+        let mut inplace = [0, 0, 255, 1, 255, 0, 0, 1];
+        super::flip_rows_inplace(&mut inplace, 1, 2, true);
+        assert_eq!(&inplace[0..4], &[255, 0, 0, 255]);
+        assert_eq!(&inplace[4..8], &[0, 0, 255, 255]);
     }
 }

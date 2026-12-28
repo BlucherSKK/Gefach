@@ -549,6 +549,7 @@ fn setup_event_loop<D: 'static>(
 }
 
 fn main() -> Result<()> {
+    gefach::runtime::tighten_process_allocator();
     let args = parse_args()?;
 
     if args.version {

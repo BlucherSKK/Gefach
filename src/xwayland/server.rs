@@ -224,6 +224,7 @@ pub fn spawn_held(
     unsafe {
         cmd.pre_exec(move || {
             crate::config::session::cloexec_above_stdio();
+            crate::runtime::enable_thp_for_child();
             for fd in &listen_fds {
                 clear_cloexec_raw(*fd);
             }

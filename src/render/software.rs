@@ -71,8 +71,9 @@ impl SoftwareRenderer {
                 } => {
                     let swizzle_rb = matches!(buffer.format, Fourcc::ABGR8888 | Fourcc::XBGR8888);
                     let force_opaque = matches!(buffer.format, Fourcc::XRGB8888 | Fourcc::XBGR8888);
+                    let pixels = buffer.bytes.lock();
                     self.blit_bgra(
-                        &buffer.bytes,
+                        &pixels,
                         buffer.width,
                         buffer.height,
                         buffer.width * 4,

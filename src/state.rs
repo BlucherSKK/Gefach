@@ -891,7 +891,7 @@ impl GefachState {
         self.font = FontRenderer::load(Some(&self.rc.font_active_window.family));
         self.cursor_manager.reload();
         self.workspaces.reconfigure(&self.rc);
-        self.open_menu = None;
+        self.dismiss_menu();
         self.dismiss_switcher(true);
         self.mod_chord_peak = Modifiers::empty();
         self.mod_chord_dirty = false;
@@ -944,7 +944,15 @@ impl GefachState {
             self.pending_output_reconfig = true;
         }
         self.refresh_outputs_and_notify();
+        self.icons.release_session_cache();
+        crate::runtime::trim_heap();
         self.reconfigure_notify_at = Some(Instant::now() + Duration::from_secs(1));
+    }
+
+    pub fn dismiss_menu(&mut self) {
+        if self.open_menu.take().is_some() {
+            crate::runtime::trim_heap();
+        }
     }
 
     pub fn view_index_by_id(&self, id: u64) -> Option<usize> {
@@ -1533,6 +1541,8 @@ impl GefachState {
             self.restore_switcher_baseline(&restore);
         }
         self.sync_pointer_focus();
+        self.icons.release_session_cache();
+        crate::runtime::trim_heap();
     }
 
     pub fn commit_switcher(&mut self) {
@@ -1543,6 +1553,8 @@ impl GefachState {
         let unshade = cycle.unshade;
         let was_shaded = selected.is_some_and(|id| cycle.restore.shaded.contains(&id));
         self.restore_switcher_baseline(&cycle.restore);
+        self.icons.release_session_cache();
+        crate::runtime::trim_heap();
         if let Some(id) = selected {
             if unshade && was_shaded {
                 if let Some(view) = self.views.iter_mut().find(|v| v.id == id) {

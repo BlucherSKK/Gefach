@@ -103,7 +103,8 @@ impl NestedApp {
 
         egl.make_current(egl_surface)?;
         egl.set_swap_interval(0);
-        let renderer = GlesRenderer::new()?;
+        let mut renderer = GlesRenderer::new()?;
+        renderer.enable_cpu_release();
 
         self.wl_egl_window = wl_egl_win;
         self.egl_surface = egl_surface;
@@ -378,6 +379,23 @@ pub fn run_winit(
                 } else {
                     let bg = backdrop_color(0);
                     let clear = Color32F::new(bg[0], bg[1], bg[2], bg[3]);
+                    let cursor_snapshot = if data
+                        .state
+                        .image_copy
+                        .pending
+                        .iter()
+                        .any(|pending| pending.output_name == "WINIT-1")
+                    {
+                        let icon = data.state.cursor_icon;
+                        let img = data.state.cursor_manager.get(icon);
+                        Some((
+                            img.buffer.bytes.to_vec(),
+                            img.buffer.width.max(1) as u32,
+                            img.buffer.height.max(1) as u32,
+                        ))
+                    } else {
+                        None
+                    };
                     let items = collect_output_render_items(&mut data.state, "WINIT-1", true);
                     renderer.render_items(
                         egl,
@@ -426,15 +444,8 @@ pub fn run_winit(
                     }
                     data.state.image_copy.pending = ic_keep;
                     if !ic_take.is_empty() {
-                        let icon = data.state.cursor_icon;
-                        let (cursor_bytes, cursor_w, cursor_h) = {
-                            let img = data.state.cursor_manager.get(icon);
-                            (
-                                img.buffer.bytes.clone(),
-                                img.buffer.width.max(1) as u32,
-                                img.buffer.height.max(1) as u32,
-                            )
-                        };
+                        let (cursor_bytes, cursor_w, cursor_h) =
+                            cursor_snapshot.clone().unwrap_or_else(|| (Vec::new(), 1, 1));
                         let dur = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
                         let fb = if ic_take.iter().any(|p| !p.cursor) {
                             Some(renderer.read_pixels_xrgb(

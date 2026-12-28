@@ -70,6 +70,14 @@ impl Default for AppIconCache {
 }
 
 impl AppIconCache {
+    /// Drop theme indexes and decoded pixmaps. The next Alt-Tab builds them again.
+    pub fn release_session_cache(&mut self) {
+        self.themes.clear();
+        self.decoded.clear();
+        self.desktops = None;
+        self.gtk_theme = None;
+    }
+
     /// Icon named `app_id` in `theme`, then `fallback` when that name is missing.
     pub fn icon_for_app(
         &mut self,
@@ -185,6 +193,9 @@ impl AppIconCache {
             return cached.clone();
         }
         let found = self.load_name(theme_name, name, size);
+        if self.decoded.len() >= 64 {
+            self.decoded.clear();
+        }
         self.decoded.insert(key, found.clone());
         found
     }
@@ -195,6 +206,9 @@ impl AppIconCache {
             return cached.clone();
         }
         let found = decode_icon(path, size);
+        if self.decoded.len() >= 64 {
+            self.decoded.clear();
+        }
         self.decoded.insert(key, found.clone());
         found
     }
@@ -765,6 +779,9 @@ mod tests {
         let missing = cache.icon_for_app(Some("TestTheme"), "no-such-app", "gefach", 16).unwrap();
         assert_eq!(missing.pixel(0, 0).unwrap().green(), 255);
         assert!(cache.icon_for_app(Some("TestTheme"), "no-such-app", "also-missing", 16).is_none());
+        cache.release_session_cache();
+        let again = cache.icon_for_app(Some("TestTheme"), "foot", "gefach", 16).unwrap();
+        assert_eq!(again.pixel(0, 0).unwrap().red(), 255);
     }
 
     #[test]

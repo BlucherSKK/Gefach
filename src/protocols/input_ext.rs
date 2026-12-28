@@ -784,11 +784,11 @@ impl Dispatch<ZwpInputMethodV2, ()> for GefachState {
                 state.labwc.input.im_grab = Some(grab.clone());
                 if let Ok(mut file) = tempfile::tempfile() {
                     use std::io::{Seek, SeekFrom, Write};
-                    let bytes = state.seat.keyboard.keymap_string().as_bytes();
-                    let _ = file.write_all(bytes);
+                    let text = state.seat.keyboard.keymap_string();
+                    let _ = file.write_all(text.as_bytes());
                     let _ = file.write_all(&[0]);
                     let _ = file.seek(SeekFrom::Start(0));
-                    grab.keymap(KeymapFormat::XkbV1, file.as_fd(), (bytes.len() + 1) as u32);
+                    grab.keymap(KeymapFormat::XkbV1, file.as_fd(), (text.len() + 1) as u32);
                 }
                 let (rate, delay) = state.seat.keyboard.repeat_pair();
                 grab.repeat_info(rate, delay);

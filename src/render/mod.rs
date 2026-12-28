@@ -602,6 +602,7 @@ fn push_boot_splash(
     }
     if scene_has_client_buffer(items) {
         state.boot_splash = false;
+        crate::runtime::trim_heap();
         return;
     }
     let Some((buffer, pos, size)) =

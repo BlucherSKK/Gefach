@@ -1,23 +1,22 @@
-# Gefach 1.0.2
+# Gefach 1.0.3
 
-1.0.2 is a maintenance update on the 1.0 line. An `rc.xml` from 1.0.0 or 1.0.1 still loads. A compositor that is already running does not pick this up until it is replaced.
+1.0.3 lowers the compositor's own resident memory. GPU compositing, frame timing, input, and client behavior are unchanged. An `rc.xml` from 1.0.0, 1.0.1, or 1.0.2 still loads. A compositor that is already running does not pick this up until it is replaced.
 
-## Session and protocol fixes
+## Memory
 
-`<environment>` entries from `rc.xml` are now exported to D-Bus and `systemd --user` on startup and on `Reconfigure` (`W-S-r` / `SIGHUP`), alongside the built-in session variables. D-Bus- and systemd-activated applications now see overrides configured in `rc.xml` (such as `MANGOHUD=0` when `/etc/environment` sets `MANGOHUD=1`).
+Client `wl_shm` pools are no longer mapped for as long as the client keeps the pool. Gefach stores the memfd and the pool length. A buffer is mapped only while its pixels are copied into a GL texture, or while a screencopy / image-copy buffer is written, and the mapping is removed as soon as that copy returns. Reads use `PROT_READ`, so a memfd sealed with `F_SEAL_WRITE` still opens. Wallpaper, panel, notification, and cursor pools no longer stay in the compositor's page tables between frames. DMA-BUF clients never used this path.
 
-While a session is locked via `ext-session-lock-v1`, `sync_keyboard_focus` moves keyboard focus to a live lock surface (or clears it) instead of returning early and leaving focus on the desktop window behind the lock. Focus is re-synced on lock, `get_lock_surface`, and `unlock_and_destroy`.
+Before the display and EGL are opened, the compositor disables transparent huge pages and caps the glibc allocator (two arenas, 64 KiB mmap threshold). Every process it spawns, including Xwayland, turns huge pages back on in `pre_exec`, so browsers, games, and other clients are unaffected. The boot-splash donut reuses one pixmap instead of allocating a new one each frame. `malloc_trim` runs when the splash ends, when a menu or the Alt-Tab OSD closes, and on `Reconfigure`.
 
-`wl_output` and `zxdg_output_v1` updates are skipped when the output state has not changed, and `name`/`description` are sent only on initial bind. `wp_fractional_scale_v1.preferred_scale` is no longer re-sent when the preferred scale has not changed.
+On a single GPU, the CPU copy of a `PixelBuffer` is dropped after the pixels are uploaded. Title bars, menus, and OSD text no longer keep a second copy next to the GL texture. A second GPU still keeps the bytes, so its renderer can upload them. The software renderer keeps them as well. If an image-copy client wants the cursor, those bytes are snapshotted before the frame discards them.
 
-Internal Wayland back-references in `xdg_shell`, `layer_shell`, `output`, and `compositor` (subsurfaces and fractional-scale handles) now use weak resource references, breaking `Arc` cycles when a `Display` is dropped with clients still connected. `EglDevice::surfaceless()` falls back to `EGL_PBUFFER_BIT` configs when surfaceless Mesa exposes no window configs.
+Upright screen capture flips rows in one buffer. Both readback buffers are freed after four frames with no capture client.
 
-## Tests and QA
+A theme font is mapped read-only instead of being read into the heap. The SFNT family name is read from the `name` table only. The classic Alt-Tab icon cache is cleared when the OSD closes and on `Reconfigure`, and it keeps at most 64 decoded images. A client window icon is scaled down to 64×64. The XKB keymap string is no longer kept beside the sealed keymap memfd. The `gefach-xwm` thread stack is 256 KiB.
 
-- **Surfaceless GLES2 (`tests/gles_surfaceless_tests.rs`, 5 tests, Mesa `llvmpipe`):** verifies that a released `wl_shm` texture stays visible after 150 idle frames on another workspace, pixel-exact output across all 8 `wl_output::Transform` values with `wp_viewport` source crop, `read_pixels_xrgb` buffer reuse and output-transform unrotation, `ext_image_copy_capture` full vs partial blit with single-output dirty tracking, and opaque fullscreen SHM occlusion after the SHM buffer is released.
-- **Protocol FSM (`tests/protocol_fsm_tests.rs`, 6 tests):** verifies `<action name="If">` predicates and `<else>` fallback, pointer `enter` restoration after closing an overlay layer surface without mouse motion, cursor motion dirtying only intersected outputs (including across a two-monitor seam), `ext_idle_notify_v1` exact deadlines and minimized/other-workspace inhibitor scoping, the `page_flip_flags` tearing truth table, and `ext_session_lock_v1` security invariants (focus isolation and keeping the session locked if the locker disconnects without unlocking).
-- **Release workflow checks (`.github/workflows/build-linux-x86_64.yml`, manual `workflow_dispatch`):** runs `rustfmt --check` on both the root crate and `crates/xkbcommon`, splits test execution into Unit tests (`--lib`, `--bins`, `core_tests`, `lifecycle_leak_tests`, `proptest_invariants`, plus `cargo check --features winit-backend` on `x86_64`), GLES surfaceless (`EGL_PLATFORM=surfaceless`, `LIBGL_ALWAYS_SOFTWARE=1`, `GALLIUM_DRIVER=llvmpipe` with `libgl1-mesa-dri`), and Protocol FSM on both `x86_64` and `aarch64`, and verifies via `ldd` that `gefach` and `gefnag` do not link `libxkbcommon` or `pixman`.
-- **Manual QA workflow (`.github/workflows/qa.yml`, `workflow_dispatch`) and unit coverage:** adds a unified manual QA pipeline producing a single `QA-REPORT` artifact (4 `cargo-fuzz` targets, `llvm-cov` branch coverage HTML report, `ASan`/`LSan`, `Miri`, and a `cargo-mutants` matrix for `ssd`, `snap`, `input`, and `data_device`), along with expanded unit and leak-regression tests across those modules, `config::session`, `wayland::output`, and `wayland::compositor`.
+A GPU with no connected output is closed after the connector check, before GBM and EGL. Gamma and DRM leases duplicate the fd libseat already holds instead of opening the node again. If libseat fails to close a skipped card, the fd is closed directly, so an unplugged GPU is not kept awake by the compositor.
+
+`libLLVM` and `libgallium` stay mapped. Most of that resident size is clean pages already shared with other Mesa processes (the browser, the terminal). That is the cost of GLES compositing.
 
 ## Install
 
@@ -28,6 +27,6 @@ Download one of these archives from the release and run `./install.sh`:
 
 ## Not in this release
 
-Screen capture is still shared memory. DMA-BUF capture is not advertised. The cursor is still drawn by the compositor, not by a DRM cursor plane. libinput, udev, and libseat are still the C libraries. resvg, tiny-skia, drm, gbm, and glow are still the drawing and modesetting stack. Adaptive sync is parsed and not sent to the driver.
+There is no dumb-buffer or software-only compositor mode, and EGL is not loaded with `dlopen`. Screen capture is still shared memory. DMA-BUF capture is not advertised. The cursor is still drawn by the compositor, not by a DRM cursor plane. libinput, udev, and libseat are still the C libraries. resvg, tiny-skia, drm, gbm, and glow are still the drawing and modesetting stack. Adaptive sync is parsed and not sent to the driver.
 
 Manual release checks do not yet include `clippy -D warnings`, `shellcheck`/`py_compile` for `clients/`, or a `readelf` `NEEDED` whitelist and ELF size ceiling; `vkms`/`uinput` DRM runs and QEMU soak/golden-image gates are not part of this release.

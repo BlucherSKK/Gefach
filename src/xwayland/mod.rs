@@ -1295,9 +1295,11 @@ fn start_xwm_thread(state: &mut GefachState, wm: UnixStream) {
         return;
     };
     state.xwayland.bridge = Some(X11Bridge::new(cmd_tx, wake_write));
-    match std::thread::Builder::new().name("gefach-xwm".into()).spawn(move || {
-        wm::run(wm, host, cmd_rx, wake_read);
-    }) {
+    match std::thread::Builder::new().name("gefach-xwm".into()).stack_size(256 * 1024).spawn(
+        move || {
+            wm::run(wm, host, cmd_rx, wake_read);
+        },
+    ) {
         Ok(handle) => state.xwayland.xwm = Some(handle),
         Err(err) => {
             warn!("Xwayland worker thread: {err}");

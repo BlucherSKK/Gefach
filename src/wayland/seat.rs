@@ -68,7 +68,6 @@ pub struct KeyboardState {
     xkb_ctx: xkb::Context,
     keymap: xkb::Keymap,
     xkb_state: xkb::State,
-    keymap_text: String,
     layout_str: String,
     keymap_fd: Option<(OwnedFd, u32)>,
     repeat_delay: i32,
@@ -141,7 +140,6 @@ impl KeyboardState {
             xkb_ctx,
             keymap,
             xkb_state,
-            keymap_text,
             layout_str: layout_str.to_string(),
             keymap_fd,
             repeat_delay: repeat_delay.max(50),
@@ -154,8 +152,8 @@ impl KeyboardState {
         }
     }
 
-    pub fn keymap_string(&self) -> &str {
-        &self.keymap_text
+    pub fn keymap_string(&self) -> String {
+        self.keymap.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1)
     }
 
     /// Layout names last passed to [`Self::reload_keymap`], such as `us,ru`.
@@ -202,8 +200,8 @@ impl KeyboardState {
             return false;
         };
         self.layout_str = layout_str.to_string();
-        self.keymap_text = km.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1);
-        self.keymap_fd = create_keymap_fd(&self.keymap_text);
+        let keymap_text = km.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1);
+        self.keymap_fd = create_keymap_fd(&keymap_text);
         self.xkb_state = xkb::State::new(&km);
         self.keymap = km;
         self.active_layout =

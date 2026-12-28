@@ -48,6 +48,7 @@ fn spawn_cloexec(cmd: &mut Command) {
     unsafe {
         cmd.pre_exec(|| {
             cloexec_above_stdio();
+            crate::runtime::enable_thp_for_child();
             Ok(())
         });
     }

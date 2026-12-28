@@ -17,11 +17,17 @@
 //! The projection is Andy Sloane's donut: a unit torus, two rotation angles,
 //! and a 12-step luminance ramp of ASCII characters.
 
+use std::cell::RefCell;
+
 use tiny_skia::Pixmap;
 
 use crate::theme::color::Rgba;
 use crate::theme::font::{FontRenderer, Justification};
-use crate::types::{Logical, PixelBuffer, Point, Size};
+use crate::types::{Fourcc, Logical, PixelBuffer, Point, Size, Transform};
+
+thread_local! {
+    static DONUT_PIX: RefCell<Option<Pixmap>> = const { RefCell::new(None) };
+}
 
 const COLS: usize = 80;
 const ROWS: usize = 26;
@@ -129,31 +135,48 @@ pub(crate) fn donut_frame(
     let grid = donut_grid(angle_a, angle_b, COLS, ROWS);
     let pix_w = (cell_w * COLS as f32).round().max(1.0) as u32;
     let pix_h = (cell_h * ROWS as f32).round().max(1.0) as u32;
-    let mut pixmap = Pixmap::new(pix_w, pix_h)?;
-    for row in 0..ROWS {
-        for col in 0..COLS {
-            let ch = grid[row * COLS + col];
-            if ch == b' ' {
-                continue;
-            }
-            let text = [ch];
-            let text = std::str::from_utf8(&text).unwrap_or(".");
-            font.draw_text(
-                &mut pixmap,
-                text,
-                col as f32 * cell_w,
-                row as f32 * cell_h,
-                cell_w,
-                cell_h,
-                px,
-                ramp_color(ch),
-                Justification::Center,
-            );
-        }
-    }
     let size = Size::new(pix_w as i32, pix_h as i32);
     let pos = Point::new((out_w - size.w) / 2, (out_h - size.h) / 2);
-    Some((PixelBuffer::from_pixmap(pixmap), pos, size))
+    let buffer = DONUT_PIX.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let pixmap = match slot.as_mut() {
+            Some(pixmap) if pixmap.width() == pix_w && pixmap.height() == pix_h => pixmap,
+            _ => {
+                *slot = Pixmap::new(pix_w, pix_h);
+                slot.as_mut()?
+            }
+        };
+        pixmap.data_mut().fill(0);
+        for row in 0..ROWS {
+            for col in 0..COLS {
+                let ch = grid[row * COLS + col];
+                if ch == b' ' {
+                    continue;
+                }
+                let text = [ch];
+                let text = std::str::from_utf8(&text).unwrap_or(".");
+                font.draw_text(
+                    pixmap,
+                    text,
+                    col as f32 * cell_w,
+                    row as f32 * cell_h,
+                    cell_w,
+                    cell_h,
+                    px,
+                    ramp_color(ch),
+                    Justification::Center,
+                );
+            }
+        }
+        Some(PixelBuffer::from_slice(
+            pixmap.data(),
+            Fourcc::ABGR8888,
+            (pix_w as i32, pix_h as i32),
+            1,
+            Transform::Normal,
+        ))
+    })?;
+    Some((buffer, pos, size))
 }
 
 #[cfg(test)]
@@ -178,6 +201,6 @@ mod tests {
         let (buf, pos, size) = donut_frame(&font, 1280, 720, 0.4, 0.2).expect("pixmap");
         assert!(size.w > 0 && size.h > 0);
         assert!(pos.x >= 0 && pos.y >= 0);
-        assert!(buf.bytes.chunks(4).any(|px| px.iter().any(|b| *b != 0)));
+        assert!(buf.bytes.lock().chunks(4).any(|px| px.iter().any(|b| *b != 0)));
     }
 }

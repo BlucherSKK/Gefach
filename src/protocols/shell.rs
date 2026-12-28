@@ -710,8 +710,25 @@ fn decode_icon(buffer: &WlBuffer) -> Option<(u32, u32, Vec<u8>)> {
                 rgba.push(a);
             }
         }
-        Some((w, h, rgba))
+        Some(downscale_square(rgba, w, 64))
     })?
+}
+
+fn downscale_square(rgba: Vec<u8>, side: u32, cap: u32) -> (u32, u32, Vec<u8>) {
+    if side <= cap || cap == 0 {
+        return (side, side, rgba);
+    }
+    let mut out = vec![0u8; (cap * cap * 4) as usize];
+    for y in 0..cap {
+        let sy = (u64::from(y) * u64::from(side) / u64::from(cap)) as u32;
+        for x in 0..cap {
+            let sx = (u64::from(x) * u64::from(side) / u64::from(cap)) as u32;
+            let si = ((sy * side + sx) * 4) as usize;
+            let di = ((y * cap + x) * 4) as usize;
+            out[di..di + 4].copy_from_slice(&rgba[si..si + 4]);
+        }
+    }
+    (cap, cap, out)
 }
 
 fn apply_icon(state: &mut GefachState, toplevel: &XdgToplevel, icon_id: Option<ObjectId>) {
@@ -1131,5 +1148,19 @@ impl Dispatch<ZxdgImportedV2, String> for GefachState {
             }
             _ => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod icon_cap_tests {
+    use super::downscale_square;
+
+    #[test]
+    fn a_client_icon_above_64_is_stored_at_64() {
+        let side = 128u32;
+        let rgba = vec![9u8; (side * side * 4) as usize];
+        let (w, h, out) = downscale_square(rgba, side, 64);
+        assert_eq!((w, h, out.len()), (64, 64, 64 * 64 * 4));
+        assert!(out.iter().all(|byte| *byte == 9));
     }
 }

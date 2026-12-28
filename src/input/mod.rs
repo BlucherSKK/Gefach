@@ -467,7 +467,7 @@ enum MenuNav {
 
 fn handle_menu_nav(state: &mut GefachState, nav: MenuNav) {
     match nav {
-        MenuNav::Close => state.open_menu = None,
+        MenuNav::Close => state.dismiss_menu(),
         MenuNav::Move(delta) => {
             let font_sz = state.rc.font_menu_item.size + 2.0;
             if let Some(ref mut menu) = state.open_menu {
@@ -486,7 +486,7 @@ fn handle_menu_nav(state: &mut GefachState, nav: MenuNav) {
                         target_view_id: item_target,
                         ..
                     } => {
-                        state.open_menu = None;
+                        state.dismiss_menu();
                         let effective_target = item_target.or(target_vid);
                         for act in actions {
                             state.execute_action(&act, effective_target);
@@ -723,7 +723,7 @@ fn handle_pointer_button(
                     target_view_id: item_target,
                     ..
                 } => {
-                    state.open_menu = None;
+                    state.dismiss_menu();
                     let effective_target = item_target.or(target_vid);
                     for act in actions {
                         state.execute_action(&act, effective_target);
@@ -741,7 +741,7 @@ fn handle_pointer_button(
             }
             return;
         }
-        state.open_menu = None;
+        state.dismiss_menu();
     }
 
     // Forward clicks on Overlay/Top layer-shell surfaces (e.g. Waybar, gefnag) directly.

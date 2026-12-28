@@ -367,7 +367,13 @@ struct StagedOutput {
 }
 
 fn close_seat_device(seat: &Arc<Mutex<Seat>>, seat_dev: SeatDevice) {
-    let _ = seat.lock().unwrap().close_device(seat_dev);
+    let raw = seat_dev.as_fd().as_raw_fd();
+    if let Err(err) = seat.lock().unwrap().close_device(seat_dev) {
+        warn!("libseat close_device failed ({err}); closing leftover DRM fd {raw}");
+        unsafe {
+            libc::close(raw);
+        }
+    }
 }
 
 fn create_gbm_and_egl_surface(
@@ -670,8 +676,11 @@ fn open_gpu(
         );
     }
 
-    if let Ok(node) = File::options().read(true).write(true).open(path) {
-        crate::protocols::drm_ext::attach_drm(state, path.to_path_buf(), OwnedFd::from(node));
+    let drm_dup = dup_cloexec(card.as_fd().as_raw_fd());
+    if drm_dup >= 0 {
+        crate::protocols::drm_ext::attach_drm(state, path.to_path_buf(), unsafe {
+            OwnedFd::from_raw_fd(drm_dup)
+        });
     }
 
     Ok(Some(GpuBackend {
@@ -907,6 +916,18 @@ fn render_output_surface(data: &mut UdevData, gpu_idx: usize, crtc_h: crtc::Hand
         return;
     }
 
+    let cursor_snapshot =
+        if data.state.image_copy.pending.iter().any(|pending| pending.output_name == out_name) {
+            let icon = data.state.cursor_icon;
+            let img = data.state.cursor_manager.get(icon);
+            Some((
+                img.buffer.bytes.to_vec(),
+                img.buffer.width.max(1) as u32,
+                img.buffer.height.max(1) as u32,
+            ))
+        } else {
+            None
+        };
     let items = collect_output_render_items(&mut data.state, &out_name, true);
     if gpu_idx > 0 && !prepare_secondary_gpu_dmabufs(&mut data.gpus, gpu_idx, egl_surface, &items) {
         if let Some(surf) = data.gpus[gpu_idx].surfaces.get_mut(&crtc_h) {
@@ -974,15 +995,8 @@ fn render_output_surface(data: &mut UdevData, gpu_idx: usize, crtc_h: crtc::Hand
     }
     data.state.image_copy.pending = ic_keep;
     if !ic_take.is_empty() {
-        let icon = data.state.cursor_icon;
-        let (cursor_bytes, cursor_w, cursor_h) = {
-            let img = data.state.cursor_manager.get(icon);
-            (
-                img.buffer.bytes.clone(),
-                img.buffer.width.max(1) as u32,
-                img.buffer.height.max(1) as u32,
-            )
-        };
+        let (cursor_bytes, cursor_w, cursor_h) =
+            cursor_snapshot.clone().unwrap_or_else(|| (Vec::new(), 1, 1));
         let dur = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
         let fb = if ic_take.iter().any(|p| !p.cursor) {
             Some(gpu.renderer.read_pixels_xrgb(width, height, transform))
@@ -1574,6 +1588,10 @@ pub fn run_udev(
                 card_errors.push(format!("{}: {err:#}", gpu_path.display()));
             }
         }
+    }
+
+    if gpus.len() == 1 {
+        gpus[0].renderer.enable_cpu_release();
     }
 
     if gpus.is_empty() {

@@ -16,9 +16,9 @@
 
 use std::fmt;
 use std::marker::PhantomData;
-use std::ops::{Add, Sub};
-use std::sync::Arc;
+use std::ops::{Add, Deref, Sub};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use wayland_server::protocol::wl_output::{Subpixel as WlSubpixel, Transform as WlTransform};
 
@@ -460,11 +460,71 @@ pub enum CursorIcon {
 
 // ─── PixelBuffer ──────────────────────────────────────────────────────────────
 
+/// CPU pixels shared by every clone of a [`PixelBuffer`].
+///
+/// The GL cache keeps a texture alive from [`PixelBuffer::texture_owner`], so
+/// this vec can be dropped after the upload on a single GPU.
+#[derive(Clone, Debug)]
+pub struct PixelBytes {
+    data: Arc<Mutex<Vec<u8>>>,
+}
+
+impl PartialEq for PixelBytes {
+    fn eq(&self, other: &Self) -> bool {
+        if Arc::ptr_eq(&self.data, &other.data) {
+            return true;
+        }
+        let a = self.lock();
+        let b = other.lock();
+        *a == *b
+    }
+}
+
+impl PixelBytes {
+    fn new(data: Vec<u8>) -> Self {
+        Self {
+            data: Arc::new(Mutex::new(data)),
+        }
+    }
+
+    pub fn lock(&self) -> PixelGuard<'_> {
+        PixelGuard {
+            guard: self.data.lock().unwrap_or_else(|err| err.into_inner()),
+        }
+    }
+
+    pub fn to_vec(&self) -> Vec<u8> {
+        self.lock().to_vec()
+    }
+
+    /// Drop the CPU copy. Clones share this vec, so every holder sees it go.
+    pub fn discard(&self) {
+        let mut guard = self.data.lock().unwrap_or_else(|err| err.into_inner());
+        if !guard.is_empty() {
+            *guard = Vec::new();
+        }
+    }
+}
+
+pub struct PixelGuard<'a> {
+    guard: MutexGuard<'a, Vec<u8>>,
+}
+
+impl Deref for PixelGuard<'_> {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        &self.guard
+    }
+}
+
 /// Shared ARGB8888 / XRGB8888 premultiplied pixel buffer with unique ID for GPU texture caching.
 #[derive(Debug, Clone)]
 pub struct PixelBuffer {
     pub id: u64,
-    pub bytes: Arc<Vec<u8>>,
+    pub bytes: PixelBytes,
+    /// Empty token. The GL cache holds a [`Weak`] to it, not to the pixels.
+    live: Arc<()>,
     pub width: i32,
     pub height: i32,
     pub format: Fourcc,
@@ -484,7 +544,8 @@ impl PixelBuffer {
         let id = NEXT_PIXEL_BUF_ID.fetch_add(1, Ordering::Relaxed);
         Self {
             id,
-            bytes: Arc::new(data.to_vec()),
+            bytes: PixelBytes::new(data.to_vec()),
+            live: Arc::new(()),
             width: size.0.max(1),
             height: size.1.max(1),
             format,
@@ -499,12 +560,18 @@ impl PixelBuffer {
         let height = (pixmap.height() as i32).max(1);
         Self {
             id,
-            bytes: Arc::new(pixmap.take()),
+            bytes: PixelBytes::new(pixmap.take()),
+            live: Arc::new(()),
             width,
             height,
             format: Fourcc::ABGR8888,
             scale: 1,
         }
+    }
+
+    /// Token that stays alive for as long as this buffer (and its clones) exist.
+    pub fn texture_owner(&self) -> Weak<()> {
+        Arc::downgrade(&self.live)
     }
 
     pub fn size(&self) -> Size<i32, Logical> {

@@ -209,7 +209,7 @@ pub fn run_headless(
                 let (cursor_bytes, cursor_w, cursor_h) = {
                     let img = data.state.cursor_manager.get(icon);
                     (
-                        img.buffer.bytes.clone(),
+                        img.buffer.bytes.to_vec(),
                         img.buffer.width.max(1) as u32,
                         img.buffer.height.max(1) as u32,
                     )

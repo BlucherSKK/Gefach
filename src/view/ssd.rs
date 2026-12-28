@@ -480,7 +480,8 @@ mod tests {
 
     fn pixel_at(buf: &PixelBuffer, x: i32, y: i32) -> [u8; 4] {
         let idx = ((y * buf.width + x) * 4) as usize;
-        [buf.bytes[idx], buf.bytes[idx + 1], buf.bytes[idx + 2], buf.bytes[idx + 3]]
+        let pixels = buf.bytes.lock();
+        [pixels[idx], pixels[idx + 1], pixels[idx + 2], pixels[idx + 3]]
     }
 
     fn test_metrics() -> SsdMetrics {
