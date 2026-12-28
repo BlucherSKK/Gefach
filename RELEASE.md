@@ -1,24 +1,20 @@
-# Gefach 1.0.3
+# Gefach 1.0.4
 
-1.0.3 lowers the compositor's own resident memory. GPU compositing, frame timing, input, and client behavior are unchanged. An `rc.xml` from 1.0.0, 1.0.1, or 1.0.2 still loads. A compositor that is already running does not pick this up until it is replaced.
+1.0.4 keeps client menus on the monitor that contains the button, and stops a malformed `rc.xml` from aborting the compositor. An `rc.xml` from 1.0.0 through 1.0.3 still loads. A compositor that is already running does not pick this up until it is replaced.
 
-On a 1.0.2 session that had been up for several hours with ordinary clients, `gefach` RSS was about 325 MiB. About 156 MiB of that was client `wl_shm` pools still mapped in the compositor (about 87 MiB PSS: GTK, wallpaper, cursors, panels, notifications). About 46 MiB was anonymous buffers the size of a 1440p frame. Shared `libLLVM` and `libgallium` were about 79 MiB RSS and 8 MiB PSS. This release drops the idle shm mappings and those frame buffers. The shared Mesa pages stay.
+## Menus on two monitors
 
-## Memory
+A popup whose button sits against the shared edge of two outputs opened across that edge. Firefox did this with an extension menu on a maximized window: the menu started on one screen and continued onto the next. `xdg_positioner.set_constraint_adjustment` was stored and never applied, so the popup kept the unconstrained anchor and gravity.
 
-Client `wl_shm` pools are no longer mapped for as long as the client keeps the pool. Gefach stores the memfd and the pool length. A buffer is mapped only while its pixels are copied into a GL texture, or while a screencopy / image-copy buffer is written, and the mapping is removed as soon as that copy returns. Reads use `PROT_READ`, so a memfd sealed with `F_SEAL_WRITE` still opens. Wallpaper, panel, notification, and cursor pools no longer stay in the compositor's page tables between frames. DMA-BUF clients never used this path.
+The adjustment is now applied in protocol order against the work area of the output that contains the anchor. Flip inverts that axis when the flipped rectangle fits, so a menu that would cross the seam opens back onto the same monitor. Slide then pulls a popup that still overhangs the edge back inside. Resize clips whatever remains, down to one pixel. A positioner that asks for no adjustment is placed exactly as before.
 
-Before the display and EGL are opened, the compositor disables transparent huge pages and caps the glibc allocator (two arenas, 64 KiB mmap threshold). Every process it spawns, including Xwayland, turns huge pages back on in `pre_exec`, so browsers, games, and other clients are unaffected. The boot-splash donut reuses one pixmap instead of allocating a new one each frame. `malloc_trim` runs when the splash ends, when a menu or the Alt-Tab OSD closes, and on `Reconfigure`.
+`set_reactive` is not implemented. A popup that is already open is not placed again when its parent window moves.
 
-On a single GPU, the CPU copy of a `PixelBuffer` is dropped after the pixels are uploaded. Title bars, menus, and OSD text no longer keep a second copy next to the GL texture. A second GPU still keeps the bytes, so its renderer can upload them. The software renderer keeps them as well. If an image-copy client wants the cursor, those bytes are snapshotted before the frame discards them.
+## Config parsing
 
-Upright screen capture flips rows in one buffer. Both readback buffers are freed after four frames with no capture client.
+`<desktops number>` with a huge integer asked for one generated workspace name per count. Building that list panicked with a capacity overflow, including under the fuzzer, which runs without overflow checks. Generated names are now capped at 256. An explicit list of `<name>` entries is not capped. A `number` below 1 still means one workspace.
 
-A theme font is mapped read-only instead of being read into the heap. The SFNT family name is read from the `name` table only. The classic Alt-Tab icon cache is cleared when the OSD closes and on `Reconfigure`, and it keeps at most 64 decoded images. A client window icon is scaled down to 64×64. The XKB keymap string is no longer kept beside the sealed keymap memfd. The `gefach-xwm` thread stack is 256 KiB.
-
-A GPU with no connected output is closed after the connector check, before GBM and EGL. Gamma and DRM leases duplicate the fd libseat already holds instead of opening the node again. If libseat fails to close a skipped card, the fd is closed directly, so an unplugged GPU is not kept awake by the compositor.
-
-`libLLVM` and `libgallium` stay mapped. Most of that resident size is clean pages already shared with other Mesa processes (the browser, the terminal). That is the cost of GLES compositing.
+Title-bar height is computed with saturating arithmetic. A theme that sets `window.button.height` or `padding.height` to a value near `i32::MAX` no longer panics in debug builds. The height is still at least 18.
 
 ## Install
 
