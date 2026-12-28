@@ -10,6 +10,38 @@
 
 Leichtgewichtiger Wayland-Stacking-Kompositor in reinem Rust auf einem **eigenen Wayland- + DRM/GBM/EGL/GLES2-Stack** (ohne `libxkbcommon` / `xkb-data`, ohne `pixman`), mit integrierten `<environment>`- und `<autostart>`-Blöcken direkt in `rc.xml`, deklarativem Tastaturlayout-Wechsel und einem Waybar-tauglichen Unix-Domain-Socket.
 
+## Inhalt
+
+- [Philosophie](#philosophie)
+- [Funktionen](#funktionen)
+- [Gefach starten](#gefach-starten)
+- [Installation & Out-of-the-Box-Setup](#installation--out-of-the-box-setup)
+- [Konfiguration](#konfiguration)
+  - [core](#core)
+  - [placement](#placement)
+  - [focus](#focus)
+  - [theme](#theme)
+  - [resistance](#resistance)
+  - [resize](#resize)
+  - [snapping](#snapping)
+  - [desktops](#desktops)
+  - [margin](#margin)
+  - [regions](#regions)
+  - [windowSwitcher](#windowswitcher)
+  - [keyboard](#keyboard)
+  - [mouse](#mouse)
+  - [libinput](#libinput)
+  - [windowRules](#windowrules)
+  - [outputs](#outputs)
+  - [environment](#environment)
+  - [autostart](#autostart)
+- [Thema](#thema)
+- [Fensterwechsler](#fensterwechsler)
+- [Actions](#actions)
+- [Bauen & Testen](#bauen--testen)
+- [Isolierter 3-Monitor-Test in Debian 13 VM](#isolierter-3-monitor-test-in-debian-13-vm)
+- [Lizenz](#lizenz)
+
 ## Philosophie
 
 Gefach ist inspiriert von **Openbox** — schlank, schnell und über klares XML konfigurierbar. Gleichzeitig steht bei uns die **Benutzerfreundlichkeit** über strengen Dogmen, weshalb wir bei der strikten UNIX-Philosophie bewusst ein Auge zudrücken: Statt Einstellungen über getrennte `environment`-/`autostart`-Dateien zu verstreuen und auf `XKB_DEFAULT_OPTIONS`-Workarounds angewiesen zu sein, bündelt Gefach Umgebungsvariablen, Autostart-Einträge, Monitoranordnung, Tastaturlayouts, Tastenkürzel und Panel-IPC sauber in einer zentralen `rc.xml`. Schließlich steht Linux für *„Linux Is Not Unix“*.
@@ -62,6 +94,7 @@ Gefach ist inspiriert von **Openbox** — schlank, schnell und über klares XML 
   }
   ```
 - **Xwayland.** Gefach startet den Prozess `Xwayland` und ist dessen Fenstermanager. `<core><xwayland>yes|lazy|no</xwayland>` legt fest, wann er läuft (Vorgabe `yes`, gleichbedeutend mit `always`). `lazy` bindet den X-Socket und startet den Server beim ersten X-Client. Normale X-Fenster werden Views mit serverseitiger Dekoration. Tastaturfokus, Zwischenablage, Primary-Selection und Override-Redirect-Fenster (Menüs, Tooltips, Leisten) gehören zum restlichen Desktop.
+- **Ziehen.** `<core><disableFloatingRender>yes</disableFloatingRender>` (Vorgabe `no`) zeichnet vom Fenster, das mit der Maus verschoben wird, nur den Rahmen. Der Client-Puffer bleibt verborgen, bis die Taste losgelassen wird. Ein Fenster ohne serverseitige Dekoration bekommt eine hohle Kontur in der Rahmenfarbe. Eine Größenänderung zeichnet den Inhalt weiter.
 - **DRM/KMS-, Winit- und Headless-Backends**, serverseitige Fensterdekoration (SSD), Snapping und Fensterregeln, Openbox-kompatible Menüs, Benachrichtigungstool `gefnag` sowie `zwlr_output_manager_v1` / `zwlr_screencopy_manager_v1` / `zwlr_layer_shell_v1`.
 
 ## Gefach starten
@@ -108,6 +141,188 @@ Das Installationsskript:
 - Beim ersten Start legt `gefach` fehlende Benutzerkonfigurationen in `~/.config/gefach/` ebenfalls automatisch an.
 
 Optionen: `--user-only`, `--force-config`, `--no-wizard`.
+
+## Konfiguration
+
+`rc.xml` liegt in `~/.config/gefach/rc.xml`. Das Wurzelelement ist `<gefach_config>` oder `<openbox_config>`. Ein Kind mit unbekanntem Namen wird ignoriert. Ein Wahrheitswert akzeptiert `yes`, `true`, `on`, `1` und `no`, `false`, `off`, `0`. Jeder andere Text lässt den Tabellen-Standardwert stehen. `Reconfigure` liest die Datei neu. Eine Zeile mit **nicht angewendet** wird gespeichert und ändert das Verhalten noch nicht.
+
+### core
+
+| Option | Vorgabe | Wirkung |
+| --- | --- | --- |
+| `decoration` | `server` | `server` zeichnet die Titelleiste und weist den Client auf serverseitige Dekoration. `client` überlässt die Dekoration dem Client. `no`, `none`, `false`, `off` oder `0` zeichnet keine Titelleiste und weist trotzdem serverseitige Dekoration zu, damit GTK und Firefox keine eigene malen. |
+| `gap` | `0` | Pixel zwischen einem neu platzierten oder eingerasteten Fenster und der nutzbaren Fläche. |
+| `adaptiveSync` | `no` | `yes` oder `fullscreen`. **Nicht angewendet.** |
+| `allowTearing` | `no` | `yes` und `fullscreen` erlauben einen asynchronen Page-Flip, wenn der Client Tearing verlangt. `fullscreenforced` erlaubt ihn auch für jedes Vollbildfenster auf diesem Ausgang. Jeder andere Text ist `no`. |
+| `autoEnableOutputs` | `yes` | **Nicht angewendet.** Angeschlossene Ausgänge werden eingeschaltet, sofern kein `<output enable="no">` das verbietet. |
+| `reuseOutputMode` | `no` | **Nicht angewendet.** |
+| `primarySelection` | `yes` | `no` schaltet die Primary Selection für Wayland und X11 aus. |
+| `xwayland` | `yes` | `yes` und `always` starten `Xwayland` beim Anmelden. `lazy` bindet den X-Socket und startet den Server beim ersten X-Client. `no`, `false`, `off`, `0`, `disabled` oder `never` hört nicht zu und bietet `xwayland_shell_v1` nicht an. |
+| `disableFloatingRender` | `no` | `yes` zeichnet nur den Rahmen des Fensters, das mit dem Zeiger verschoben wird, einschließlich eines Fensters aus `xdg_toplevel_drag`. Der Client-Puffer kehrt zurück, wenn die Geste endet. Ein Fenster ohne serverseitige Dekoration erhält eine hohle Kontur in der Rahmenfarbe. Eine Größenänderung zeichnet den Inhalt weiter. Ein Vollbildfenster in diesem Zustand verdeckt den Hintergrund nicht mehr. |
+
+### placement
+
+| Option | Vorgabe | Wirkung |
+| --- | --- | --- |
+| `policy` | `cascade` | `cascade` versetzt jedes neue Fenster um `cascadeOffset`. `automatic` sucht auf einem 32-Pixel-Gitter die Stelle mit der geringsten Überlappung. `center` zentriert das Fenster. `cursor` legt die Mitte auf den Zeiger. Jeder andere Text ist `cascade`. |
+| `cascadeOffset` | `x="40" y="30"` | Schritt von `cascade` in Pixeln. Jedes Attribut ist optional. Ein Schritt unter 12 wird auf 12 angehoben. |
+
+### focus
+
+| Option | Vorgabe | Wirkung |
+| --- | --- | --- |
+| `followMouse` | `no` | `yes` fokussiert das Fenster unter dem Zeiger, wenn der Zeiger in die Client-Fläche eintritt. |
+| `followMouseRequiresMovement` | `yes` | **Nicht angewendet.** Bei `followMouse` folgt der Fokus dem Zeiger immer. |
+| `raiseOnFocus` | `no` | `yes` hebt das Fenster an, wenn der Fokus dem Zeiger folgt. |
+| `raiseOnFocusDelay` | `0` | Millisekunden. Ein negativer Wert wird 0. **Nicht angewendet.** Das Anheben erfolgt sofort. |
+
+### theme
+
+Farben, Verläufe und die Openbox-Namentabelle stehen unter [Thema](#thema). Dort auch die Farben des Fensterwechsler-OSD.
+
+| Option | Vorgabe | Wirkung |
+| --- | --- | --- |
+| `name` | keines | Name des Themenverzeichnisses. `default` oder ein fehlendes `name` lädt keine Themendatei. |
+| `icon` | keines | Symbolthema. Ohne Thema nutzt der Wechsler das GTK-Symbolthema, dann hicolor. |
+| `fallbackAppIcon` | `gefach` | Symbolname, wenn das Anwendungssymbol fehlt. |
+| `overwrite` | leer | `<item name="...">` setzt einen Gefach-Themenschlüssel nach der Themendatei. Der Wert ist der Elementtext oder das Attribut `value`. |
+| `cornerRadius` | `8` | Eckenradius der serverseitigen Titelleiste in Pixeln. Unter 0 wird 0. |
+| `keepBorder` | `yes` | **Nicht angewendet.** |
+| `maximizedDecoration` | alles außer `none` | `none` blendet die Titelleiste eines in beide Richtungen maximierten Fensters aus. Der Rahmen bleibt. |
+| `dropShadows` | `no` | **Nicht angewendet.** |
+| `dropShadowsOnTiled` | `no` | **Nicht angewendet.** |
+| `titlebar` / `showTitle` | `yes` | `no` blendet den Titeltext aus. Die Leiste selbst bleibt. |
+| `titlebar` / `layout` | `icon:iconify,max,close` | Schaltflächen links von `:`, dann rechts davon. Namen: `icon`/`menu`/`windowmenu`, `iconify`/`minimize`, `max`/`maximize`, `close`, `shade`, `desk`/`alldesktops`/`omnipresent`. |
+| `font` | `sans`, Größe `10` | `place` ist `ActiveWindow`, `InactiveWindow`, `MenuHeader`, `MenuItem` oder `OnScreenDisplay`/`OSD`. Ein leeres `place` setzt alle diese Stellen. `name`, `size` (mindestens 6), `weight` (`bold`) und `slant` (`italic`) sind Attribute oder Kindelemente. |
+
+### resistance
+
+| Option | Vorgabe | Wirkung |
+| --- | --- | --- |
+| `screenEdgeStrength` | `20` | Pixel, die der Zeiger zurücklegen muss, um ein gezogenes Fenster über einen Bildschirmrand zu schieben. |
+| `windowEdgeStrength` | `20` | **Nicht angewendet.** |
+| `unSnapThreshold` | `20` | **Nicht angewendet.** |
+| `unMaximizeThreshold` | `150` | Pixel, die der Zeiger zurücklegen muss, bevor ein Ziehen ein maximiertes Fenster auf seine schwebende Größe zurücksetzt. |
+
+### resize
+
+| Option | Vorgabe | Wirkung |
+| --- | --- | --- |
+| `popupShow` | `Never` | `Always` oder `NonPixel`. **Nicht angewendet.** |
+| `drawContents` | `yes` | **Nicht angewendet.** Eine Größenänderung zeichnet den Inhalt immer. `disableFloatingRender` gilt nur für das Verschieben. |
+| `cornerRange` | die halbe Titelleistenhöhe, mindestens 12 | Pixel ab einer Ecke, die beim Treffertest als diese Ecke zählen. |
+| `minimumArea` | `8` | Trefferzone um den Rahmen in Pixeln. Sie ist mindestens so breit wie der Rahmen. Unter 0 wird 0. |
+
+### snapping
+
+| Option | Vorgabe | Wirkung |
+| --- | --- | --- |
+| `range` | innen `10`, außen `10` | Abstand in Pixeln, bei dem ein gezogenes Fenster einrastet. Die Attribute `inner` und `outer` setzen jede Seite. Text ohne diese Attribute setzt beide. |
+| `cornerRange` | `50` | Abstand von einer Bildschirmecke, der ein Eck-Einrasten wählt. |
+| `overlay` | an, unter den Fenstern | `enabled` ist ein Attribut. `<placement>above</placement>` zeichnet die Vorschau über den Fenstern. Jeder andere Text zeichnet sie darunter. |
+| `topMaximize` | `yes` | Einrasten an der Oberkante maximiert das Fenster. `no` rastet an der oberen Hälfte ein. |
+| `notifyClient` | `always` | `never`, `region`, `edge` oder `always`. **Nicht angewendet.** |
+
+### desktops
+
+Attribute von `<desktops>` und gleichnamige Kindelemente gelten beide. `number` unter 1 bedeutet einen Arbeitsbereich. Eine erzeugte Liste ist auf 256 Namen begrenzt. Eine ausdrückliche `<names>`-Liste ist nicht begrenzt und ersetzt `number`.
+
+| Option | Vorgabe | Wirkung |
+| --- | --- | --- |
+| `number` | ein Bereich namens `Default` | Baut `prefix 1` … `prefix N`, wenn `<names>` fehlt. |
+| `prefix` | `Workspace` | Präfix eines erzeugten Namens. |
+| `popupTime` | `1000` | Millisekunden, die das Arbeitsbereich-OSD sichtbar bleibt. |
+| `initial` | der erste Bereich | Name des Bereichs beim Start. |
+| `names` / `name` | keine | Ausdrückliche Namen in Reihenfolge. |
+
+### margin
+
+Jedes `<margin>` fügt einen Einschub der nutzbaren Fläche hinzu. Attribute in Pixeln: `top`, `bottom`, `left`, `right` (Vorgabe `0`) und `output` (jeder Ausgang, wenn das Attribut fehlt).
+
+### regions
+
+`<regions dropIndicator="no">` umschließt die Liste. `dropIndicator` ist **nicht angewendet**. Jede `<region>` braucht `name`, `x`, `y`, `width` und `height` als Prozent des Ausgangs (`50` oder `50%`). `SnapToRegion` sucht über `name`.
+
+### windowSwitcher
+
+Felder und Verhalten stehen unter [Fensterwechsler](#fensterwechsler). Vorgaben: `preview`, `outlines`, `unshade` und `show` sind `yes`. `order` ist `focus`. OSD-`style` ist `classic` und `output` ist `all`. `fontSize` ist die OSD-Schriftgröße plus 2.
+
+### keyboard
+
+`<default/>` stellt die eingebauten Tastenbindungen unten wieder her. Ohne `<default/>` löscht das erste `<keybind>` diese Bindungen. Ein späteres `<keybind>` mit demselben Tastenwert und demselben Zeitpunkt (Druck oder Loslassen) ersetzt das frühere. Eine leere Aktionsliste oder ein einzelnes `None` entfernt die Bindung.
+
+| Option | Vorgabe | Wirkung |
+| --- | --- | --- |
+| `repeatRate` | `25` | Tastenwiederholung, Wiederholungen pro Sekunde. |
+| `repeatDelay` | `600` | Verzögerung vor der ersten Wiederholung in Millisekunden. |
+| `layouts` | `us`, dann `ru` | `<layout code="us" short="US" name="English (US)" />` oder ein kommagetrennter Text wie `us,ru`. `name` ohne `code` ist der Layout-Code. |
+| `layoutSocket` | `$XDG_RUNTIME_DIR/gefach-layout.sock` | Pfad des Layout-IPC-Sockets. |
+| `numlock` | nicht gesetzt | **Nicht angewendet.** |
+| `keybind` | die Tabelle unten | `key` ist `W-Return` oder ein Modifikator-Akkord wie `A-Shift`. Modifikatoren: `W` Super, `A` Alt, `S` Shift, `C` Ctrl, `M` Meta, `H` Hyper. `onRelease="yes"` führt die Aktion beim Loslassen aus. Ein Modifikator-Akkord läuft bereits beim Loslassen. `allowWhenLocked="yes"` läuft bei gesperrter Sitzung. |
+
+Eingebaute Bindungen: `A-Shift` nächstes Layout, `A-Tab` / `A-S-Tab` Fensterwechsler, `W-Return` Terminal, `A-F4` schließen, `W-a` Maximieren umschalten, `W-d` Desktop zeigen, `W-Left` / `W-Right` / `W-Up` / `W-Down` an diese Kante einrasten, `A-Space` Client-Menü, sowie Lautstärke- und Helligkeitstasten über `pactl` und `brightnessctl`.
+
+### mouse
+
+`<default/>` stellt die eingebauten Mausbindungen wieder her. Ohne das löscht das erste `<context>` sie. Ein `<mousebind>` mit demselben Kontext, denselben Modifikatoren, derselben Taste und demselben Ereignis ersetzt das frühere. Eine leere Aktionsliste oder ein einzelnes `None` entfernt die Bindung.
+
+| Option | Vorgabe | Wirkung |
+| --- | --- | --- |
+| `doubleClickTime` | `500` | Millisekunden zwischen zwei Klicks, die als Doppelklick zählen. |
+| `hideCursor` | `no` | `yes` blendet den Zeiger nach `hideCursorDelay` ohne Bewegung aus. |
+| `hideCursorDelay` | `5000` | Millisekunden, bis der Zeiger verschwindet. |
+| `context` | die Liste unten | `name` ist `Frame`, `Titlebar`, `Title`, `Border`, `Top`, `Bottom`, `Left`, `Right`, `TLCorner`, `TRCorner`, `BLCorner`, `BRCorner`, `Close`, `Maximize`, `Iconify`, `WindowMenu`, `Shade`, `AllDesktops`, `Client`, `Desktop`, `Root` oder `All`. |
+| `mousebind` | | `button` ist `Left`, `Middle`, `Right`, `Side`, `Extra`, mit denselben Modifikator-Präfixen wie bei Tasten. `action` ist `Press`, `Release`, `Click`, `DoubleClick`, `Drag` oder `Scroll`. Scroll nutzt `direction` `Up`, `Down`, `Left` oder `Right`. |
+
+Eingebaute Mausbindungen: Ziehen an einem Rahmen mit der linken Taste ändert die Größe. Super oder Alt mit der linken Taste verschiebt, mit der rechten ändert die Größe. Die Titelleiste fokussiert und hebt beim Drücken, öffnet das Client-Menü beim Rechtsklick, verschiebt beim Ziehen und maximiert beim Doppelklick. Scroll nach oben auf der Titelleiste rollt das Fenster ein, nach unten wieder aus. Die Schaltflächen für Minimieren, Maximieren, Schließen, Fenstermenü, Shade und alle Arbeitsbereiche führen diese Aktionen aus. Ein Druck auf den Client fokussiert und hebt an. Ein Rechtsklick auf die Arbeitsfläche öffnet das Wurzelmenü. Scroll auf der Arbeitsfläche wechselt den Arbeitsbereich.
+
+### libinput
+
+Jedes `<device category="default">` trifft diesen Gerätenamen, und die Kategorie `default` trifft jedes Gerät ohne eigenen Namen. Ein weggelassenes Feld bleibt beim Geräte-Standard.
+
+| Feld | Wirkung |
+| --- | --- |
+| `naturalScroll` | `yes` oder `no`. |
+| `tap` | Tippen als Klick. |
+| `leftHanded` | Tauscht die primäre Taste. |
+| `middleEmulation` | Emuliert die mittlere Taste. |
+| `accelSpeed` | Von `-1` bis `1`. |
+| `scrollMethod` | `none`, `twofinger`, `edge` oder `onbutton`. |
+| `accelProfile` | `flat` oder `adaptive`. |
+
+### windowRules
+
+Eine `<windowRule>` braucht `identifier` oder `title` (Globs) und mindestens eine Wirkung. `matchOnce="yes"` trifft ein einzelnes neues Fenster.
+
+| Attribut | Wirkung |
+| --- | --- |
+| `serverDecoration` | `yes` oder `no` erzwingt serverseitige Dekoration für dieses Fenster. |
+| `skipTaskbar` | `yes` lässt das Fenster aus dem Fensterwechsler. |
+| `fixedPosition` | `yes` hindert `place_window` daran, es zu verschieben. |
+| `ignoreConfigureRequest` | **Nicht angewendet.** |
+| Kind-`<action>` | Läuft, wenn das Fenster erscheint. Die Aktionen sind dieselben wie unter [Actions](#actions). |
+
+### outputs
+
+Ein `<output>` je Monitor. Ein späterer Eintrag mit demselben `name` ersetzt den früheren. Der Namensvergleich ignoriert die Großschreibung.
+
+| Attribut | Vorgabe | Wirkung |
+| --- | --- | --- |
+| `name` | erforderlich | Anschlussname, zum Beispiel `HDMI-A-1`. |
+| `mode` | der bevorzugte Modus | `1920x1080`, `1920x1080@144` oder `1920x1080@59.94`. Die Bildwiederholung ist in Hertz. |
+| `pos` | automatisch | `x,y` in globalen logischen Pixeln, zum Beispiel `1920,0`. |
+| `transform` | `normal` | `normal`, `90`, `180`, `270`, `flipped`, `flipped-90`, `flipped-180`, `flipped-270`. |
+| `scale` | `1` | Bruchskalierung. Ein Wert von `0.1` oder darunter wird ignoriert. |
+| `primary` | `no` | `yes` macht diesen Ausgang zum primären. |
+| `enable` | `yes` | `no` schaltet diesen Ausgang aus. |
+
+### environment
+
+`<var>`, `<env>` und `<set>` setzen eine Variable. `name` ist erforderlich. `value` ist ein Attribut oder der Elementtext. `append="yes"` hängt an den bestehenden Wert an. Die Variablen gehen an den Kompositor und bei `Reconfigure` an den Sitzungsbus.
+
+### autostart
+
+`<exec>`, `<command>`, `<run>` und `<item>` starten ein Programm. Der Befehl ist das Attribut `command` oder der Elementtext. `delay` sind Millisekunden vor dem Start. Die Vorgabe ist `0`.
 
 ## Thema
 
