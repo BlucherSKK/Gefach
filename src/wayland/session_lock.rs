@@ -102,6 +102,7 @@ impl Dispatch<ExtSessionLockManagerV1, ()> for GefachState {
             state.session_locked = true;
             state.session_lock_state.active_lock = Some(lock.clone());
             state.mark_all_outputs_dirty();
+            state.sync_keyboard_focus();
             lock.locked();
         }
     }
@@ -140,6 +141,7 @@ impl Dispatch<ExtSessionLockV1, ()> for GefachState {
                     }
                     state.lock_surfaces.insert(name, handle);
                     state.mark_all_outputs_dirty();
+                    state.sync_keyboard_focus();
                 }
             }
             ext_session_lock_v1::Request::UnlockAndDestroy => {
@@ -148,6 +150,7 @@ impl Dispatch<ExtSessionLockV1, ()> for GefachState {
                     state.session_locked = false;
                     state.lock_surfaces.clear();
                     state.mark_all_outputs_dirty();
+                    state.sync_keyboard_focus();
                 }
             }
             ext_session_lock_v1::Request::Destroy => {}

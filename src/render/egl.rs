@@ -46,6 +46,7 @@ pub const EGL_DEFAULT_DISPLAY: *mut c_void = ptr::null_mut();
 pub const EGL_OPENGL_ES_API: EGLenum = 0x30A0;
 pub const EGL_SURFACE_TYPE: EGLint = 0x3033;
 pub const EGL_WINDOW_BIT: EGLint = 0x0004;
+pub const EGL_PBUFFER_BIT: EGLint = 0x0001;
 pub const EGL_RED_SIZE: EGLint = 0x3024;
 pub const EGL_GREEN_SIZE: EGLint = 0x3023;
 pub const EGL_BLUE_SIZE: EGLint = 0x3022;
@@ -445,6 +446,24 @@ impl EglDevice {
             let mut configs = Self::choose_configs(display, &primary_attribs);
             if configs.is_empty() {
                 configs = Self::choose_configs(display, &fallback_attribs);
+            }
+            if configs.is_empty() && platform == EGL_PLATFORM_SURFACELESS_MESA {
+                let pbuffer_attribs = [
+                    EGL_SURFACE_TYPE,
+                    EGL_PBUFFER_BIT,
+                    EGL_RENDERABLE_TYPE,
+                    EGL_OPENGL_ES2_BIT,
+                    EGL_RED_SIZE,
+                    8,
+                    EGL_GREEN_SIZE,
+                    8,
+                    EGL_BLUE_SIZE,
+                    8,
+                    EGL_ALPHA_SIZE,
+                    alpha,
+                    EGL_NONE,
+                ];
+                configs = Self::choose_configs(display, &pbuffer_attribs);
             }
             if configs.is_empty() {
                 bail!("eglChooseConfig failed (err=0x{:x})", unsafe { eglGetError() });

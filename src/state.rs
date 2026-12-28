@@ -1136,6 +1136,13 @@ impl GefachState {
 
     pub fn sync_keyboard_focus(&mut self) {
         if self.session_locked {
+            let lock_surface = self.lock_surfaces.values().find_map(|handle| {
+                let surface = handle.wl_surface().clone();
+                surface.is_alive().then_some(surface)
+            });
+            if self.seat.keyboard.focus_needs_send(lock_surface.as_ref()) {
+                self.apply_keyboard_surface(lock_surface);
+            }
             return;
         }
         let desired = if let Some(excl) = self.exclusive_layer_surface() {

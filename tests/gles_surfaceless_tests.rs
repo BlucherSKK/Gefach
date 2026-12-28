@@ -1,0 +1,820 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 BlucherSKK <rus.bondarenko2007@gmail.com>
+//! Surfaceless EGL/GLES2 checks. They need Mesa (llvmpipe is enough) and no DRM.
+
+use std::os::fd::{AsFd, OwnedFd};
+use std::os::unix::net::UnixStream;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use glow::HasContext;
+use wayland_client::protocol::wl_output::Transform as ClientTransform;
+use wayland_client::protocol::{
+    wl_buffer, wl_compositor, wl_registry, wl_shm, wl_shm_pool, wl_surface,
+};
+use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
+use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
+use wayland_protocols_wlr::layer_shell::v1::server::zwlr_layer_shell_v1::Layer;
+use wayland_protocols_wlr::layer_shell::v1::server::zwlr_layer_surface_v1::{
+    Anchor, KeyboardInteractivity,
+};
+use wayland_server::protocol::wl_surface::WlSurface;
+use wayland_server::{Display, Resource};
+
+use gefach::output::{OutputModeInfo, OutputState};
+use gefach::render::egl::{EGL_NO_SURFACE, EglDevice};
+use gefach::render::gles::GlesRenderer;
+use gefach::render::{RenderItem, collect_output_render_items};
+use gefach::state::{GefachClientState, GefachState};
+use gefach::types::{Color32F, Point, Size, Subpixel, Transform};
+use gefach::wayland::compositor::SurfaceData;
+use gefach::wayland::layer_shell::{LayerSurfaceHandle, LayerSurfaceInner};
+
+fn gl_lock() -> MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+struct Gl {
+    egl: EglDevice,
+    renderer: GlesRenderer,
+    gl: glow::Context,
+    fbo: glow::Framebuffer,
+    tex: glow::Texture,
+    width: i32,
+    height: i32,
+}
+
+impl Gl {
+    fn new(width: i32, height: i32) -> Self {
+        let egl = EglDevice::surfaceless().expect("surfaceless EGL (install Mesa / llvmpipe)");
+        egl.make_current(EGL_NO_SURFACE).expect("eglMakeCurrent");
+        let renderer = GlesRenderer::new().expect("GlesRenderer");
+        let gl = unsafe { glow::Context::from_loader_function(gefach::render::egl::load_gl_proc) };
+        let (fbo, tex) = unsafe {
+            let tex = gl.create_texture().expect("tex");
+            gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+            gl.tex_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                glow::RGBA as i32,
+                width,
+                height,
+                0,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelUnpackData::Slice(None),
+            );
+            let fbo = gl.create_framebuffer().expect("fbo");
+            gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+            gl.framebuffer_texture_2d(
+                glow::FRAMEBUFFER,
+                glow::COLOR_ATTACHMENT0,
+                glow::TEXTURE_2D,
+                Some(tex),
+                0,
+            );
+            assert_eq!(gl.check_framebuffer_status(glow::FRAMEBUFFER), glow::FRAMEBUFFER_COMPLETE);
+            (fbo, tex)
+        };
+        Self {
+            egl,
+            renderer,
+            gl,
+            fbo,
+            tex,
+            width,
+            height,
+        }
+    }
+
+    fn bind(&self) {
+        unsafe {
+            self.gl.bind_framebuffer(glow::FRAMEBUFFER, Some(self.fbo));
+        }
+    }
+
+    fn render(&mut self, transform: Transform, clear: Color32F, items: &[RenderItem]) {
+        self.bind();
+        self.renderer.render_items(&self.egl, self.width, self.height, transform, clear, items);
+    }
+
+    fn pixels(&mut self, transform: Transform) -> (Vec<u8>, u32, u32) {
+        self.bind();
+        let (px, w, h) = self.renderer.read_pixels_xrgb(self.width, self.height, transform);
+        (px.to_vec(), w, h)
+    }
+}
+
+impl Drop for Gl {
+    fn drop(&mut self) {
+        unsafe {
+            self.gl.delete_framebuffer(self.fbo);
+            self.gl.delete_texture(self.tex);
+        }
+        self.renderer.cleanup(&self.egl);
+    }
+}
+
+fn xrgb(r: u8, g: u8, b: u8) -> [u8; 4] {
+    [b, g, r, 255]
+}
+
+fn shm_fd(bytes: &[u8]) -> OwnedFd {
+    let fd = rustix::fs::memfd_create(c"gefach-gles", rustix::fs::MemfdFlags::CLOEXEC).unwrap();
+    rustix::fs::ftruncate(&fd, bytes.len() as u64).unwrap();
+    let mut file = std::fs::File::from(fd.try_clone().unwrap());
+    std::io::Write::write_all(&mut file, bytes).unwrap();
+    fd
+}
+
+#[derive(Default)]
+struct App {
+    compositor: Option<wl_compositor::WlCompositor>,
+    shm: Option<wl_shm::WlShm>,
+    viewporter: Option<wp_viewporter::WpViewporter>,
+}
+
+macro_rules! sink {
+    ($($iface:ty),* $(,)?) => {$(
+        impl Dispatch<$iface, ()> for App {
+            fn event(
+                _: &mut Self,
+                _: &$iface,
+                _: <$iface as wayland_client::Proxy>::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+            }
+        }
+    )*};
+}
+
+sink!(
+    wl_compositor::WlCompositor,
+    wl_shm::WlShm,
+    wl_shm_pool::WlShmPool,
+    wl_buffer::WlBuffer,
+    wl_surface::WlSurface,
+    wp_viewporter::WpViewporter,
+    wp_viewport::WpViewport,
+);
+
+impl Dispatch<wl_registry::WlRegistry, ()> for App {
+    fn event(
+        state: &mut Self,
+        registry: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+        else {
+            return;
+        };
+        match interface.as_str() {
+            "wl_compositor" if state.compositor.is_none() => {
+                state.compositor = Some(registry.bind(name, version.min(6), qh, ()));
+            }
+            "wl_shm" if state.shm.is_none() => {
+                state.shm = Some(registry.bind(name, version.min(1), qh, ()));
+            }
+            "wp_viewporter" if state.viewporter.is_none() => {
+                state.viewporter = Some(registry.bind(name, version.min(1), qh, ()));
+            }
+            _ => {}
+        }
+    }
+}
+
+struct Link {
+    conn: Connection,
+    eq: wayland_client::EventQueue<App>,
+    app: App,
+    server_id: wayland_server::backend::ClientId,
+}
+
+fn pump(display: &mut Display<GefachState>, state: &mut GefachState, link: &mut Link) {
+    for _ in 0..6 {
+        let _ = link.conn.flush();
+        display.dispatch_clients(state).unwrap();
+        state.after_dispatch();
+        let _ = display.flush_clients();
+        link.eq.dispatch_pending(&mut link.app).unwrap();
+        if let Some(guard) = link.eq.prepare_read() {
+            let _ = guard.read();
+        }
+        link.eq.dispatch_pending(&mut link.app).unwrap();
+    }
+}
+
+fn connect(display: &mut Display<GefachState>, state: &mut GefachState) -> Link {
+    let (server, client) = UnixStream::pair().unwrap();
+    let server_client =
+        display.handle().insert_client(server, Arc::new(GefachClientState::default())).unwrap();
+    let conn = Connection::from_socket(client).unwrap();
+    let eq = conn.new_event_queue();
+    let _registry = conn.display().get_registry(&eq.handle(), ());
+    let mut link = Link {
+        conn,
+        eq,
+        app: App::default(),
+        server_id: server_client.id(),
+    };
+    pump(display, state, &mut link);
+    link
+}
+
+fn server_surface(
+    display: &Display<GefachState>,
+    link: &Link,
+    proxy: &wl_surface::WlSurface,
+) -> WlSurface {
+    let object = display
+        .handle()
+        .backend_handle()
+        .object_for_protocol_id(
+            link.server_id.clone(),
+            WlSurface::interface(),
+            proxy.id().protocol_id(),
+        )
+        .unwrap();
+    WlSurface::from_id(&display.handle(), object).unwrap()
+}
+
+fn fresh(name: &str) -> (Display<GefachState>, GefachState, tempfile::TempDir) {
+    let tmp = tempfile::tempdir().unwrap();
+    let display: Display<GefachState> = Display::new().unwrap();
+    let state = GefachState::new(
+        display.handle(),
+        name.into(),
+        None,
+        Some(tmp.path().to_path_buf()),
+        false,
+    );
+    (display, state, tmp)
+}
+
+fn add_output(
+    display: &Display<GefachState>,
+    state: &mut GefachState,
+    name: &str,
+    w: i32,
+    h: i32,
+    x: i32,
+) {
+    let mode = OutputModeInfo {
+        width: w,
+        height: h,
+        refresh_mhz: 60_000,
+        preferred: true,
+    };
+    state.outputs.push(OutputState::new(
+        &display.handle(),
+        name.into(),
+        name.into(),
+        (w, h),
+        Subpixel::Unknown,
+        vec![mode],
+        mode,
+        Point::new(x, 0),
+        Transform::Normal,
+        1.0,
+        state.outputs.is_empty(),
+    ));
+}
+
+fn commit_shm(
+    link: &mut Link,
+    surface: &wl_surface::WlSurface,
+    pixels: &[u8],
+    w: i32,
+    h: i32,
+    format: wl_shm::Format,
+) {
+    let qh = link.eq.handle();
+    let fd = shm_fd(pixels);
+    let pool = link.app.shm.as_ref().unwrap().create_pool(fd.as_fd(), pixels.len() as i32, &qh, ());
+    let buffer = pool.create_buffer(0, w, h, w * 4, format, &qh, ());
+    pool.destroy();
+    surface.attach(Some(&buffer), 0, 0);
+    surface.commit();
+}
+
+fn sample(buf: &[u8], w: u32, x: i32, y: i32) -> [u8; 4] {
+    let i = (y as usize * w as usize + x as usize) * 4;
+    buf[i..i + 4].try_into().unwrap()
+}
+
+fn near(px: [u8; 4], rgb: [u8; 3]) -> bool {
+    px[0].abs_diff(rgb[2]) < 40 && px[1].abs_diff(rgb[1]) < 40 && px[2].abs_diff(rgb[0]) < 40
+}
+
+#[test]
+fn shm_surface_remains_visible_after_150_idle_frames_on_other_workspace() {
+    let _gl_guard = gl_lock();
+    let (mut display, mut state, _tmp) = fresh("gles-idle");
+    let mut link = connect(&mut display, &mut state);
+    let qh = link.eq.handle();
+    let surface = link.app.compositor.as_ref().unwrap().create_surface(&qh, ());
+    let mut red = Vec::new();
+    for _ in 0..(64 * 64) {
+        red.extend_from_slice(&xrgb(255, 0, 0));
+    }
+    commit_shm(&mut link, &surface, &red, 64, 64, wl_shm::Format::Xrgb8888);
+    pump(&mut display, &mut state, &mut link);
+    let server = server_surface(&display, &link, &surface);
+    assert!(SurfaceData::of(&server).unwrap().inner.lock().unwrap().buffer.is_some());
+
+    let mut gl = Gl::new(64, 64);
+    let item = RenderItem::Surface {
+        surface: server.clone(),
+        pos: Point::new(0, 0),
+        size: Size::new(64, 64),
+    };
+    let clear = Color32F::new(0.0, 0.0, 1.0, 1.0);
+    gl.render(Transform::Normal, clear, &[item.clone()]);
+    let (frame, w, h) = gl.pixels(Transform::Normal);
+    assert_eq!((w, h), (64, 64));
+    assert!(near(sample(&frame, w, 32, 32), [255, 0, 0]), "first frame is red");
+    assert!(SurfaceData::of(&server).unwrap().inner.lock().unwrap().buffer.is_none());
+
+    for _ in 2..=155 {
+        gl.render(Transform::Normal, clear, &[]);
+    }
+    gl.render(Transform::Normal, clear, &[item]);
+    let (frame, w, _) = gl.pixels(Transform::Normal);
+    assert!(
+        near(sample(&frame, w, 32, 32), [255, 0, 0]),
+        "static shm stays red after the 120-frame idle eviction, got {:?}",
+        sample(&frame, w, 32, 32)
+    );
+}
+
+#[test]
+fn all_eight_buffer_transforms_and_viewport_source_crop_pixel_exact() {
+    let _gl_guard = gl_lock();
+    let (mut display, mut state, _tmp) = fresh("gles-tf");
+    let mut link = connect(&mut display, &mut state);
+    let qh = link.eq.handle();
+    let surface = link.app.compositor.as_ref().unwrap().create_surface(&qh, ());
+    let viewport = link.app.viewporter.as_ref().unwrap().get_viewport(&surface, &qh, ());
+
+    let mut wide = Vec::new();
+    for _ in 0..(8 * 4) {
+        wide.extend_from_slice(&xrgb(255, 0, 0));
+    }
+    commit_shm(&mut link, &surface, &wide, 8, 4, wl_shm::Format::Xrgb8888);
+    pump(&mut display, &mut state, &mut link);
+    let server = server_surface(&display, &link, &surface);
+
+    let transforms = [
+        ClientTransform::Normal,
+        ClientTransform::_90,
+        ClientTransform::_180,
+        ClientTransform::_270,
+        ClientTransform::Flipped,
+        ClientTransform::Flipped90,
+        ClientTransform::Flipped180,
+        ClientTransform::Flipped270,
+    ];
+    for tf in transforms {
+        surface.set_buffer_transform(tf);
+        surface.commit();
+        pump(&mut display, &mut state, &mut link);
+        let st = SurfaceData::of(&server).unwrap();
+        let size = st.inner.lock().unwrap().buffer_size;
+        let swaps = matches!(
+            tf,
+            ClientTransform::_90
+                | ClientTransform::_270
+                | ClientTransform::Flipped90
+                | ClientTransform::Flipped270
+        );
+        if swaps {
+            assert_eq!((size.w, size.h), (4, 8), "{tf:?} swaps 8x4");
+        } else {
+            assert_eq!((size.w, size.h), (8, 4), "{tf:?} keeps 8x4");
+        }
+    }
+
+    // Corners of the 4x4 are the four colours. The 2x2 crop at (2, 2) is the
+    // same four colours, one pixel each, so a 64x64 destination has four quadrants.
+    let mut pix = vec![[0u8, 0u8, 0u8]; 16];
+    pix[0] = [255, 0, 0];
+    pix[3] = [0, 255, 0];
+    pix[12] = [0, 0, 255];
+    pix[15] = [255, 255, 255];
+    pix[2 + 2 * 4] = [255, 0, 0];
+    pix[3 + 2 * 4] = [0, 255, 0];
+    pix[2 + 3 * 4] = [0, 0, 255];
+    pix[3 + 3 * 4] = [255, 255, 255];
+    let bytes: Vec<u8> = pix.iter().flat_map(|c| xrgb(c[0], c[1], c[2])).collect();
+    commit_shm(&mut link, &surface, &bytes, 4, 4, wl_shm::Format::Xrgb8888);
+    viewport.set_source(2.0, 2.0, 2.0, 2.0);
+    viewport.set_destination(64, 64);
+
+    let expect = [
+        (ClientTransform::Normal, ([255, 0, 0], [0, 255, 0], [0, 0, 255], [255, 255, 255])),
+        (ClientTransform::_90, ([0, 255, 0], [255, 255, 255], [255, 0, 0], [0, 0, 255])),
+        (ClientTransform::_180, ([255, 255, 255], [0, 0, 255], [0, 255, 0], [255, 0, 0])),
+        (ClientTransform::_270, ([0, 0, 255], [255, 0, 0], [255, 255, 255], [0, 255, 0])),
+        (ClientTransform::Flipped, ([0, 255, 0], [255, 0, 0], [255, 255, 255], [0, 0, 255])),
+        (ClientTransform::Flipped90, ([255, 255, 255], [0, 255, 0], [0, 0, 255], [255, 0, 0])),
+        (ClientTransform::Flipped180, ([0, 0, 255], [255, 255, 255], [255, 0, 0], [0, 255, 0])),
+        (ClientTransform::Flipped270, ([255, 0, 0], [0, 0, 255], [0, 255, 0], [255, 255, 255])),
+    ];
+    let mut gl = Gl::new(64, 64);
+    let clear = Color32F::new(0.0, 0.0, 0.0, 1.0);
+    for (tf, (tl, tr, bl, br)) in expect {
+        surface.set_buffer_transform(tf);
+        surface.commit();
+        pump(&mut display, &mut state, &mut link);
+        let logical = SurfaceData::of(&server).unwrap().inner.lock().unwrap().logical_size();
+        assert_eq!((logical.w, logical.h), (64, 64), "{tf:?} uses the viewport destination");
+        gl.render(
+            Transform::Normal,
+            clear,
+            &[RenderItem::Surface {
+                surface: server.clone(),
+                pos: Point::new(0, 0),
+                size: Size::new(64, 64),
+            }],
+        );
+        let (frame, w, _) = gl.pixels(Transform::Normal);
+        let got = (
+            sample(&frame, w, 16, 16),
+            sample(&frame, w, 48, 16),
+            sample(&frame, w, 16, 48),
+            sample(&frame, w, 48, 48),
+        );
+        assert!(near(got.0, tl), "{tf:?} top-left {:?} != {tl:?}", got.0);
+        assert!(near(got.1, tr), "{tf:?} top-right {:?} != {tr:?}", got.1);
+        assert!(near(got.2, bl), "{tf:?} bottom-left {:?} != {bl:?}", got.2);
+        assert!(near(got.3, br), "{tf:?} bottom-right {:?} != {br:?}", got.3);
+    }
+}
+
+#[test]
+fn read_pixels_xrgb_zero_reallocation_and_output_transform_unrotation() {
+    let _gl_guard = gl_lock();
+    let mut gl = Gl::new(320, 200);
+    let clear = Color32F::new(0.0, 0.0, 1.0, 1.0);
+    gl.render(Transform::Normal, clear, &[]);
+    gl.bind();
+    let (warm, _, _) = gl.renderer.read_pixels_xrgb(320, 200, Transform::Normal);
+    let ptr = warm.as_ptr();
+    let len = warm.len();
+    for tf in [Transform::Normal, Transform::_90] {
+        for _ in 0..50 {
+            gl.bind();
+            let (px, _, _) = gl.renderer.read_pixels_xrgb(320, 200, tf);
+            assert_eq!(px.as_ptr(), ptr, "readback buffer was reallocated");
+            assert_eq!(px.len(), len);
+        }
+    }
+
+    drop(gl);
+    let mut gl = Gl::new(200, 320);
+    gl.render(
+        Transform::_90,
+        clear,
+        &[RenderItem::Solid {
+            rect: gefach::types::Rectangle::new(Point::new(0, 0), Size::new(40, 20)),
+            color: Color32F::new(1.0, 0.0, 0.0, 1.0),
+        }],
+    );
+    let (frame, w, h) = gl.pixels(Transform::_90);
+    assert_eq!((w, h), (320, 200));
+    assert!(near(sample(&frame, w, 8, 8), [255, 0, 0]), "unrotated top-left stays red");
+    assert!(near(sample(&frame, w, 200, 100), [0, 0, 255]), "the rest stays the clear colour");
+}
+
+#[test]
+fn image_copy_capture_full_vs_partial_blit_and_single_output_dirty_bit() {
+    use wayland_client::protocol::wl_output;
+    use wayland_protocols::ext::image_capture_source::v1::client::ext_image_capture_source_v1::ExtImageCaptureSourceV1;
+    use wayland_protocols::ext::image_capture_source::v1::client::ext_output_image_capture_source_manager_v1::ExtOutputImageCaptureSourceManagerV1;
+    use wayland_protocols::ext::image_copy_capture::v1::client::ext_image_copy_capture_frame_v1::ExtImageCopyCaptureFrameV1;
+    use wayland_protocols::ext::image_copy_capture::v1::client::ext_image_copy_capture_manager_v1::{
+        ExtImageCopyCaptureManagerV1, Options,
+    };
+    use wayland_protocols::ext::image_copy_capture::v1::client::ext_image_copy_capture_session_v1::ExtImageCopyCaptureSessionV1;
+
+    let _gl_guard = gl_lock();
+    let (mut display, mut state, _tmp) = fresh("gles-copy");
+    add_output(&display, &mut state, "DP-2", 32, 16, 0);
+    add_output(&display, &mut state, "HDMI-A-1", 32, 16, 32);
+    state.needs_redraw = 0;
+
+    #[derive(Default)]
+    struct Cap {
+        shm: Option<wl_shm::WlShm>,
+        output: Option<wl_output::WlOutput>,
+        sources: Option<ExtOutputImageCaptureSourceManagerV1>,
+        copy: Option<ExtImageCopyCaptureManagerV1>,
+        width: i32,
+        height: i32,
+    }
+    impl Dispatch<wl_registry::WlRegistry, ()> for Cap {
+        fn event(
+            state: &mut Self,
+            registry: &wl_registry::WlRegistry,
+            event: wl_registry::Event,
+            _: &(),
+            _: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            let wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } = event
+            else {
+                return;
+            };
+            match interface.as_str() {
+                "wl_shm" if state.shm.is_none() => {
+                    state.shm = Some(registry.bind(name, version.min(1), qh, ()));
+                }
+                "wl_output" if state.output.is_none() => {
+                    state.output = Some(registry.bind(name, version.min(4), qh, ()));
+                }
+                "ext_output_image_capture_source_manager_v1" if state.sources.is_none() => {
+                    state.sources = Some(registry.bind(name, version.min(1), qh, ()));
+                }
+                "ext_image_copy_capture_manager_v1" if state.copy.is_none() => {
+                    state.copy = Some(registry.bind(name, version.min(1), qh, ()));
+                }
+                _ => {}
+            }
+        }
+    }
+    macro_rules! cap_sink {
+        ($($iface:ty),* $(,)?) => {$(
+            impl Dispatch<$iface, ()> for Cap {
+                fn event(
+                    _: &mut Self,
+                    _: &$iface,
+                    _: <$iface as wayland_client::Proxy>::Event,
+                    _: &(),
+                    _: &Connection,
+                    _: &QueueHandle<Self>,
+                ) {
+                }
+            }
+        )*};
+    }
+    cap_sink!(
+        wl_shm::WlShm,
+        wl_shm_pool::WlShmPool,
+        wl_buffer::WlBuffer,
+        wl_output::WlOutput,
+        ExtImageCaptureSourceV1,
+        ExtOutputImageCaptureSourceManagerV1,
+        ExtImageCopyCaptureManagerV1,
+        ExtImageCopyCaptureFrameV1,
+    );
+    impl Dispatch<ExtImageCopyCaptureSessionV1, ()> for Cap {
+        fn event(
+            state: &mut Self,
+            _: &ExtImageCopyCaptureSessionV1,
+            event: <ExtImageCopyCaptureSessionV1 as wayland_client::Proxy>::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            use wayland_protocols::ext::image_copy_capture::v1::client::ext_image_copy_capture_session_v1::Event;
+            if let Event::BufferSize {
+                width,
+                height,
+            } = event
+            {
+                state.width = width as i32;
+                state.height = height as i32;
+            }
+        }
+    }
+
+    let (server, client) = UnixStream::pair().unwrap();
+    display.handle().insert_client(server, Arc::new(GefachClientState::default())).unwrap();
+    let conn = Connection::from_socket(client).unwrap();
+    let mut eq = conn.new_event_queue::<Cap>();
+    let _registry = conn.display().get_registry(&eq.handle(), ());
+    let mut cap = Cap::default();
+    for _ in 0..8 {
+        let _ = conn.flush();
+        display.dispatch_clients(&mut state).unwrap();
+        state.after_dispatch();
+        let _ = display.flush_clients();
+        eq.dispatch_pending(&mut cap).unwrap();
+        if let Some(guard) = eq.prepare_read() {
+            let _ = guard.read();
+        }
+        eq.dispatch_pending(&mut cap).unwrap();
+    }
+    fn pump_cap(
+        display: &mut Display<GefachState>,
+        state: &mut GefachState,
+        conn: &Connection,
+        eq: &mut wayland_client::EventQueue<Cap>,
+        cap: &mut Cap,
+    ) {
+        for _ in 0..8 {
+            let _ = conn.flush();
+            display.dispatch_clients(state).unwrap();
+            state.after_dispatch();
+            let _ = display.flush_clients();
+            eq.dispatch_pending(cap).unwrap();
+            if let Some(guard) = eq.prepare_read() {
+                let _ = guard.read();
+            }
+            eq.dispatch_pending(cap).unwrap();
+        }
+    }
+
+    let qh = eq.handle();
+    let source = cap.sources.as_ref().unwrap().create_source(cap.output.as_ref().unwrap(), &qh, ());
+    let session = cap.copy.as_ref().unwrap().create_session(&source, Options::empty(), &qh, ());
+    pump_cap(&mut display, &mut state, &conn, &mut eq, &mut cap);
+    assert_eq!((cap.width, cap.height), (32, 16));
+
+    let qh = eq.handle();
+    let stride = cap.width * 4 + 8;
+    let pool_len = stride * cap.height;
+    let fd = shm_fd(&vec![0u8; pool_len as usize]);
+    let pool = cap.shm.as_ref().unwrap().create_pool(fd.as_fd(), pool_len, &qh, ());
+    let buffer =
+        pool.create_buffer(0, cap.width, cap.height, stride, wl_shm::Format::Xrgb8888, &qh, ());
+    let frame = session.create_frame(&qh, ());
+    frame.attach_buffer(&buffer);
+    frame.capture();
+    pump_cap(&mut display, &mut state, &conn, &mut eq, &mut cap);
+    assert!(state.output_needs_redraw(0), "capture dirties only DP-2");
+    assert!(!state.output_needs_redraw(1), "HDMI-A-1 stays clean");
+
+    let mut pending = state.image_copy.pending.pop().unwrap();
+    pending.dest.x = 4;
+    let server_buffer = pending.buffer.clone();
+    gefach::wayland::shm::with_shm_buffer_contents_mut(&server_buffer, |dst, _| {
+        dst.fill(0xAB);
+    });
+    let pattern = [9u8, 8, 7, 6];
+    let mut fb = Vec::new();
+    for _ in 0..(cap.width * cap.height) {
+        fb.extend_from_slice(&pattern);
+    }
+    gefach::protocols::image_copy_capture::finish_image_copy(
+        pending,
+        &fb,
+        cap.width as u32,
+        cap.height as u32,
+        &[],
+        0,
+        0,
+        0,
+        0,
+    );
+    gefach::wayland::shm::with_shm_buffer_contents(&server_buffer, |px, spec| {
+        assert_eq!(spec.stride, stride);
+        for x in 0..4 {
+            assert_eq!(
+                &px[x * 4..x * 4 + 4],
+                &[0, 0, 0, 0],
+                "partial blit zeros the uncovered strip"
+            );
+        }
+        assert_eq!(&px[4 * 4..4 * 4 + 4], &pattern, "copied pixels land at dest.x");
+        assert_eq!(px[spec.width as usize * 4], 0, "a partial blit zeros stride padding too");
+    })
+    .unwrap();
+
+    frame.destroy();
+    pump_cap(&mut display, &mut state, &conn, &mut eq, &mut cap);
+    state.needs_redraw = 0;
+    let qh = eq.handle();
+    let frame = session.create_frame(&qh, ());
+    frame.attach_buffer(&buffer);
+    frame.capture();
+    pump_cap(&mut display, &mut state, &conn, &mut eq, &mut cap);
+    let pending = state.image_copy.pending.pop().unwrap();
+    assert_eq!(pending.dest.x, 0);
+    let server_buffer = pending.buffer.clone();
+    gefach::wayland::shm::with_shm_buffer_contents_mut(&server_buffer, |dst, _| {
+        dst.fill(0xAB);
+    });
+    gefach::protocols::image_copy_capture::finish_image_copy(
+        pending,
+        &fb,
+        cap.width as u32,
+        cap.height as u32,
+        &[],
+        0,
+        0,
+        0,
+        0,
+    );
+    gefach::wayland::shm::with_shm_buffer_contents(&server_buffer, |px, spec| {
+        assert_eq!(&px[0..4], &pattern, "a covering blit writes the first pixel");
+        assert_eq!(
+            px[spec.width as usize * 4],
+            0xAB,
+            "a covering blit does not clear stride padding"
+        );
+    })
+    .unwrap();
+    let _ = pool;
+}
+
+#[test]
+fn opaque_fullscreen_shm_occludes_background_after_shm_buffer_taken() {
+    let _gl_guard = gl_lock();
+    let (mut display, mut state, _tmp) = fresh("gles-occlude");
+    add_output(&display, &mut state, "OUT", 64, 48, 0);
+    let mut link = connect(&mut display, &mut state);
+    let qh = link.eq.handle();
+    let fg = link.app.compositor.as_ref().unwrap().create_surface(&qh, ());
+    let bg = link.app.compositor.as_ref().unwrap().create_surface(&qh, ());
+    let mut red = Vec::new();
+    let mut green = Vec::new();
+    for _ in 0..(64 * 48) {
+        red.extend_from_slice(&xrgb(255, 0, 0));
+        green.extend_from_slice(&xrgb(0, 255, 0));
+    }
+    commit_shm(&mut link, &fg, &red, 64, 48, wl_shm::Format::Xrgb8888);
+    commit_shm(&mut link, &bg, &green, 64, 48, wl_shm::Format::Argb8888);
+    pump(&mut display, &mut state, &mut link);
+    let fg_s = server_surface(&display, &link, &fg);
+    let bg_s = server_surface(&display, &link, &bg);
+
+    state.outputs[0].layer_map.map_layer(LayerSurfaceHandle {
+        inner: Arc::new(Mutex::new(LayerSurfaceInner {
+            wl_surface: bg_s.clone(),
+            layer_surface: None,
+            namespace: "wall".into(),
+            layer: Layer::Background,
+            size: (64, 48),
+            anchor: Anchor::empty(),
+            exclusive_zone: 0,
+            margin: (0, 0, 0, 0),
+            keyboard_interactivity: KeyboardInteractivity::None,
+            pending_keyboard_interactivity: KeyboardInteractivity::None,
+            initial_configure_sent: true,
+            configured_size: (64, 48),
+        })),
+    });
+    state.outputs[0].layer_map.arrange(Size::new(64, 48));
+
+    let tl = gefach::wayland::xdg_shell::ToplevelHandle::default();
+    {
+        let mut inner = tl.inner.lock().unwrap();
+        inner.wl_surface = Some(fg_s.clone());
+        inner.geometry = Some(gefach::types::Rectangle::from_size(Size::new(64, 48)));
+    }
+    let id = state.register_new_view(tl, false);
+    let idx = state.view_index_by_id(id).unwrap();
+    state.views[idx].location = Point::new(0, 0);
+    state.views[idx].placed = true;
+    state.views[idx].fullscreen = true;
+    state.views[idx].ssd_enabled = false;
+
+    let mut gl = Gl::new(64, 48);
+    gl.render(
+        Transform::Normal,
+        Color32F::new(0.0, 0.0, 0.0, 1.0),
+        &[RenderItem::Surface {
+            surface: fg_s.clone(),
+            pos: Point::new(0, 0),
+            size: Size::new(64, 48),
+        }],
+    );
+    assert!(SurfaceData::of(&fg_s).unwrap().inner.lock().unwrap().shm_released);
+    assert!(SurfaceData::of(&fg_s).unwrap().inner.lock().unwrap().buffer.is_none());
+    assert!(SurfaceData::of(&fg_s).unwrap().inner.lock().unwrap().buffer_opaque);
+
+    let items = collect_output_render_items(&mut state, "OUT", false);
+    let has_bg = items.iter().any(|item| match item {
+        RenderItem::Surface {
+            surface,
+            ..
+        } => surface == &bg_s,
+        _ => false,
+    });
+    let has_fg = items.iter().any(|item| match item {
+        RenderItem::Surface {
+            surface,
+            ..
+        } => surface == &fg_s,
+        _ => false,
+    });
+    assert!(
+        !has_bg,
+        "opaque fullscreen still occludes the wallpaper after the shm buffer is taken"
+    );
+    assert!(has_fg, "the fullscreen window itself is still painted from the cached texture");
+}

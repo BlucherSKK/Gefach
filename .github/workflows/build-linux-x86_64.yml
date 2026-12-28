@@ -110,6 +110,7 @@ jobs:
             libwayland-dev \
             libegl-dev \
             libgles-dev \
+            libgl1-mesa-dri \
             libclang-dev
 
       - name: Install Rust toolchain
@@ -126,10 +127,20 @@ jobs:
       - name: Cache Cargo registry and build output
         uses: Swatinem/rust-cache@v2
 
-      - name: Run tests
+      - name: Unit tests
         run: |
-          cargo test --locked --target x86_64-unknown-linux-gnu
+          cargo test --locked --target x86_64-unknown-linux-gnu --lib --bins --test core_tests --test lifecycle_leak_tests --test proptest_invariants
           cargo check --locked --target x86_64-unknown-linux-gnu --features winit-backend
+
+      - name: GLES surfaceless
+        env:
+          EGL_PLATFORM: surfaceless
+          LIBGL_ALWAYS_SOFTWARE: "1"
+          GALLIUM_DRIVER: llvmpipe
+        run: cargo test --locked --target x86_64-unknown-linux-gnu --test gles_surfaceless_tests -- --test-threads=1
+
+      - name: Protocol FSM
+        run: cargo test --locked --target x86_64-unknown-linux-gnu --test protocol_fsm_tests
 
       - name: Build release binaries
         run: cargo build --release --locked --target x86_64-unknown-linux-gnu --bins --no-default-features
@@ -402,15 +413,26 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             pkg-config libudev-dev libinput-dev libseat-dev libgbm-dev libdrm-dev \
-            libwayland-dev libegl-dev libgles-dev libclang-dev
+            libwayland-dev libegl-dev libgles-dev libgl1-mesa-dri libclang-dev
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-unknown-linux-gnu
       - uses: Swatinem/rust-cache@v2
-      - name: Test and build
-        run: |
-          cargo test --locked --target aarch64-unknown-linux-gnu --no-default-features
-          cargo build --release --locked --target aarch64-unknown-linux-gnu --bins --no-default-features
+      - name: Unit tests
+        run: cargo test --locked --target aarch64-unknown-linux-gnu --no-default-features --lib --bins --test core_tests --test lifecycle_leak_tests --test proptest_invariants
+
+      - name: GLES surfaceless
+        env:
+          EGL_PLATFORM: surfaceless
+          LIBGL_ALWAYS_SOFTWARE: "1"
+          GALLIUM_DRIVER: llvmpipe
+        run: cargo test --locked --target aarch64-unknown-linux-gnu --no-default-features --test gles_surfaceless_tests -- --test-threads=1
+
+      - name: Protocol FSM
+        run: cargo test --locked --target aarch64-unknown-linux-gnu --no-default-features --test protocol_fsm_tests
+
+      - name: Build release binaries
+        run: cargo build --release --locked --target aarch64-unknown-linux-gnu --bins --no-default-features
       - name: Package release archive
         run: |
           set -euo pipefail

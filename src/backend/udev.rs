@@ -1126,7 +1126,7 @@ fn render_output_surface(data: &mut UdevData, gpu_idx: usize, crtc_h: crtc::Hand
     data.state.send_queued_frame_callbacks(now_msec);
 }
 
-fn page_flip_flags(state: &GefachState, output_name: &str) -> PageFlipFlags {
+pub fn page_flip_flags(state: &GefachState, output_name: &str) -> PageFlipFlags {
     use crate::config::rcxml::TearingMode;
     use crate::protocols::feedback::output_wants_tearing;
     let mut flags = PageFlipFlags::EVENT;
