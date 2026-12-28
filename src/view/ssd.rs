@@ -476,6 +476,7 @@ mod tests {
     use super::*;
     use crate::theme::GradientKind;
     use crate::theme::color::Rgba;
+    use crate::theme::font::Justification;
 
     fn pixel_at(buf: &PixelBuffer, x: i32, y: i32) -> [u8; 4] {
         let idx = ((y * buf.width + x) * 4) as usize;
@@ -808,6 +809,25 @@ mod tests {
         assert_eq!(hit_at(404.0, 336.5, false), Some(SsdPart::Border(ResizeEdge::Right)));
         assert_eq!(hit_at(387.0, 354.0, false), Some(SsdPart::Border(ResizeEdge::BottomRight)));
         assert_eq!(hit_at(386.5, 354.0, false), Some(SsdPart::Border(ResizeEdge::Bottom)));
+
+        // Small corner_range + shaded hits exact on_left and on_top boundaries
+        let small_cr = SsdMetrics {
+            corner_range: 3,
+            ..metrics
+        };
+        assert_eq!(
+            hit_test_ssd(Point::from((100.0, 200.0)), client, true, small_cr, &theme, &rc),
+            Some(SsdPart::Border(ResizeEdge::Bottom))
+        );
+        let small_cr_no_tb = SsdMetrics {
+            titlebar_height: 0,
+            corner_range: 3,
+            ..metrics
+        };
+        assert_eq!(
+            hit_test_ssd(Point::from((250.0, 200.0)), client, true, small_cr_no_tb, &theme, &rc),
+            Some(SsdPart::Border(ResizeEdge::Bottom))
+        );
     }
 
     #[test]
@@ -996,5 +1016,298 @@ mod tests {
                 .titlebar
                 .unwrap();
         assert_ne!(big_font.bytes, small_font.bytes);
+    }
+
+    #[test]
+    fn render_ssd_gradients_inner_corners_labels_and_font_size() {
+        let mut theme = high_contrast_theme();
+        let mut rc = test_rc();
+        rc.corner_radius = 12;
+        rc.title_buttons_left.clear();
+        rc.title_buttons_right.clear();
+        let font = FontRenderer::load(None);
+        let client_sz = Size::from((300, 150));
+        let metrics = test_metrics(); // bw=5, th=30 -> outer_w=310, inner_r=7.0
+
+        // Right border / interior check (inner_w = outer_w - bw * 2)
+        let (buf, _, _) =
+            render_ssd(client_sz, "", true, false, false, None, metrics, &theme, &rc, &font)
+                .titlebar
+                .unwrap();
+        assert_eq!(pixel_at(&buf, 306, 15), [255, 0, 0, 255]);
+        assert_eq!(pixel_at(&buf, 304, 15), [0, 0, 255, 255]);
+
+        // Inner corner rounding: top-left & bottom-left shaded vs unshaded
+        let p_tl_outer = pixel_at(&buf, 6, 6);
+        assert!(
+            p_tl_outer[0] > 200 && p_tl_outer[2] < 50,
+            "expected red at (6,6), got {p_tl_outer:?}"
+        );
+        let p_tl_inner = pixel_at(&buf, 8, 8);
+        assert!(
+            p_tl_inner[2] > 200 && p_tl_inner[0] < 50,
+            "expected blue at (8,8), got {p_tl_inner:?}"
+        );
+        let p_bl_unshaded = pixel_at(&buf, 6, 33);
+        assert!(
+            p_bl_unshaded[2] > 200 && p_bl_unshaded[0] < 50,
+            "unshaded bottom-left should be square"
+        );
+
+        let (shaded_buf, _, _) =
+            render_ssd(client_sz, "", true, false, true, None, metrics, &theme, &rc, &font)
+                .titlebar
+                .unwrap();
+        let p_bl_shaded = pixel_at(&shaded_buf, 6, 33);
+        assert!(
+            p_bl_shaded[0] > 200 && p_bl_shaded[2] < 50,
+            "shaded bottom-left should be rounded"
+        );
+        // No bottom separator when shaded
+        let p_sep_shaded = pixel_at(&shaded_buf, 150, 34);
+        assert!(p_sep_shaded[2] > 200 && p_sep_shaded[0] < 50, "no separator when shaded");
+
+        // No bottom separator when bw == 0
+        let th_only = SsdMetrics {
+            border_width: 0,
+            titlebar_height: 30,
+            hit_margin: 0,
+            corner_range: 15,
+        };
+        let (th_only_buf, _, _) =
+            render_ssd(client_sz, "", true, false, false, None, th_only, &theme, &rc, &font)
+                .titlebar
+                .unwrap();
+        let p_sep_nobw = pixel_at(&th_only_buf, 150, 29);
+        assert!(p_sep_nobw[2] > 200 && p_sep_nobw[0] < 50, "no separator when bw == 0");
+
+        // Vertical gradient midpoint check (bw=5..bw+th=35 -> y=20 is halfway)
+        let mut grad_theme = theme.clone();
+        grad_theme.active.title_bg.gradient = GradientKind::Vertical;
+        grad_theme.active.title_bg.color = Rgba::rgb(0, 0, 255);
+        grad_theme.active.title_bg.color_to = Some(Rgba::rgb(0, 255, 0));
+        let (grad_buf, _, _) =
+            render_ssd(client_sz, "", true, false, false, None, metrics, &grad_theme, &rc, &font)
+                .titlebar
+                .unwrap();
+        let mid = pixel_at(&grad_buf, 150, 20);
+        assert!((100..=160).contains(&mid[1]) && (100..=160).contains(&mid[2]), "mid={mid:?}");
+
+        // Hover yellow only inside hovered button
+        rc.title_buttons_left = vec![TitlebarButton::WindowMenu];
+        rc.title_buttons_right = vec![TitlebarButton::Close];
+        let (hover_buf, _, _) = render_ssd(
+            client_sz,
+            "",
+            true,
+            false,
+            false,
+            Some(TitlebarButton::Close),
+            metrics,
+            &theme,
+            &rc,
+            &font,
+        )
+        .titlebar
+        .unwrap();
+        let (no_hover_buf, _, _) =
+            render_ssd(client_sz, "", true, false, false, None, metrics, &theme, &rc, &font)
+                .titlebar
+                .unwrap();
+        let (btns, count) = layout_buttons(310, metrics, &theme, &rc);
+        let has_yellow = |b: &PixelBuffer, kind: TitlebarButton| {
+            let btn = btns[..count].iter().find(|x| x.kind == kind).unwrap();
+            let mut found = false;
+            for y in btn.y..btn.y + btn.h {
+                for x in btn.x..btn.x + btn.w {
+                    let p = pixel_at(b, x, y);
+                    if p[0] > 200 && p[1] > 200 && p[2] < 50 {
+                        found = true;
+                    }
+                }
+            }
+            found
+        };
+        assert!(has_yellow(&hover_buf, TitlebarButton::Close));
+        assert!(!has_yellow(&no_hover_buf, TitlebarButton::Close));
+        assert!(!has_yellow(&hover_buf, TitlebarButton::WindowMenu));
+
+        let white_x_span = |b: &PixelBuffer, bw: i32, th: i32| -> Option<(i32, i32)> {
+            let mut min_x = i32::MAX;
+            let mut max_x = i32::MIN;
+            for y in bw..bw + th - 1 {
+                for x in 0..b.width {
+                    let p = pixel_at(b, x, y);
+                    if p[0] > 100 && p[1] > 100 && p[2] > 100 {
+                        min_x = min_x.min(x);
+                        max_x = max_x.max(x);
+                    }
+                }
+            }
+            (min_x <= max_x).then_some((min_x, max_x))
+        };
+
+        // th == 0 draws no title text
+        let bw_only = SsdMetrics {
+            border_width: 5,
+            titlebar_height: 0,
+            hit_margin: 5,
+            corner_range: 12,
+        };
+        let (no_tb_buf, _, _) =
+            render_ssd(client_sz, "MMMMM", true, false, true, None, bw_only, &theme, &rc, &font)
+                .titlebar
+                .unwrap();
+        assert_eq!(white_x_span(&no_tb_buf, 0, 10), None);
+
+        // Label bounds without buttons: label_left = 20, label_right = 290
+        rc.title_buttons_left.clear();
+        rc.title_buttons_right.clear();
+        rc.corner_radius = 0;
+        theme.window_label_text_justify = Justification::Left;
+        let (lbl_l, _, _) = render_ssd(
+            client_sz,
+            "MMMMMMMMMMMMMMMMMMMM",
+            true,
+            false,
+            false,
+            None,
+            metrics,
+            &theme,
+            &rc,
+            &font,
+        )
+        .titlebar
+        .unwrap();
+        let (min_x, _) = white_x_span(&lbl_l, 5, 30).unwrap();
+        assert!((20..=24).contains(&min_x), "left min_x={min_x}");
+
+        theme.window_label_text_justify = Justification::Right;
+        let (lbl_r, _, _) = render_ssd(
+            client_sz,
+            "MMMMMMMMMMMMMMMMMMMM",
+            true,
+            false,
+            false,
+            None,
+            metrics,
+            &theme,
+            &rc,
+            &font,
+        )
+        .titlebar
+        .unwrap();
+        let (_, max_x) = white_x_span(&lbl_r, 5, 30).unwrap();
+        assert!((284..=290).contains(&max_x), "right max_x={max_x}");
+
+        // Label bounds with buttons: WindowMenu at 14..30 (label_left=34), Close at 280..296 (label_right=276)
+        rc.title_buttons_left = vec![TitlebarButton::WindowMenu];
+        rc.title_buttons_right = vec![TitlebarButton::Close];
+        theme.window_label_text_justify = Justification::Left;
+        let (btn_l, _, _) =
+            render_ssd(client_sz, "MMMMM", true, false, false, None, metrics, &theme, &rc, &font)
+                .titlebar
+                .unwrap();
+        let (min_bx, _) = white_x_span(&btn_l, 5, 30).unwrap();
+        assert!((34..=38).contains(&min_bx), "btn left min_x={min_bx}");
+
+        theme.window_label_text_justify = Justification::Right;
+        let (btn_r, _, _) =
+            render_ssd(client_sz, "MMMMM", true, false, false, None, metrics, &theme, &rc, &font)
+                .titlebar
+                .unwrap();
+        let (_, max_bx) = white_x_span(&btn_r, 5, 30).unwrap();
+        assert!((270..=276).contains(&max_bx), "btn right max_x={max_bx}");
+
+        // Midpoint button boundary: outer_w = 140, outer_w / 2 = 70, Iconify.x == 70
+        theme.titlebar_padding_width = 5;
+        rc.title_buttons_left.clear();
+        rc.title_buttons_right =
+            vec![TitlebarButton::Iconify, TitlebarButton::Maximize, TitlebarButton::Close];
+        theme.window_label_text_justify = Justification::Left;
+        let (mid_buf, _, _) = render_ssd(
+            Size::from((130, 150)),
+            "MMM",
+            true,
+            false,
+            false,
+            None,
+            metrics,
+            &theme,
+            &rc,
+            &font,
+        )
+        .titlebar
+        .unwrap();
+        let (mid_min, mid_max) = white_x_span(&mid_buf, 5, 30).expect("midpoint title should draw");
+        assert!(mid_min >= 16 && mid_max < 70, "mid span=({mid_min},{mid_max})");
+
+        // Exact narrow-width threshold: label_left = 16, label_right = outer_w - 16
+        rc.title_buttons_right.clear();
+        let (nar_eq, _, _) = render_ssd(
+            Size::from((30, 150)),
+            "I",
+            true,
+            false,
+            false,
+            None,
+            metrics,
+            &theme,
+            &rc,
+            &font,
+        )
+        .titlebar
+        .unwrap();
+        assert_eq!(white_x_span(&nar_eq, 5, 30), None);
+        let (nar_gt, _, _) = render_ssd(
+            Size::from((31, 150)),
+            "I",
+            true,
+            false,
+            false,
+            None,
+            metrics,
+            &theme,
+            &rc,
+            &font,
+        )
+        .titlebar
+        .unwrap();
+        assert!(white_x_span(&nar_gt, 5, 30).is_some());
+
+        // Font size + 2.0 check (kills + -> - and + -> *)
+        let tall_m = SsdMetrics {
+            titlebar_height: 35,
+            ..metrics
+        };
+        rc.font_active_window.size = 10.0;
+        let (f10, _, _) =
+            render_ssd(client_sz, "MMMMM", true, false, false, None, tall_m, &theme, &rc, &font)
+                .titlebar
+                .unwrap();
+        rc.font_active_window.size = 12.0;
+        let (f12, _, _) =
+            render_ssd(client_sz, "MMMMM", true, false, false, None, tall_m, &theme, &rc, &font)
+                .titlebar
+                .unwrap();
+        assert_ne!(f10.bytes, f12.bytes);
+
+        rc.font_active_window.size = 14.0;
+        let (f14, _, _) =
+            render_ssd(client_sz, "MMMMM", true, false, false, None, tall_m, &theme, &rc, &font)
+                .titlebar
+                .unwrap();
+        let mut min_y = i32::MAX;
+        let mut max_y = i32::MIN;
+        for y in 5..39 {
+            for x in 0..f14.width {
+                let p = pixel_at(&f14, x, y);
+                if p[0] > 100 && p[1] > 100 && p[2] > 100 {
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        assert!(max_y >= min_y && max_y - min_y < 20, "vertical span = {}", max_y - min_y);
     }
 }

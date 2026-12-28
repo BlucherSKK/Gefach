@@ -955,6 +955,7 @@ mod tests {
     const KEY_RIGHT: u32 = 106;
     const KEY_DOWN: u32 = 108;
     const KEY_LEFTMETA: u32 = 125;
+    const KEY_RIGHTMETA: u32 = 126;
 
     const BTN_LEFT: u32 = 0x110;
     const BTN_RIGHT: u32 = 0x111;
@@ -1271,6 +1272,11 @@ mod tests {
             );
             let mv = state.interactive_move.as_ref().expect("drag should start at dist^2 == 16");
             assert_eq!(mv.start_cursor, press_pos);
+            assert_ne!(
+                state.views.iter().find(|v| v.id == vid).unwrap().location,
+                Point::from((200, 200)),
+                "threshold-crossing motion must immediately update interactive move"
+            );
 
             // Further motion while interactive_move is active updates view position
             let loc_before = state.views.iter().find(|v| v.id == vid).unwrap().location;
@@ -1317,6 +1323,7 @@ mod tests {
             ],
         };
         let bounds = Rectangle::new(Point::from((100, 50)), Size::from((800, 600)));
+        state.rc.font_menu_item.size = 14.0;
         let font_sz = state.rc.font_menu_item.size + 2.0;
         let menu = OpenMenu::open(
             &menu_def,
@@ -1329,6 +1336,8 @@ mod tests {
         );
         let hover_target: Point<f64, Logical> =
             Point::from((menu.position.x as f64 + 10.0, menu.position.y as f64 + 10.0));
+        let mut expected_menu = menu.clone();
+        expected_menu.update_hover(hover_target, &state.theme, &state.font, font_sz);
         state.open_menu = Some(menu);
         state.cursor_from_client = true;
         state.cursor_icon = CursorIcon::Text;
@@ -1344,6 +1353,7 @@ mod tests {
         assert!(!state.cursor_from_client);
         assert_eq!(state.cursor_icon, CursorIcon::Default);
         assert_eq!(state.open_menu.as_ref().unwrap().selected, Some(0));
+        assert_eq!(state.open_menu.as_ref().unwrap().buffer.bytes, expected_menu.buffer.bytes);
     }
 
     #[test]
@@ -1413,11 +1423,12 @@ mod tests {
         release_key(&mut state, KEY_LEFT, 30);
         assert_eq!(state.cycle.as_ref().unwrap().selected, start_sel);
 
-        // Shift+Tab steps backward
+        // Shift+Tab steps backward; releasing Shift while Alt stays held keeps switcher open
         press_key(&mut state, KEY_LEFTSHIFT, 31);
         press_key(&mut state, KEY_TAB, 32);
         release_key(&mut state, KEY_TAB, 33);
         release_key(&mut state, KEY_LEFTSHIFT, 34);
+        assert!(state.cycle.is_some());
         assert_eq!(state.cycle.as_ref().unwrap().selected, (start_sel + 2) % 3);
 
         // Escape cancels switcher and restores focus to v1
@@ -1504,14 +1515,18 @@ mod tests {
                 },
             ],
         };
+        state.rc.font_menu_item.size = 14.0;
         state.menu_config.menus.insert("sub".into(), sub_def);
         state.menu_config.menus.insert("main".into(), main_def);
         state.open_menu_by_id("main", false, None);
         assert_eq!(state.open_menu.as_ref().unwrap().selected, None);
 
+        let mut expected_kb_menu = state.open_menu.as_ref().unwrap().clone();
+        expected_kb_menu.move_selection(1, &state.theme, &state.font, 16.0);
         press_key(&mut state, KEY_DOWN, 70);
         release_key(&mut state, KEY_DOWN, 71);
         assert_eq!(state.open_menu.as_ref().unwrap().selected, Some(0));
+        assert_eq!(state.open_menu.as_ref().unwrap().buffer.bytes, expected_kb_menu.buffer.bytes);
 
         // Down skips Separator (index 1) -> lands on Submenu (index 2)
         press_key(&mut state, KEY_DOWN, 72);
@@ -1672,6 +1687,14 @@ mod tests {
         release_key(&mut state, KEY_LEFTMETA, 121);
         assert_eq!(state.workspaces.current, 1);
 
+        // Two simultaneous Super keys: releasing LeftMeta while RightMeta is held keeps mod bit set (| vs ^)
+        state.workspaces.current = 0;
+        press_key(&mut state, KEY_LEFTMETA, 122);
+        press_key(&mut state, KEY_RIGHTMETA, 123);
+        release_key(&mut state, KEY_LEFTMETA, 124);
+        assert_eq!(state.workspaces.current, 1);
+        release_key(&mut state, KEY_RIGHTMETA, 125);
+
         // Dirty pure ModifierChord(SUPER) does not fire when non-mod key pressed in between
         state.workspaces.current = 0;
         state.rc.keybinds = vec![make_keybind(
@@ -1683,10 +1706,10 @@ mod tests {
                 wrap: false,
             }],
         )];
-        press_key(&mut state, KEY_LEFTMETA, 122);
-        press_key(&mut state, KEY_A, 123);
-        release_key(&mut state, KEY_A, 124);
-        release_key(&mut state, KEY_LEFTMETA, 125);
+        press_key(&mut state, KEY_LEFTMETA, 126);
+        press_key(&mut state, KEY_A, 127);
+        release_key(&mut state, KEY_A, 128);
+        release_key(&mut state, KEY_LEFTMETA, 129);
         assert_eq!(state.workspaces.current, 0);
     }
 
@@ -1706,9 +1729,10 @@ mod tests {
         state.focus_view(Some(v2));
         assert_eq!(state.active_view_id, Some(v2));
 
-        // 1. Unknown button code 999: press dirties chord, release does not
+        // 1. Unknown button code 999: press dirties chord and updates buttons_down; release does not dirty
         state.mod_chord_peak = Modifiers::ALT;
         state.mod_chord_dirty = false;
+        assert_eq!(state.seat.pointer.buttons_down, 0);
         handle_input_event(
             &mut state,
             InputEvent::PointerButton {
@@ -1718,6 +1742,7 @@ mod tests {
             },
         );
         assert!(!state.mod_chord_dirty);
+        assert_eq!(state.seat.pointer.buttons_down, 0);
         handle_input_event(
             &mut state,
             InputEvent::PointerButton {
@@ -1727,6 +1752,16 @@ mod tests {
             },
         );
         assert!(state.mod_chord_dirty);
+        assert_eq!(state.seat.pointer.buttons_down, 1);
+        handle_input_event(
+            &mut state,
+            InputEvent::PointerButton {
+                button_code: 999,
+                state: ButtonState::Released,
+                time_msec: 3,
+            },
+        );
+        assert_eq!(state.seat.pointer.buttons_down, 0);
         state.mod_chord_peak = Modifiers::empty();
         state.mod_chord_dirty = false;
 
@@ -1863,15 +1898,14 @@ mod tests {
                 modifiers: Modifiers::empty(),
                 button: MouseButton::Left,
                 action: MouseAction::DoubleClick,
-                actions: vec![Action::ToggleMaximize {
-                    horizontal: true,
-                    vertical: true,
-                }],
+                actions: vec![Action::ToggleAlwaysOnTop],
             },
         ];
         state.last_click = None;
         state.workspaces.current = 0;
         state.views.iter_mut().find(|v| v.id == v1).unwrap().omnipresent = true;
+        state.views.iter_mut().find(|v| v.id == v1).unwrap().stacking =
+            crate::view::StackingLayer::Normal;
         let tc = title_center(&state, v1);
         state.cursor_pos = tc;
 
@@ -1894,7 +1928,10 @@ mod tests {
         );
         assert_eq!(state.workspaces.current, 2);
         assert!(state.last_click.is_some());
-        assert!(!state.views.iter().find(|v| v.id == v1).unwrap().maximized.is_both());
+        assert_eq!(
+            state.views.iter().find(|v| v.id == v1).unwrap().stacking,
+            crate::view::StackingLayer::Normal
+        );
 
         // Second click within 8px and doubleclick_time_ms fires DoubleClick and clears last_click
         state.cursor_pos = Point::from((tc.x + 5.0, tc.y));
@@ -1914,14 +1951,22 @@ mod tests {
                 time_msec: 33,
             },
         );
-        assert!(state.views.iter().find(|v| v.id == v1).unwrap().maximized.is_both());
+        assert_eq!(
+            state.views.iter().find(|v| v.id == v1).unwrap().stacking,
+            crate::view::StackingLayer::Top
+        );
         assert!(state.last_click.is_none());
 
-        // Reset maximized flag for negative double-click tests
-        state.views.iter_mut().find(|v| v.id == v1).unwrap().maximized =
-            crate::view::MaximizeState::default();
+        let is_top = |st: &GefachState| {
+            st.views.iter().find(|v| v.id == v1).unwrap().stacking
+                == crate::view::StackingLayer::Top
+        };
 
-        // Negative 1: > 8px away
+        // Reset stacking for negative double-click tests (v1 stays at exact same geometry)
+        state.views.iter_mut().find(|v| v.id == v1).unwrap().stacking =
+            crate::view::StackingLayer::Normal;
+
+        // Negative 1: > 8px away on X
         state.last_click = Some((MouseButton::Left, MouseContext::Title, Instant::now(), tc));
         state.cursor_pos = Point::from((tc.x + 9.0, tc.y));
         handle_input_event(
@@ -1940,10 +1985,15 @@ mod tests {
                 time_msec: 41,
             },
         );
-        assert!(!state.views.iter().find(|v| v.id == v1).unwrap().maximized.is_both());
+        assert!(!is_top(&state));
 
-        // Negative 2: different button
-        state.last_click = Some((MouseButton::Right, MouseContext::Title, Instant::now(), tc));
+        // Negative 2: > 8px away on Y
+        state.last_click = Some((
+            MouseButton::Left,
+            MouseContext::Title,
+            Instant::now(),
+            Point::from((tc.x, tc.y - 9.0)),
+        ));
         state.cursor_pos = tc;
         handle_input_event(
             &mut state,
@@ -1961,15 +2011,11 @@ mod tests {
                 time_msec: 43,
             },
         );
-        assert!(!state.views.iter().find(|v| v.id == v1).unwrap().maximized.is_both());
+        assert!(!is_top(&state));
 
-        // Negative 3: expired timestamp
-        state.last_click = Some((
-            MouseButton::Left,
-            MouseContext::Title,
-            Instant::now() - Duration::from_millis(state.rc.doubleclick_time_ms + 50),
-            tc,
-        ));
+        // Negative 3: different button
+        state.last_click = Some((MouseButton::Right, MouseContext::Title, Instant::now(), tc));
+        state.cursor_pos = tc;
         handle_input_event(
             &mut state,
             InputEvent::PointerButton {
@@ -1986,10 +2032,15 @@ mod tests {
                 time_msec: 45,
             },
         );
-        assert!(!state.views.iter().find(|v| v.id == v1).unwrap().maximized.is_both());
+        assert!(!is_top(&state));
 
-        // Negative 4: different context
-        state.last_click = Some((MouseButton::Left, MouseContext::Root, Instant::now(), tc));
+        // Negative 4: expired timestamp
+        state.last_click = Some((
+            MouseButton::Left,
+            MouseContext::Title,
+            Instant::now() - Duration::from_millis(state.rc.doubleclick_time_ms + 50),
+            tc,
+        ));
         handle_input_event(
             &mut state,
             InputEvent::PointerButton {
@@ -2006,7 +2057,27 @@ mod tests {
                 time_msec: 47,
             },
         );
-        assert!(!state.views.iter().find(|v| v.id == v1).unwrap().maximized.is_both());
+        assert!(!is_top(&state));
+
+        // Negative 5: different context
+        state.last_click = Some((MouseButton::Left, MouseContext::Root, Instant::now(), tc));
+        handle_input_event(
+            &mut state,
+            InputEvent::PointerButton {
+                button_code: BTN_LEFT,
+                state: ButtonState::Pressed,
+                time_msec: 48,
+            },
+        );
+        handle_input_event(
+            &mut state,
+            InputEvent::PointerButton {
+                button_code: BTN_LEFT,
+                state: ButtonState::Released,
+                time_msec: 49,
+            },
+        );
+        assert!(!is_top(&state));
 
         // 5. Menu pointer click: Action closes menu & runs action, Submenu opens submenu, outside closes
         state.menu_config.menus.insert(
@@ -2105,6 +2176,110 @@ mod tests {
         );
         assert!(state.open_menu.is_none());
 
+        // 5b. Press-bind early return (interactive_move and open_menu) + Client drag suppression
+        state.rc.mousebinds = vec![
+            MouseBind {
+                context: MouseContext::Title,
+                modifiers: Modifiers::empty(),
+                button: MouseButton::Left,
+                action: MouseAction::Press,
+                actions: vec![Action::Move],
+            },
+            MouseBind {
+                context: MouseContext::Root,
+                modifiers: Modifiers::empty(),
+                button: MouseButton::Left,
+                action: MouseAction::Press,
+                actions: vec![Action::ShowMenu {
+                    menu: "pm-main".into(),
+                    at_cursor: true,
+                }],
+            },
+            MouseBind {
+                context: MouseContext::Frame,
+                modifiers: Modifiers::empty(),
+                button: MouseButton::Left,
+                action: MouseAction::Drag,
+                actions: vec![Action::Move],
+            },
+            MouseBind {
+                context: MouseContext::Frame,
+                modifiers: Modifiers::ALT,
+                button: MouseButton::Left,
+                action: MouseAction::Drag,
+                actions: vec![Action::Move],
+            },
+        ];
+        state.pending_press = None;
+        state.cursor_pos = tc;
+        handle_input_event(
+            &mut state,
+            InputEvent::PointerButton {
+                button_code: BTN_LEFT,
+                state: ButtonState::Pressed,
+                time_msec: 55,
+            },
+        );
+        assert!(state.interactive_move.is_some());
+        assert!(state.pending_press.is_none());
+        handle_input_event(
+            &mut state,
+            InputEvent::PointerButton {
+                button_code: BTN_LEFT,
+                state: ButtonState::Released,
+                time_msec: 56,
+            },
+        );
+
+        state.pending_press = None;
+        state.cursor_pos = Point::from((105.0, 55.0)); // empty root
+        handle_input_event(
+            &mut state,
+            InputEvent::PointerButton {
+                button_code: BTN_LEFT,
+                state: ButtonState::Pressed,
+                time_msec: 57,
+            },
+        );
+        assert!(state.open_menu.is_some());
+        assert!(state.pending_press.is_none());
+        state.open_menu = None;
+
+        // Client area: plain Left press is forwarded (buttons_down == 1), Alt+Left is suppressed for WM drag
+        state.cursor_pos = Point::from((250.0, 220.0));
+        state.seat.pointer.buttons_down = 0;
+        handle_input_event(
+            &mut state,
+            InputEvent::PointerButton {
+                button_code: BTN_LEFT,
+                state: ButtonState::Pressed,
+                time_msec: 58,
+            },
+        );
+        assert_eq!(state.seat.pointer.buttons_down, 1);
+        handle_input_event(
+            &mut state,
+            InputEvent::PointerButton {
+                button_code: BTN_LEFT,
+                state: ButtonState::Released,
+                time_msec: 59,
+            },
+        );
+        assert_eq!(state.seat.pointer.buttons_down, 0);
+
+        press_key(&mut state, KEY_LEFTALT, 60);
+        handle_input_event(
+            &mut state,
+            InputEvent::PointerButton {
+                button_code: BTN_LEFT,
+                state: ButtonState::Pressed,
+                time_msec: 61,
+            },
+        );
+        assert_eq!(state.seat.pointer.buttons_down, 0);
+        release_key(&mut state, KEY_LEFTALT, 62);
+        state.pending_press = None;
+
         // 6. PointerAxis scroll mousebinds on Root
         state.rc.mousebinds = vec![
             (MouseButton::ScrollUp, "1"),
@@ -2180,7 +2355,8 @@ mod tests {
         );
         assert_eq!(state.workspaces.current, 3);
 
-        // Zero scroll does not change workspace, and dirties chord
+        // Zero scroll does not change workspace (must start != 3 to catch >= on horizontal > 0.0), and dirties chord
+        state.workspaces.current = 0;
         state.mod_chord_peak = Modifiers::ALT;
         state.mod_chord_dirty = false;
         handle_input_event(
@@ -2194,7 +2370,200 @@ mod tests {
                 time_msec: 64,
             },
         );
-        assert_eq!(state.workspaces.current, 3);
+        assert_eq!(state.workspaces.current, 0);
         assert!(state.mod_chord_dirty);
+    }
+
+    #[test]
+    fn pointer_relative_focus_drag_escape_and_multibutton() {
+        use std::os::unix::net::UnixStream;
+        use std::sync::Arc;
+        use wayland_client::protocol::{
+            wl_compositor::WlCompositor as CComp, wl_data_device::WlDataDevice as CDd,
+            wl_data_device_manager::WlDataDeviceManager as CDdm, wl_pointer::WlPointer as CPtr,
+            wl_registry, wl_seat::WlSeat as CSeat, wl_surface::WlSurface as CSurf,
+        };
+        use wayland_client::{Connection, Dispatch as CDisp, Proxy, QueueHandle};
+        use wayland_protocols::wp::relative_pointer::zv1::client::{
+            zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1 as CRelMgr,
+            zwp_relative_pointer_v1::{self as c_rp, ZwpRelativePointerV1 as CRelPtr},
+        };
+
+        #[derive(Default)]
+        struct RelCli {
+            comp: Option<CComp>,
+            seat: Option<CSeat>,
+            ddm: Option<CDdm>,
+            rel_mgr: Option<CRelMgr>,
+            rel_times: Vec<(u32, u32)>,
+        }
+
+        impl CDisp<wl_registry::WlRegistry, ()> for RelCli {
+            fn event(
+                s: &mut Self,
+                reg: &wl_registry::WlRegistry,
+                ev: wl_registry::Event,
+                _: &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = ev
+                {
+                    match interface.as_str() {
+                        "wl_compositor" => s.comp = Some(reg.bind(name, version.min(4), qh, ())),
+                        "wl_seat" => s.seat = Some(reg.bind(name, version.min(5), qh, ())),
+                        "wl_data_device_manager" => {
+                            s.ddm = Some(reg.bind(name, version.min(3), qh, ()));
+                        }
+                        "zwp_relative_pointer_manager_v1" => {
+                            s.rel_mgr = Some(reg.bind(name, 1, qh, ()));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        macro_rules! ignore {
+            ($($t:ty),* $(,)?) => {$(
+                impl CDisp<$t, ()> for RelCli {
+                    fn event(_: &mut Self, _: &$t, _: <$t as Proxy>::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {}
+                }
+            )*};
+        }
+        ignore!(CComp, CSurf, CSeat, CPtr, CDdm, CDd, CRelMgr);
+        impl CDisp<CRelPtr, ()> for RelCli {
+            fn event(
+                s: &mut Self,
+                _: &CRelPtr,
+                ev: c_rp::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let c_rp::Event::RelativeMotion {
+                    utime_hi,
+                    utime_lo,
+                    ..
+                } = ev
+                {
+                    s.rel_times.push((utime_hi, utime_lo));
+                }
+            }
+        }
+
+        let (mut display, mut state, _tmp) = make_input_state();
+        let (srv_sock, cli_sock) = UnixStream::pair().unwrap();
+        let srv_client = display
+            .handle()
+            .insert_client(srv_sock, Arc::new(crate::state::GefachClientState::default()))
+            .unwrap();
+        let conn = Connection::from_socket(cli_sock).unwrap();
+        let mut eq = conn.new_event_queue::<RelCli>();
+        let qh = eq.handle();
+        let _reg = conn.display().get_registry(&qh, ());
+        let mut cli = RelCli::default();
+
+        let pump = |display: &mut Display<GefachState>,
+                    state: &mut GefachState,
+                    conn: &Connection,
+                    eq: &mut wayland_client::EventQueue<RelCli>,
+                    cli: &mut RelCli| {
+            for _ in 0..3 {
+                let _ = conn.flush();
+                let _ = display.dispatch_clients(state);
+                let _ = display.flush_clients();
+                let _ = eq.dispatch_pending(cli);
+                if let Some(g) = eq.prepare_read() {
+                    let _ = g.read();
+                }
+                let _ = eq.dispatch_pending(cli);
+            }
+        };
+
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+        let c_surf = cli.comp.as_ref().unwrap().create_surface(&qh, ());
+        let c_ptr = cli.seat.as_ref().unwrap().get_pointer(&qh, ());
+        let c_rel = cli.rel_mgr.as_ref().unwrap().get_relative_pointer(&c_ptr, &qh, ());
+        let c_dd = cli.ddm.as_ref().unwrap().get_data_device(cli.seat.as_ref().unwrap(), &qh, ());
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+
+        let srv_surf: wayland_server::protocol::wl_surface::WlSurface = srv_client
+            .object_from_protocol_id(&display.handle(), c_surf.id().protocol_id())
+            .unwrap();
+        let tl = ToplevelHandle::default();
+        {
+            let mut inner = tl.inner.lock().unwrap();
+            inner.wl_surface = Some(srv_surf.clone());
+            inner.geometry = Some(Rectangle::from_size(Size::from((250, 180))));
+        }
+        let id = state.next_view_id;
+        state.next_view_id += 1;
+        let mut view = View::new(id, tl, 0, true);
+        view.location = Point::from((150, 150));
+        view.placed = true;
+        state.views.push(view);
+
+        // Click on client area when pointer focus is None must set pointer focus (L840)
+        assert!(state.seat.pointer.focused_surface().is_none());
+        state.cursor_pos = Point::from((250.0, 220.0));
+        handle_input_event(
+            &mut state,
+            InputEvent::PointerButton {
+                button_code: BTN_LEFT,
+                state: ButtonState::Pressed,
+                time_msec: 100,
+            },
+        );
+        assert_eq!(state.seat.pointer.focused_surface(), Some(&srv_surf));
+
+        // Relative motion converts time_msec * 1000 to microseconds (L116)
+        handle_input_event(
+            &mut state,
+            InputEvent::PointerMotion {
+                dx: 5.0,
+                dy: 3.0,
+                time_msec: 2000,
+            },
+        );
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+        assert_eq!(cli.rel_times.last().copied(), Some((0, 2_000_000)));
+
+        // Drag grab: release with buttons_down == 2 keeps drag active (L624)
+        let drag_serial = next_serial();
+        state.seat.pointer.buttons_down = 2;
+        state.seat.pointer.grab_serial = Some(drag_serial);
+        c_dd.start_drag(None, &c_surf, None, drag_serial);
+        pump(&mut display, &mut state, &conn, &mut eq, &mut cli);
+        assert!(state.data_device_state.drag_grabbing());
+
+        handle_input_event(
+            &mut state,
+            InputEvent::PointerButton {
+                button_code: BTN_LEFT,
+                state: ButtonState::Released,
+                time_msec: 2001,
+            },
+        );
+        assert!(state.data_device_state.drag_grabbing());
+
+        // Non-Escape press keeps drag active (L265 == -> !=)
+        press_key(&mut state, KEY_A, 2002);
+        release_key(&mut state, KEY_A, 2003);
+        assert!(state.data_device_state.drag_grabbing());
+
+        // Escape release does NOT cancel drag (L265 delete !)
+        state.keys_down.insert(KEY_ESC);
+        release_key(&mut state, KEY_ESC, 2004);
+        assert!(state.data_device_state.drag_grabbing());
+
+        // Escape press cancels drag
+        press_key(&mut state, KEY_ESC, 2005);
+        assert!(!state.data_device_state.drag_grabbing());
+
+        drop((c_dd, c_rel, c_ptr, c_surf, cli, qh, eq, conn, srv_surf, srv_client, state, display));
     }
 }

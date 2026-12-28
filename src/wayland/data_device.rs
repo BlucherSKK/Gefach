@@ -1752,6 +1752,7 @@ mod tests {
     #[derive(Default)]
     struct ClientLog {
         wlr_version: u32,
+        ddm_version: u32,
         globals: Vec<String>,
         compositor: Option<CCompositor>,
         seat: Option<CSeat>,
@@ -1795,9 +1796,10 @@ mod tests {
     }
 
     impl ClientLog {
-        fn new(wlr_version: u32, payload: &[u8]) -> Self {
+        fn new(wlr_version: u32, ddm_version: u32, payload: &[u8]) -> Self {
             Self {
                 wlr_version,
+                ddm_version,
                 send_payload: payload.to_vec(),
                 ..Self::default()
             }
@@ -1879,7 +1881,7 @@ mod tests {
                         state.seat = Some(reg.bind(name, version.min(5), qh, ()));
                     }
                     "wl_data_device_manager" => {
-                        state.ddm = Some(reg.bind(name, version.min(3), qh, ()));
+                        state.ddm = Some(reg.bind(name, version.min(state.ddm_version), qh, ()));
                     }
                     "zwp_primary_selection_device_manager_v1" => {
                         state.prim_mgr = Some(reg.bind(name, 1, qh, ()));
@@ -2266,6 +2268,16 @@ mod tests {
             wlr_version: u32,
             payload: &[u8],
         ) -> Self {
+            Self::connect_with_ddm(display, client_data, wlr_version, 3, payload)
+        }
+
+        fn connect_with_ddm(
+            display: &mut Display<GefachState>,
+            client_data: Arc<GefachClientState>,
+            wlr_version: u32,
+            ddm_version: u32,
+            payload: &[u8],
+        ) -> Self {
             let (server_sock, client_sock) = UnixStream::pair().unwrap();
             display.handle().insert_client(server_sock, client_data).unwrap();
             let conn = Connection::from_socket(client_sock).unwrap();
@@ -2276,7 +2288,7 @@ mod tests {
                 conn,
                 eq,
                 qh,
-                log: ClientLog::new(wlr_version, payload),
+                log: ClientLog::new(wlr_version, ddm_version, payload),
             }
         }
 
@@ -2431,10 +2443,13 @@ mod tests {
         assert!(clip.same_source(clip));
         assert!(clip.is_wl_source(&srv_src1));
 
-        // Client A receives offer & accepts + reads bytes
+        // Client A receives offer & accepts (tested separately from receive) + reads bytes
         let offer_a = ca.log.clip_selection.clone().flatten().expect("A should get clip offer");
         assert_eq!(ca.log.offer_mimes_wl(&offer_a), vec!["text/plain"]);
-        offer_a.accept(1, Some("text/plain".into()));
+        offer_a.accept(1, Some("text/accept-only".into()));
+        pump(&mut display, &mut state, &mut [&mut ca, &mut cb]);
+        assert!(ca.log.targets.contains(&Some("text/accept-only".to_string())));
+
         let (r1, w1) = make_pipe();
         offer_a.receive("text/plain".into(), w1.as_fd());
         drop(w1);
@@ -2556,12 +2571,21 @@ mod tests {
         pump(&mut display, &mut state, &mut [&mut ca, &mut cb]);
         assert_eq!(read_pipe(r2), b"prim-a");
 
-        // Replace with ps2 -> ps1 cancelled
+        // Re-setting same ps1 does NOT cancel it (PrimarySource::same_source == true)
+        let prim_sel1 = state.data_device_state.primary.clone().unwrap();
+        assert!(prim_sel1.same_source(&prim_sel1));
+        pa.set_selection(Some(&ps1), 20);
+        pump(&mut display, &mut state, &mut [&mut ca, &mut cb]);
+        assert_eq!(ca.log.cancelled_count, 0);
+
+        // Replace with ps2 -> ps1 cancelled, and same_source between distinct PrimarySource is false
         let ps2 = cb.log.prim_mgr.as_ref().unwrap().create_source(&cb.qh, ());
         ps2.offer("text/plain".into());
         pb.set_selection(Some(&ps2), 3);
         pump(&mut display, &mut state, &mut [&mut ca, &mut cb]);
         assert_eq!(ca.log.cancelled_count, 1);
+        let prim_sel2 = state.data_device_state.primary.clone().unwrap();
+        assert!(!prim_sel1.same_source(&prim_sel2));
 
         // Clear -> ps2 cancelled, B gets None
         pb.set_selection(None, 4);
@@ -2664,9 +2688,12 @@ mod tests {
         let (r2, w2) = make_pipe();
         a_prim.receive("text/wlr-prim".into(), w2.as_fd());
         drop(w2);
-        // ext receives both
+        // ext receives both & transfers bytes via ExtDataControlOfferV1::Receive
         let e_clip = ext_c.log.ext_selection.clone().flatten().expect("ext clip");
         assert_eq!(ext_c.log.offer_mimes_ext(&e_clip), vec!["text/wlr-clip"]);
+        let (re, we) = make_pipe();
+        e_clip.receive("text/wlr-clip".into(), we.as_fd());
+        drop(we);
         let e_prim = ext_c.log.ext_primary.clone().flatten().expect("ext prim");
         assert_eq!(ext_c.log.offer_mimes_ext(&e_prim), vec!["text/wlr-prim"]);
         // wlr_v2 receives both, wlr_v1 receives clipboard ONLY
@@ -2677,6 +2704,16 @@ mod tests {
         pump(&mut display, &mut state, &mut [&mut reg_a, &mut wlr_v2, &mut wlr_v1, &mut ext_c]);
         assert_eq!(read_pipe(r1), b"wlr-v2");
         assert_eq!(read_pipe(r2), b"wlr-v2");
+        assert_eq!(read_pipe(re), b"wlr-v2");
+
+        // WlrSource::same_source: same source does not cancel; distinct sources compare false
+        let wlr_clip_sel = state.data_device_state.clipboard.clone().unwrap();
+        let wlr_prim_sel = state.data_device_state.primary.clone().unwrap();
+        assert!(wlr_clip_sel.same_source(&wlr_clip_sel));
+        assert!(!wlr_clip_sel.same_source(&wlr_prim_sel));
+        wlr2_dev.set_selection(Some(&wlr_clip));
+        pump(&mut display, &mut state, &mut [&mut reg_a, &mut wlr_v2, &mut wlr_v1, &mut ext_c]);
+        assert_eq!(wlr_v2.log.cancelled_count, 0);
 
         // Late-binding wlr v2 & ext v1 devices immediately receive existing selections
         let mut wlr_late =
@@ -2710,6 +2747,7 @@ mod tests {
         pump(&mut display, &mut state, &mut [&mut reg_a, &mut wlr_v2, &mut wlr_v1, &mut ext_c]);
         assert_eq!(wlr_v2.log.cancelled_count, 2);
         let a_clip2 = reg_a.log.clip_selection.clone().flatten().unwrap();
+        assert_eq!(reg_a.log.offer_mimes_wl(&a_clip2), vec!["text/ext-clip"]);
         let (r3, w3) = make_pipe();
         a_clip2.receive("text/ext-clip".into(), w3.as_fd());
         drop(w3);
@@ -2721,6 +2759,51 @@ mod tests {
         pump(&mut display, &mut state, &mut [&mut reg_a, &mut wlr_v2, &mut wlr_v1, &mut ext_c]);
         assert_eq!(read_pipe(r3), b"ext-c");
         assert_eq!(read_pipe(r4), b"ext-c");
+
+        // ExtSource::same_source & ExtSource::cancel
+        let ext_clip_sel = state.data_device_state.clipboard.clone().unwrap();
+        let ext_prim_sel = state.data_device_state.primary.clone().unwrap();
+        assert!(ext_clip_sel.same_source(&ext_clip_sel));
+        assert!(!ext_clip_sel.same_source(&ext_prim_sel));
+        ext_dev.set_selection(Some(&ext_clip));
+        pump(&mut display, &mut state, &mut [&mut reg_a, &mut wlr_v2, &mut wlr_v1, &mut ext_c]);
+        assert_eq!(ext_c.log.cancelled_count, 0);
+        ext_dev.set_selection(None);
+        pump(&mut display, &mut state, &mut [&mut reg_a, &mut wlr_v2, &mut wlr_v1, &mut ext_c]);
+        assert_eq!(ext_c.log.cancelled_count, 1);
+
+        // Short-lived client disconnect: retain_alive prunes dead resources from all 4 device lists
+        let mut c_dead =
+            TestClient::connect(&mut display, Arc::new(GefachClientState::default()), 2, b"");
+        pump(&mut display, &mut state, &mut [&mut c_dead]);
+        let dead_wl = c_dead.log.ddm.as_ref().unwrap().get_data_device(
+            c_dead.log.seat.as_ref().unwrap(),
+            &c_dead.qh,
+            (),
+        );
+        let dead_prim = c_dead.log.prim_mgr.as_ref().unwrap().get_device(
+            c_dead.log.seat.as_ref().unwrap(),
+            &c_dead.qh,
+            (),
+        );
+        let dead_wlr = c_dead.log.wlr_mgr.as_ref().unwrap().get_data_device(
+            c_dead.log.seat.as_ref().unwrap(),
+            &c_dead.qh,
+            (),
+        );
+        let dead_ext = c_dead.log.ext_mgr.as_ref().unwrap().get_data_device(
+            c_dead.log.seat.as_ref().unwrap(),
+            &c_dead.qh,
+            (),
+        );
+        pump(&mut display, &mut state, &mut [&mut c_dead]);
+        drop((dead_wl, dead_prim, dead_wlr, dead_ext, c_dead));
+        let _ = display.dispatch_clients(&mut state);
+        state.data_device_state.on_keyboard_focus(&display.handle(), None, true);
+        assert!(state.data_device_state.data_devices.iter().all(Resource::is_alive));
+        assert!(state.data_device_state.primary_devices.iter().all(Resource::is_alive));
+        assert!(state.data_device_state.wlr_devices.iter().all(Resource::is_alive));
+        assert!(state.data_device_state.ext_devices.iter().all(Resource::is_alive));
 
         drop((
             sa,
@@ -2835,6 +2918,20 @@ mod tests {
         assert_eq!(cb.log.dnd_leaves, 0);
         assert_eq!(cb.log.dnd_motions, vec![(30.0, 40.0)]);
 
+        // refresh_action before dest_actions_set is a no-op (L479:43)
+        let pre_dest_acts = ca.log.source_actions_ev.len();
+        state.data_device_state.refresh_action(true, false);
+        pump(&mut display, &mut state, &mut [&mut ca, &mut cb]);
+        assert_eq!(ca.log.source_actions_ev.len(), pre_dest_acts);
+
+        // dest_actions &= DND_MASK (not |=): Copy only with Shift must stay Copy, not Move (L643)
+        dnd_offer.accept(enter_serial, Some("text/uri-list".into()));
+        dnd_offer.set_actions(CDndAction::Copy, CDndAction::Copy);
+        pump(&mut display, &mut state, &mut [&mut ca, &mut cb]);
+        state.data_device_state.refresh_action(false, true);
+        pump(&mut display, &mut state, &mut [&mut ca, &mut cb]);
+        assert_eq!(ca.log.source_actions_ev.last().copied(), Some(DND_COPY));
+
         // Accept + set_actions(preferred=Move)
         dnd_offer.accept(enter_serial, Some("text/uri-list".into()));
         dnd_offer.set_actions(CDndAction::Copy | CDndAction::Move, CDndAction::Move);
@@ -2842,6 +2939,11 @@ mod tests {
         assert!(ca.log.targets.contains(&Some("text/uri-list".to_string())));
         assert_eq!(ca.log.source_actions_ev.last().copied(), Some(DND_MOVE));
         assert_eq!(cb.log.offer_actions.last().copied(), Some(DND_MOVE));
+
+        // Unrelated source calling set_actions during active drag must not alter drag action (L1074)
+        src_ign.set_actions(CDndAction::Copy);
+        pump(&mut display, &mut state, &mut [&mut ca, &mut cb]);
+        assert_eq!(ca.log.source_actions_ev.last().copied(), Some(DND_MOVE));
 
         // refresh_action with Ctrl forces Copy; repeated call is deduplicated
         let src_act_cnt = ca.log.source_actions_ev.len();
@@ -2885,6 +2987,11 @@ mod tests {
         state.data_device_state.end_drag_grab(&display.handle(), false, false);
         pump(&mut display, &mut state, &mut [&mut ca, &mut cb]);
         assert_eq!(ca.log.dnd_finished, 1);
+
+        // Stale drag offer from drag 1 must be ignored during drag 2 (L609)
+        dnd_offer.accept(1, Some("stale/mime".into()));
+        pump(&mut display, &mut state, &mut [&mut ca, &mut cb]);
+        assert!(!ca.log.targets.contains(&Some("stale/mime".to_string())));
 
         let src_next = ca.log.ddm.as_ref().unwrap().create_data_source(&ca.qh, ());
         let serial_next = next_serial();
@@ -2987,7 +3094,7 @@ mod tests {
         let b_enters_before = cb.log.dnd_enters.len();
         state.data_device_state.drag_motion(
             &display.handle(),
-            Some((srv_sb, Point::from((5.0, 5.0)))),
+            Some((srv_sb.clone(), Point::from((5.0, 5.0)))),
             80,
             false,
             false,
@@ -3005,6 +3112,102 @@ mod tests {
         assert!(ca.log.dnd_enters[0].3.is_none());
         state.data_device_state.cancel_drag(&display.handle());
 
+        // 8b. end_drag_grab action-negotiation matrix (L395)
+        // (a) source_actions == 0, dest_actions_set == false -> fallback Copy drop
+        let s_a = ca.log.ddm.as_ref().unwrap().create_data_source(&ca.qh, ());
+        s_a.offer("text/plain".into());
+        let ser_a = next_serial();
+        state.seat.pointer.grab_serial = Some(ser_a);
+        da.start_drag(Some(&s_a), &sa, None, ser_a);
+        pump(&mut display, &mut state, &mut [&mut ca, &mut cb]);
+        state.data_device_state.drag_motion(
+            &display.handle(),
+            Some((srv_sb.clone(), Point::from((5.0, 5.0)))),
+            82,
+            false,
+            false,
+        );
+        pump(&mut display, &mut state, &mut [&mut ca, &mut cb]);
+        let drops_b = cb.log.dnd_drops;
+        state.data_device_state.end_drag_grab(&display.handle(), false, false);
+        pump(&mut display, &mut state, &mut [&mut ca, &mut cb]);
+        assert_eq!(cb.log.dnd_drops, drops_b + 1);
+        state.data_device_state.drag = None;
+
+        // (b) source_actions == 0, dest_actions_set == true -> cancel (no drop)
+        let s_b = ca.log.ddm.as_ref().unwrap().create_data_source(&ca.qh, ());
+        s_b.offer("text/plain".into());
+        let ser_b = next_serial();
+        state.seat.pointer.grab_serial = Some(ser_b);
+        da.start_drag(Some(&s_b), &sa, None, ser_b);
+        pump(&mut display, &mut state, &mut [&mut ca, &mut cb]);
+        state.data_device_state.drag_motion(
+            &display.handle(),
+            Some((srv_sb.clone(), Point::from((5.0, 5.0)))),
+            83,
+            false,
+            false,
+        );
+        pump(&mut display, &mut state, &mut [&mut ca, &mut cb]);
+        let off_b = cb.log.dnd_enters.last().unwrap().3.clone().unwrap();
+        off_b.set_actions(CDndAction::Copy, CDndAction::Copy);
+        pump(&mut display, &mut state, &mut [&mut ca, &mut cb]);
+        let drops_b = cb.log.dnd_drops;
+        let cancel_b = ca.log.cancelled_count;
+        state.data_device_state.end_drag_grab(&display.handle(), false, false);
+        pump(&mut display, &mut state, &mut [&mut ca, &mut cb]);
+        assert_eq!(cb.log.dnd_drops, drops_b);
+        assert_eq!(ca.log.cancelled_count, cancel_b + 1);
+
+        // (c) source_actions == Copy, dest_actions == Move (disjoint) -> cancel (no drop)
+        let s_c = ca.log.ddm.as_ref().unwrap().create_data_source(&ca.qh, ());
+        s_c.offer("text/plain".into());
+        s_c.set_actions(CDndAction::Copy);
+        let ser_c = next_serial();
+        state.seat.pointer.grab_serial = Some(ser_c);
+        da.start_drag(Some(&s_c), &sa, None, ser_c);
+        pump(&mut display, &mut state, &mut [&mut ca, &mut cb]);
+        state.data_device_state.drag_motion(
+            &display.handle(),
+            Some((srv_sb.clone(), Point::from((5.0, 5.0)))),
+            84,
+            false,
+            false,
+        );
+        pump(&mut display, &mut state, &mut [&mut ca, &mut cb]);
+        let off_c = cb.log.dnd_enters.last().unwrap().3.clone().unwrap();
+        off_c.set_actions(CDndAction::Move, CDndAction::Move);
+        pump(&mut display, &mut state, &mut [&mut ca, &mut cb]);
+        let drops_b = cb.log.dnd_drops;
+        let cancel_b = ca.log.cancelled_count;
+        state.data_device_state.end_drag_grab(&display.handle(), false, false);
+        pump(&mut display, &mut state, &mut [&mut ca, &mut cb]);
+        assert_eq!(cb.log.dnd_drops, drops_b);
+        assert_eq!(ca.log.cancelled_count, cancel_b + 1);
+
+        // (d) source_actions == Move, dest_actions_set == false -> Drop with Move
+        let s_d = ca.log.ddm.as_ref().unwrap().create_data_source(&ca.qh, ());
+        s_d.offer("text/plain".into());
+        s_d.set_actions(CDndAction::Move);
+        let ser_d = next_serial();
+        state.seat.pointer.grab_serial = Some(ser_d);
+        da.start_drag(Some(&s_d), &sa, None, ser_d);
+        pump(&mut display, &mut state, &mut [&mut ca, &mut cb]);
+        state.data_device_state.drag_motion(
+            &display.handle(),
+            Some((srv_sb, Point::from((5.0, 5.0)))),
+            85,
+            false,
+            false,
+        );
+        pump(&mut display, &mut state, &mut [&mut ca, &mut cb]);
+        let drops_b = cb.log.dnd_drops;
+        state.data_device_state.end_drag_grab(&display.handle(), false, false);
+        pump(&mut display, &mut state, &mut [&mut ca, &mut cb]);
+        assert_eq!(cb.log.dnd_drops, drops_b + 1);
+        assert_eq!(ca.log.source_actions_ev.last().copied(), Some(DND_MOVE));
+        state.data_device_state.drag = None;
+
         // 9. Drag icon surface with XdgToplevel role posts Error::Role
         if let Some(d) = SurfaceData::of(&srv_bad_icon) {
             d.inner.lock().unwrap().role = SurfaceRole::XdgToplevel;
@@ -3017,8 +3220,122 @@ mod tests {
 
         drop((
             sa, icon, bad_icon, sb, da, db, src_ign, src1, dnd_offer, src_old, src_next, src_rej,
-            off_rej, src_dst, src_kill,
+            off_rej, src_dst, src_kill, s_a, s_b, off_b, s_c, off_c, s_d,
         ));
+        drop((ca, cb));
+        let _ = display.dispatch_clients(&mut state);
+    }
+
+    #[test]
+    fn dnd_v2_skips_v3_only_events() {
+        let (mut display, mut state, _tmp) = make_state();
+        let mut ca = TestClient::connect_with_ddm(
+            &mut display,
+            Arc::new(GefachClientState::default()),
+            2,
+            2,
+            b"v2",
+        );
+        let mut cb = TestClient::connect_with_ddm(
+            &mut display,
+            Arc::new(GefachClientState::default()),
+            2,
+            2,
+            b"",
+        );
+        pump(&mut display, &mut state, &mut [&mut ca, &mut cb]);
+
+        let sa = ca.log.compositor.as_ref().unwrap().create_surface(&ca.qh, ());
+        let sb = cb.log.compositor.as_ref().unwrap().create_surface(&cb.qh, ());
+        let da =
+            ca.log.ddm.as_ref().unwrap().get_data_device(ca.log.seat.as_ref().unwrap(), &ca.qh, ());
+        let db =
+            cb.log.ddm.as_ref().unwrap().get_data_device(cb.log.seat.as_ref().unwrap(), &cb.qh, ());
+        pump(&mut display, &mut state, &mut [&mut ca, &mut cb]);
+
+        let client_b_srv = state.data_device_state.data_devices[1].client().unwrap();
+        let srv_sb: WlSurface =
+            client_b_srv.object_from_protocol_id(&display.handle(), sb.id().protocol_id()).unwrap();
+
+        // Drag 1: drop + finish on v2 -> no dnd_drop_performed, action, or dnd_finished
+        let s1 = ca.log.ddm.as_ref().unwrap().create_data_source(&ca.qh, ());
+        s1.offer("text/plain".into());
+        let ser1 = next_serial();
+        state.seat.pointer.buttons_down = 1;
+        state.seat.pointer.grab_serial = Some(ser1);
+        da.start_drag(Some(&s1), &sa, None, ser1);
+        pump(&mut display, &mut state, &mut [&mut ca, &mut cb]);
+        state.data_device_state.drag_motion(
+            &display.handle(),
+            Some((srv_sb.clone(), Point::from((1.0, 2.0)))),
+            1,
+            false,
+            false,
+        );
+        pump(&mut display, &mut state, &mut [&mut ca, &mut cb]);
+        let off1 = cb.log.dnd_enters.last().unwrap().3.clone().unwrap();
+        let srv_off1: WlDataOffer = client_b_srv
+            .object_from_protocol_id(&display.handle(), off1.id().protocol_id())
+            .unwrap();
+        state.data_device_state.end_drag_grab(&display.handle(), false, false);
+        pump(&mut display, &mut state, &mut [&mut ca, &mut cb]);
+        assert_eq!(cb.log.dnd_drops, 1);
+        assert_eq!(ca.log.dnd_drop_performed, 0);
+        assert!(ca.log.source_actions_ev.is_empty());
+        assert!(cb.log.offer_actions.is_empty());
+        assert!(state.data_device_state.on_drag_finish(&srv_off1));
+        pump(&mut display, &mut state, &mut [&mut ca, &mut cb]);
+        assert_eq!(ca.log.dnd_finished, 0);
+
+        // Drag 2 dropped, then Drag 3 started while dropped -> no dnd_finished on v2
+        let s2 = ca.log.ddm.as_ref().unwrap().create_data_source(&ca.qh, ());
+        let ser2 = next_serial();
+        state.seat.pointer.grab_serial = Some(ser2);
+        da.start_drag(Some(&s2), &sa, None, ser2);
+        pump(&mut display, &mut state, &mut [&mut ca, &mut cb]);
+        state.data_device_state.drag_motion(
+            &display.handle(),
+            Some((srv_sb.clone(), Point::from((1.0, 2.0)))),
+            2,
+            false,
+            false,
+        );
+        state.data_device_state.end_drag_grab(&display.handle(), false, false);
+        let s3 = ca.log.ddm.as_ref().unwrap().create_data_source(&ca.qh, ());
+        let ser3 = next_serial();
+        state.seat.pointer.grab_serial = Some(ser3);
+        da.start_drag(Some(&s3), &sa, None, ser3);
+        pump(&mut display, &mut state, &mut [&mut ca, &mut cb]);
+        assert_eq!(ca.log.dnd_finished, 0);
+
+        // Cancel drag 3 mid-grab -> no cancelled on v2
+        state.data_device_state.cancel_drag(&display.handle());
+        pump(&mut display, &mut state, &mut [&mut ca, &mut cb]);
+        assert_eq!(ca.log.cancelled_count, 0);
+
+        // Drag 4 dropped then offer destroyed -> no cancelled on v2
+        let s4 = ca.log.ddm.as_ref().unwrap().create_data_source(&ca.qh, ());
+        s4.offer("text/plain".into());
+        let ser4 = next_serial();
+        state.seat.pointer.grab_serial = Some(ser4);
+        da.start_drag(Some(&s4), &sa, None, ser4);
+        pump(&mut display, &mut state, &mut [&mut ca, &mut cb]);
+        state.data_device_state.drag_motion(
+            &display.handle(),
+            Some((srv_sb, Point::from((1.0, 2.0)))),
+            3,
+            false,
+            false,
+        );
+        pump(&mut display, &mut state, &mut [&mut ca, &mut cb]);
+        let off4 = cb.log.dnd_enters.last().unwrap().3.clone().unwrap();
+        state.data_device_state.end_drag_grab(&display.handle(), false, false);
+        pump(&mut display, &mut state, &mut [&mut ca, &mut cb]);
+        off4.destroy();
+        pump(&mut display, &mut state, &mut [&mut ca, &mut cb]);
+        assert_eq!(ca.log.cancelled_count, 0);
+
+        drop((sa, sb, da, db, s1, off1, s2, s3, s4));
         drop((ca, cb));
         let _ = display.dispatch_clients(&mut state);
     }
