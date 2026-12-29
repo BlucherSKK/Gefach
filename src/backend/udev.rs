@@ -54,7 +54,7 @@ use crate::render::egl::{EGLSurface, EglDevice};
 use crate::render::gles::GlesRenderer;
 use crate::render::{RenderItem, backdrop_color, collect_output_render_items};
 use crate::state::GefachState;
-use crate::types::{Color32F, Logical, Point, Subpixel, Transform};
+use crate::types::{Color32F, Logical, Point, Rectangle, Subpixel, Transform};
 use crate::wayland::compositor::{SurfaceData, send_surface_frame_callbacks};
 use crate::wayland::dmabuf::{DmabufData, DmabufState};
 use crate::wayland::shm::BufferData;
@@ -144,6 +144,13 @@ struct CrtcSurface {
     vblank_since: Option<Instant>,
     needs_modeset: bool,
     next_frame_due: Instant,
+    /// Connector property `VRR_ENABLED`, when the driver exposes it.
+    vrr_prop: Option<drm::control::property::Handle>,
+    /// Last value successfully written, or the value read at modeset.
+    vrr_on: bool,
+    /// This session has turned adaptive sync on. A leftover property that we
+    /// only switch off at startup does not send a notification.
+    vrr_session_on: bool,
 }
 
 fn page_flip_deadline(started: Instant, interval: Duration) -> Instant {
@@ -651,6 +658,13 @@ fn open_gpu(
             primary
         );
 
+        let (vrr_prop, vrr_on) = connector_vrr_enabled(&card, st.conn_h)
+            .map(|(prop, on)| (Some(prop), on))
+            .unwrap_or((None, false));
+        if vrr_prop.is_some() {
+            debug!("Output {} has VRR_ENABLED={}", st.name, u8::from(vrr_on));
+        }
+
         surfaces.insert(
             st.crtc_h,
             CrtcSurface {
@@ -672,6 +686,9 @@ fn open_gpu(
                 vblank_since: None,
                 needs_modeset: true,
                 next_frame_due: Instant::now(),
+                vrr_prop,
+                vrr_on,
+                vrr_session_on: false,
             },
         );
     }
@@ -844,10 +861,107 @@ fn prepare_secondary_gpu_dmabufs(
     true
 }
 
+fn connector_vrr_enabled(
+    card: &Card,
+    conn: connector::Handle,
+) -> Option<(drm::control::property::Handle, bool)> {
+    let props = card.get_properties(conn).ok()?;
+    let (ids, vals) = props.as_props_and_values();
+    for (&id, &val) in ids.iter().zip(vals.iter()) {
+        let Ok(info) = card.get_property(id) else {
+            continue;
+        };
+        if info.name().to_bytes() == b"VRR_ENABLED" && info.mutable() {
+            return Some((info.handle(), val != 0));
+        }
+    }
+    None
+}
+
+/// `yes` applies only while a visible fullscreen window covers this output.
+pub fn output_wants_adaptive_sync(state: &GefachState, output_name: &str) -> bool {
+    if !state.rc.adaptive_sync {
+        return false;
+    }
+    let Some(out) = state.outputs.iter().find(|o| o.name == output_name) else {
+        return false;
+    };
+    let geo = out.logical_geometry();
+    let ws = state.workspaces.current;
+    state.views.iter().any(|view| {
+        fullscreen_covers_output(
+            geo,
+            view.client_geometry(),
+            view.fullscreen,
+            view.is_visible_on_workspace(ws) && !view.shaded,
+        )
+    })
+}
+
+pub(crate) fn fullscreen_covers_output(
+    output: Rectangle<i32, Logical>,
+    window: Rectangle<i32, Logical>,
+    fullscreen: bool,
+    visible: bool,
+) -> bool {
+    if !fullscreen || !visible {
+        return false;
+    }
+    window.loc.x <= output.loc.x
+        && window.loc.y <= output.loc.y
+        && window.loc.x.saturating_add(window.size.w) >= output.loc.x.saturating_add(output.size.w)
+        && window.loc.y.saturating_add(window.size.h) >= output.loc.y.saturating_add(output.size.h)
+}
+
+fn sync_output_adaptive_sync(data: &mut UdevData, gpu_idx: usize, crtc_h: crtc::Handle) {
+    let (name, current, prop, session_on, connector) = {
+        let Some(gpu) = data.gpus.get(gpu_idx) else {
+            return;
+        };
+        let Some(surf) = gpu.surfaces.get(&crtc_h) else {
+            return;
+        };
+        let Some(prop) = surf.vrr_prop else {
+            return;
+        };
+        (surf.output_name.clone(), surf.vrr_on, prop, surf.vrr_session_on, surf.connector)
+    };
+    let want = output_wants_adaptive_sync(&data.state, &name);
+    if current == want {
+        return;
+    }
+    let notify = data.state.rc.adaptive_sync_notify && (want || session_on);
+    let Some(gpu) = data.gpus.get_mut(gpu_idx) else {
+        return;
+    };
+    match gpu.card.set_property(connector, prop, u64::from(want)) {
+        Ok(()) => {
+            if let Some(surf) = gpu.surfaces.get_mut(&crtc_h) {
+                surf.vrr_on = want;
+                if want {
+                    surf.vrr_session_on = true;
+                }
+            }
+            if notify {
+                let summary = if want {
+                    format!("Adaptive sync on {name}")
+                } else {
+                    format!("Adaptive sync off {name}")
+                };
+                crate::config::session::notify_session(&summary);
+            }
+        }
+        Err(err) => {
+            debug!("adaptive sync {want} failed on {name}: {err}");
+        }
+    }
+}
+
 fn render_output_surface(data: &mut UdevData, gpu_idx: usize, crtc_h: crtc::Handle) {
     if !data.active {
         return;
     }
+    sync_output_adaptive_sync(data, gpu_idx, crtc_h);
     let now = Instant::now();
     let (out_idx, out_name, egl_surface, width, height, transform) = {
         let Some(gpu) = data.gpus.get_mut(gpu_idx) else {
@@ -1874,6 +1988,89 @@ mod tests {
                 PathBuf::from("/dev/dri/card10"),
             ]
         );
+    }
+
+    #[test]
+    fn fullscreen_cover_is_only_the_output_the_window_fills() {
+        use crate::types::Size;
+        let left = Rectangle::new(Point::new(0, 0), Size::new(1920, 1080));
+        let right = Rectangle::new(Point::new(1920, 0), Size::new(1920, 1080));
+        let filled = Rectangle::new(Point::new(0, 0), Size::new(1920, 1080));
+        let small = Rectangle::new(Point::new(0, 0), Size::new(800, 600));
+        assert!(fullscreen_covers_output(left, filled, true, true));
+        assert!(!fullscreen_covers_output(right, filled, true, true));
+        assert!(!fullscreen_covers_output(left, small, true, true));
+        assert!(!fullscreen_covers_output(left, filled, false, true));
+        assert!(!fullscreen_covers_output(left, filled, true, false));
+    }
+
+    #[test]
+    fn adaptive_sync_follows_yes_and_the_covered_output_only() {
+        use crate::output::{OutputModeInfo, OutputState};
+        use crate::types::{Size, Subpixel};
+        use crate::wayland::xdg_shell::ToplevelHandle;
+        use wayland_server::Display;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let display: Display<GefachState> = Display::new().unwrap();
+        let mut state = GefachState::new(
+            display.handle(),
+            "vrr".into(),
+            None,
+            Some(tmp.path().to_path_buf()),
+            false,
+        );
+        let mode = OutputModeInfo {
+            width: 800,
+            height: 600,
+            refresh_mhz: 144_000,
+            preferred: true,
+        };
+        for (name, x) in [("DP-1", 0), ("DP-2", 800)] {
+            state.outputs.push(OutputState::new(
+                &display.handle(),
+                name.into(),
+                name.into(),
+                (300, 200),
+                Subpixel::Unknown,
+                vec![mode],
+                mode,
+                Point::new(x, 0),
+                Transform::Normal,
+                1.0,
+                state.outputs.is_empty(),
+            ));
+        }
+        let tl = ToplevelHandle::default();
+        tl.inner.lock().unwrap().geometry =
+            Some(Rectangle::new(Point::new(0, 0), Size::new(800, 600)));
+        let id = state.register_new_view(tl, false);
+        let idx = state.view_index_by_id(id).unwrap();
+        state.views[idx].location = Point::new(0, 0);
+        state.views[idx].fullscreen = true;
+
+        state.rc.adaptive_sync = false;
+        assert!(!output_wants_adaptive_sync(&state, "DP-1"));
+        assert!(!output_wants_adaptive_sync(&state, "DP-2"));
+
+        state.rc.adaptive_sync = true;
+        assert!(output_wants_adaptive_sync(&state, "DP-1"));
+        assert!(!output_wants_adaptive_sync(&state, "DP-2"));
+
+        state.views[idx].shaded = true;
+        assert!(!output_wants_adaptive_sync(&state, "DP-1"));
+        state.views[idx].shaded = false;
+        state.views[idx].minimized = true;
+        assert!(!output_wants_adaptive_sync(&state, "DP-1"));
+        state.views[idx].minimized = false;
+
+        state.views[idx].workspace = 1;
+        assert!(!output_wants_adaptive_sync(&state, "DP-1"));
+        state.views[idx].workspace = 0;
+
+        state.views[idx].location = Point::new(800, 0);
+        assert!(!output_wants_adaptive_sync(&state, "DP-1"));
+        assert!(output_wants_adaptive_sync(&state, "DP-2"));
     }
 
     #[test]

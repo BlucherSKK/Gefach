@@ -152,7 +152,7 @@ Options: `--user-only`, `--force-config`, `--no-wizard`.
 | --- | --- | --- |
 | `decoration` | `server` | `server` draws the titlebar and tells the client to use server decorations. `client` leaves decorations to the client. `no`, `none`, `false`, `off`, or `0` draws no titlebar and still tells the client to use server decorations, so GTK and Firefox do not paint their own. |
 | `gap` | `0` | Pixels kept between a newly placed or snapped window and the usable area. |
-| `adaptiveSync` | `no` | `yes` or `fullscreen`. **Not applied.** |
+| `adaptiveSync` | `no` | `value="yes"` (or the element text `yes`, `true`, `on`, or `1`) sets the connector property `VRR_ENABLED` on an output only while a visible, unshaded fullscreen window covers that output. Other outputs stay off. `notify="yes"` posts a session notification when that output turns adaptive sync on or off. `notify` defaults to `no`. `<adaptiveSync>yes</adaptiveSync>` is `<adaptiveSync value="yes"/>`. Any other value leaves adaptive sync off. A connector without `VRR_ENABLED` is unchanged. |
 | `allowTearing` | `no` | `yes` and `fullscreen` allow an async page flip when the client asks for tearing. `fullscreenforced` also allows it for any fullscreen window on that output. Anything else is `no`. |
 | `autoEnableOutputs` | `yes` | **Not applied.** Connected outputs are enabled unless an `<output enable="no">` says otherwise. |
 | `reuseOutputMode` | `no` | **Not applied.** |

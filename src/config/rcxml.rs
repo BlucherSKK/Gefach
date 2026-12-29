@@ -27,14 +27,6 @@ use crate::config::mousebind::{MouseAction, MouseBind, MouseContext, default_mou
 use crate::config::window_rules::WindowRule;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum AdaptiveSyncMode {
-    #[default]
-    Disabled,
-    Enabled,
-    Fullscreen,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TearingMode {
     #[default]
     Disabled,
@@ -401,7 +393,10 @@ pub struct RcXml {
     pub decoration: DecorationMode,
     pub hide_maximized_titlebar: bool,
     pub gap: i32,
-    pub adaptive_sync: AdaptiveSyncMode,
+    /// `<adaptiveSync value="yes">`. Off unless the value is a boolean yes.
+    pub adaptive_sync: bool,
+    /// `<adaptiveSync notify="yes">`. Default `no`: no D-Bus notice when VRR changes.
+    pub adaptive_sync_notify: bool,
     pub allow_tearing: TearingMode,
     pub auto_enable_outputs: bool,
     pub reuse_output_mode: bool,
@@ -512,7 +507,8 @@ impl Default for RcXml {
             decoration: DecorationMode::Server,
             hide_maximized_titlebar: false,
             gap: 0,
-            adaptive_sync: AdaptiveSyncMode::Disabled,
+            adaptive_sync: false,
+            adaptive_sync_notify: false,
             allow_tearing: TearingMode::Disabled,
             auto_enable_outputs: true,
             reuse_output_mode: false,
@@ -673,11 +669,11 @@ impl RcXml {
                     }
                 }
                 "adaptiveSync" => {
-                    self.adaptive_sync = match text.to_ascii_lowercase().as_str() {
-                        "yes" | "true" | "on" | "1" => AdaptiveSyncMode::Enabled,
-                        "fullscreen" => AdaptiveSyncMode::Fullscreen,
-                        _ => AdaptiveSyncMode::Disabled,
-                    };
+                    // `value` wins over element text. Text `yes` is `<adaptiveSync value="yes"/>`.
+                    let raw = c.attribute("value").unwrap_or(text);
+                    self.adaptive_sync = parse_bool(raw, false);
+                    self.adaptive_sync_notify =
+                        c.attribute("notify").is_some_and(|notify| parse_bool(notify, false));
                 }
                 "allowTearing" => {
                     self.allow_tearing = match text.to_ascii_lowercase().as_str() {
@@ -1532,6 +1528,56 @@ mod tests {
         let mut rc = RcXml::default();
         rc.merge_xml(xml).expect("xml");
         rc
+    }
+
+    #[test]
+    fn adaptive_sync_value_yes_and_notify_default_no() {
+        let rc = RcXml::default();
+        assert!(!rc.adaptive_sync);
+        assert!(!rc.adaptive_sync_notify);
+
+        let text = merge(
+            r#"<openbox_config><core><adaptiveSync>yes</adaptiveSync></core></openbox_config>"#,
+        );
+        assert!(text.adaptive_sync);
+        assert!(!text.adaptive_sync_notify);
+
+        let value =
+            merge(r#"<openbox_config><core><adaptiveSync value="yes"/></core></openbox_config>"#);
+        assert!(value.adaptive_sync);
+        assert!(!value.adaptive_sync_notify);
+        assert_eq!(text.adaptive_sync, value.adaptive_sync);
+        assert_eq!(text.adaptive_sync_notify, value.adaptive_sync_notify);
+
+        let both = merge(
+            r#"<openbox_config><core><adaptiveSync value="yes" notify="yes"/></core></openbox_config>"#,
+        );
+        assert!(both.adaptive_sync);
+        assert!(both.adaptive_sync_notify);
+
+        let notify_only = merge(
+            r#"<openbox_config><core><adaptiveSync notify="yes">yes</adaptiveSync></core></openbox_config>"#,
+        );
+        assert!(notify_only.adaptive_sync);
+        assert!(notify_only.adaptive_sync_notify);
+
+        let off = merge(
+            r#"<openbox_config><core><adaptiveSync value="no" notify="yes">yes</adaptiveSync></core></openbox_config>"#,
+        );
+        assert!(!off.adaptive_sync, "the value attribute wins over element text");
+        assert!(off.adaptive_sync_notify);
+
+        let word = merge(
+            r#"<openbox_config><core><adaptiveSync>fullscreen</adaptiveSync></core></openbox_config>"#,
+        );
+        assert!(!word.adaptive_sync);
+        assert!(!word.adaptive_sync_notify);
+
+        let noisy = merge(
+            r#"<openbox_config><core><adaptiveSync value="YES" notify="NO"/></core></openbox_config>"#,
+        );
+        assert!(noisy.adaptive_sync);
+        assert!(!noisy.adaptive_sync_notify);
     }
 
     #[test]

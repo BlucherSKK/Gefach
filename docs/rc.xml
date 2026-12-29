@@ -6,6 +6,9 @@
     <primarySelection>yes</primarySelection>
     <!-- yes: while a window is dragged with the pointer, paint only its frame -->
     <disableFloatingRender>no</disableFloatingRender>
+    <!-- value="yes" enables adaptive sync only on an output a fullscreen window covers.
+         notify="yes" posts a D-Bus notification when that output turns it on or off. -->
+    <adaptiveSync value="no" notify="no"/>
   </core>
 
   <environment>

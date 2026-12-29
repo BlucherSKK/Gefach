@@ -1,14 +1,14 @@
-# Gefach 1.0.5
+# Gefach 1.0.6
 
-1.0.5 can paint only the frame of a window while it is dragged, and the README now lists every block of `rc.xml`. An `rc.xml` from 1.0.0 through 1.0.4 still loads. A compositor that is already running does not pick this up until it is replaced.
+1.0.6 turns adaptive sync on for the monitor a fullscreen window covers, when `rc.xml` asks for it. An `rc.xml` from 1.0.0 through 1.0.5 still loads. A compositor that is already running does not pick this up until it is replaced.
 
-## Dragging
+## Adaptive sync
 
-`<core><disableFloatingRender>` defaults to `no`, and a drag paints the window as before. `yes` omits the client buffer of the window moved with the pointer. That includes a window attached through `xdg_toplevel_drag`. The server-side titlebar and border stay. A window without server-side decorations gets a hollow outline in the border color. Resizing still paints the contents. A fullscreen window whose buffer is hidden no longer covers the background, so what is behind it stays visible for the drag.
+`<core><adaptiveSync>` defaults to off. `value="yes"`, or the element text `yes` (also `true`, `on`, or `1`), sets the DRM connector property `VRR_ENABLED` on an output only while a visible, unshaded fullscreen window covers that output. The other outputs stay off. Leaving fullscreen, shading the window, minimizing it, or switching to another workspace turns adaptive sync off on that output.
 
-## Documentation
+`notify` defaults to `no`. `notify="yes"` posts a session notification, on the same bus mako reads, when that output turns adaptive sync on or off. The text is `Adaptive sync on DP-1` or `Adaptive sync off DP-1`, with the output's own name.
 
-`README.md`, `README.ru.md`, and `README.de.md` open with a linked table of contents. Each file has a configuration section for every top-level block of `rc.xml`: `core`, `placement`, `focus`, `theme`, `resistance`, `resize`, `snapping`, `desktops`, `margin`, `regions`, `windowSwitcher`, `keyboard`, `mouse`, `libinput`, `windowRules`, `outputs`, `environment`, and `autostart`. Each option lists its default. An option that is parsed and not yet applied is marked.
+`<adaptiveSync>yes</adaptiveSync>` is the same as `<adaptiveSync value="yes"/>`. When both the `value` attribute and the element text are present, the attribute wins. The old word `fullscreen` is not a separate mode and leaves adaptive sync off. A connector that does not expose `VRR_ENABLED` is left unchanged.
 
 ## Install
 
@@ -19,6 +19,6 @@ Download one of these archives from the release and run `./install.sh`:
 
 ## Not in this release
 
-There is no dumb-buffer or software-only compositor mode, and EGL is not loaded with `dlopen`. Screen capture is still shared memory. DMA-BUF capture is not advertised. The cursor is still drawn by the compositor, not by a DRM cursor plane. libinput, udev, and libseat are still the C libraries. resvg, tiny-skia, drm, gbm, and glow are still the drawing and modesetting stack. Adaptive sync is parsed and not sent to the driver. `<resize><drawContents>` is parsed and a resize still paints the window contents.
+There is no dumb-buffer or software-only compositor mode, and EGL is not loaded with `dlopen`. Screen capture is still shared memory. DMA-BUF capture is not advertised. The cursor is still drawn by the compositor, not by a DRM cursor plane. libinput, udev, and libseat are still the C libraries. resvg, tiny-skia, drm, gbm, and glow are still the drawing and modesetting stack. `<resize><drawContents>` is parsed and a resize still paints the window contents.
 
 Manual release checks do not yet include `clippy -D warnings`, `shellcheck`/`py_compile` for `clients/`, or a `readelf` `NEEDED` whitelist and ELF size ceiling; `vkms`/`uinput` DRM runs and QEMU soak/golden-image gates are not part of this release.

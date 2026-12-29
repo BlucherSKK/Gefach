@@ -152,7 +152,7 @@ Optionen: `--user-only`, `--force-config`, `--no-wizard`.
 | --- | --- | --- |
 | `decoration` | `server` | `server` zeichnet die Titelleiste und weist den Client auf serverseitige Dekoration. `client` überlässt die Dekoration dem Client. `no`, `none`, `false`, `off` oder `0` zeichnet keine Titelleiste und weist trotzdem serverseitige Dekoration zu, damit GTK und Firefox keine eigene malen. |
 | `gap` | `0` | Pixel zwischen einem neu platzierten oder eingerasteten Fenster und der nutzbaren Fläche. |
-| `adaptiveSync` | `no` | `yes` oder `fullscreen`. **Nicht angewendet.** |
+| `adaptiveSync` | `no` | `value="yes"` (oder der Elementtext `yes`, `true`, `on` oder `1`) setzt die Connector-Eigenschaft `VRR_ENABLED` nur auf dem Ausgang, den ein sichtbares, nicht eingerolltes Vollbildfenster vollständig bedeckt. Die anderen Ausgänge bleiben aus. `notify="yes"` schickt eine Sitzungsmeldung, wenn dieser Ausgang Adaptive Sync ein- oder ausschaltet. `notify` ist standardmäßig `no`. `<adaptiveSync>yes</adaptiveSync>` ist `<adaptiveSync value="yes"/>`. Jeder andere Wert lässt Adaptive Sync aus. Ein Connector ohne `VRR_ENABLED` bleibt unverändert. |
 | `allowTearing` | `no` | `yes` und `fullscreen` erlauben einen asynchronen Page-Flip, wenn der Client Tearing verlangt. `fullscreenforced` erlaubt ihn auch für jedes Vollbildfenster auf diesem Ausgang. Jeder andere Text ist `no`. |
 | `autoEnableOutputs` | `yes` | **Nicht angewendet.** Angeschlossene Ausgänge werden eingeschaltet, sofern kein `<output enable="no">` das verbietet. |
 | `reuseOutputMode` | `no` | **Nicht angewendet.** |
