@@ -26,7 +26,6 @@ ARCH = ["x86_64"]
 DEPENDS = [
     "foot",
     "glibc",
-    "gcc-libs",
     "libdrm",
     "libinput",
     "mesa",

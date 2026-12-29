@@ -3,10 +3,6 @@ name: Build & Release Linux
 on:
   workflow_dispatch:
     inputs:
-      tag:
-        description: "Release tag & version (e.g. v0.1.0 or 0.1.0)"
-        required: true
-        type: string
       prerelease:
         description: "Mark GitHub Release as pre-release"
         required: false
@@ -20,7 +16,7 @@ on:
       overwrite_release_message:
         description: "Overwrite release message"
         required: false
-        default: false
+        default: true
         type: boolean
       url:
         description: "Markdown file used as the release text when Overwrite release message is checked. A github.com blob link is fetched as raw Markdown."
@@ -43,16 +39,34 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Prepare version from tag
+      - name: Prepare version from release notes
         env:
-          INPUT_TAG: ${{ inputs.tag }}
+          OVERWRITE_RELEASE_MESSAGE: ${{ inputs.overwrite_release_message }}
+          NOTES_URL: ${{ inputs.url }}
         run: |
           set -euo pipefail
-          TAG="${INPUT_TAG//[[:space:]]/}"
-          if [[ -z "${TAG}" || ! "${TAG}" =~ ^[A-Za-z0-9._+-]+$ ]]; then
-            echo "ERROR: Invalid tag '${INPUT_TAG}'. Allowed characters: A-Z a-z 0-9 . _ + -" >&2
-            exit 1
+          NOTES_FILE="RELEASE.md"
+          if [[ "${OVERWRITE_RELEASE_MESSAGE}" == "true" ]]; then
+            if [[ -z "${NOTES_URL}" ]]; then
+              echo "ERROR: Overwrite release message is checked, but url is empty" >&2
+              exit 1
+            fi
+            case "${NOTES_URL}" in
+              https://github.com/*/blob/*)
+                FETCH_URL="https://raw.githubusercontent.com/${NOTES_URL#https://github.com/}"
+                FETCH_URL="${FETCH_URL/\/blob\//\/}"
+                ;;
+              https://*|http://*) FETCH_URL="${NOTES_URL}" ;;
+              *)
+                echo "ERROR: url must be an http(s) address of a Markdown file, got '${NOTES_URL}'" >&2
+                exit 1
+                ;;
+            esac
+            NOTES_FILE="/tmp/gefach-release-notes.md"
+            echo "Release notes: ${FETCH_URL}"
+            curl -fsSL --retry 3 -o "${NOTES_FILE}" "${FETCH_URL}"
           fi
+          TAG="$(python3 packaging/release_tag.py "${NOTES_FILE}")"
           VERSION="${TAG#v}"
           echo "Release tag: ${TAG}"
           echo "Version: ${VERSION}"
@@ -364,16 +378,33 @@ jobs:
     runs-on: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
-      - name: Prepare version from tag
+      - name: Prepare version from release notes
         env:
-          INPUT_TAG: ${{ inputs.tag }}
+          OVERWRITE_RELEASE_MESSAGE: ${{ inputs.overwrite_release_message }}
+          NOTES_URL: ${{ inputs.url }}
         run: |
           set -euo pipefail
-          TAG="${INPUT_TAG//[[:space:]]/}"
-          if [[ -z "${TAG}" || ! "${TAG}" =~ ^[A-Za-z0-9._+-]+$ ]]; then
-            echo "ERROR: Invalid tag '${INPUT_TAG}'." >&2
-            exit 1
+          NOTES_FILE="RELEASE.md"
+          if [[ "${OVERWRITE_RELEASE_MESSAGE}" == "true" ]]; then
+            if [[ -z "${NOTES_URL}" ]]; then
+              echo "ERROR: Overwrite release message is checked, but url is empty" >&2
+              exit 1
+            fi
+            case "${NOTES_URL}" in
+              https://github.com/*/blob/*)
+                FETCH_URL="https://raw.githubusercontent.com/${NOTES_URL#https://github.com/}"
+                FETCH_URL="${FETCH_URL/\/blob\//\/}"
+                ;;
+              https://*|http://*) FETCH_URL="${NOTES_URL}" ;;
+              *)
+                echo "ERROR: url must be an http(s) address of a Markdown file, got '${NOTES_URL}'" >&2
+                exit 1
+                ;;
+            esac
+            NOTES_FILE="/tmp/gefach-release-notes.md"
+            curl -fsSL --retry 3 -o "${NOTES_FILE}" "${FETCH_URL}"
           fi
+          TAG="$(python3 packaging/release_tag.py "${NOTES_FILE}")"
           VERSION="${TAG#v}"
           {
             echo "TAG=${TAG}"

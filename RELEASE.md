@@ -1,14 +1,12 @@
-# Gefach 1.0.6
+# Gefach 1.0.7
 
-1.0.6 turns adaptive sync on for the monitor a fullscreen window covers, when `rc.xml` asks for it. An `rc.xml` from 1.0.0 through 1.0.5 still loads. A compositor that is already running does not pick this up until it is replaced.
+1.0.7 removes `gcc-libs` from the Arch packages `gefach` and `gefach-bin`. The compositor is the same as 1.0.6. An `rc.xml` from 1.0.0 through 1.0.6 still loads.
 
-## Adaptive sync
+## Arch packages
 
-`<core><adaptiveSync>` defaults to off. `value="yes"`, or the element text `yes` (also `true`, `on`, or `1`), sets the DRM connector property `VRR_ENABLED` on an output only while a visible, unshaded fullscreen window covers that output. The other outputs stay off. Leaving fullscreen, shading the window, minimizing it, or switching to another workspace turns adaptive sync off on that output.
+`gefach` and `gefach-bin` no longer depend on `gcc-libs`. That package ships no files of its own and pulls in `libstdc++`, `libgfortran`, `libobjc`, `libgomp`, and the sanitizer runtimes `libasan`, `libubsan`, `libtsan`, `libhwasan`, and `liblsan`. `gefach` and `gefnag` do not link those libraries.
 
-`notify` defaults to `no`. `notify="yes"` posts a session notification, on the same bus mako reads, when that output turns adaptive sync on or off. The text is `Adaptive sync on DP-1` or `Adaptive sync off DP-1`, with the output's own name.
-
-`<adaptiveSync>yes</adaptiveSync>` is the same as `<adaptiveSync value="yes"/>`. When both the `value` attribute and the element text are present, the attribute wins. The old word `fullscreen` is not a separate mode and leaves adaptive sync off. A connector that does not expose `VRR_ENABLED` is left unchanged.
+The binaries do link `libgcc_s.so.1` from `libgcc`. An Arch system already has that library, because `base` depends on `gcc-libs` and `gcc-libs` depends on `libgcc`.
 
 ## Install
 
