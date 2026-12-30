@@ -10,6 +10,10 @@
 
 Leichtgewichtiger Wayland-Stacking-Kompositor in reinem Rust auf einem **eigenen Wayland- + DRM/GBM/EGL/GLES2-Stack** (ohne `libxkbcommon` / `xkb-data`, ohne `pixman`), mit integrierten `<environment>`- und `<autostart>`-Blöcken direkt in `rc.xml`, deklarativem Tastaturlayout-Wechsel und einem Waybar-tauglichen Unix-Domain-Socket.
 
+<p align="center">
+  <img src="demo.webp" alt="Gefach-Demo" width="100%" />
+</p>
+
 ## Inhalt
 
 - [Philosophie](#philosophie)

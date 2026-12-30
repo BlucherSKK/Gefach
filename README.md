@@ -10,6 +10,10 @@
 
 Lightweight pure-Rust Wayland stacking compositor built on a **custom Wayland + DRM/GBM/EGL/GLES2 stack** (zero `libxkbcommon` / `xkb-data`, zero `pixman`), with inline `<environment>` and `<autostart>` blocks in `rc.xml`, declarative keyboard layout switching, and a Waybar-ready Unix domain socket.
 
+<p align="center">
+  <img src="demo.webp" alt="Gefach Demo" width="100%" />
+</p>
+
 ## Contents
 
 - [Philosophy](#philosophy)
