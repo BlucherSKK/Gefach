@@ -98,8 +98,9 @@ Gefach is inspired by **Openbox** — lightweight, fast, and configured with cle
 - **Dragging.** `<core><disableFloatingRender>yes</disableFloatingRender>` (default `no`) paints only the frame of the window moved with the pointer. The client buffer stays hidden until the button is released. A window without server-side decorations gets a hollow outline in the border color. Resizing still draws the window contents.
 - **Snap preview.** Drawn above windows by default (`<placement>below</placement>` puts it underneath). It animates in from half the target size and zero opacity, anchored at the midpoint of the snapped edge (or corner for corner snaps), over `200` ms along `cubic-bezier(0.5, 0.2, 0.8, 0.5)`. Disable or customize it with `<snapping><animation>` or `<snapping><overlay><animation>` (`enabled`, `duration`, `curve`). Snapped and maximized windows stay clipped to the target monitor's usable area until the client commits the new buffer.
 - **Adaptive sync.** `<core><adaptiveSync value="yes" notify="yes"/>` (both default `no`) turns DRM `VRR_ENABLED` on only for an output covered by a visible, unshaded fullscreen window, and can post a D-Bus session notification when it switches on or off.
-- **Burn-my-window.** Optional top-level `<burnMyWindow>` block (`<enable-on-open>no</enable-on-open>` and `<enable-on-close>no</enable-on-close>` by default) animates window opening and closing with `<theme>fire</theme>` (or pixelated `doom-fire`) over `<duration>600</duration>` ms (up to `10000`) in both GLES2 and software renderers.
-- **Multi-monitor DRM/KMS, Winit & Headless backends**, server-side decorations, window snapping/rules, Openbox-compatible menus, `gefnag` notification/prompt tool, and `zwlr_output_manager_v1` / `zwlr_screencopy_manager_v1` / `zwlr_layer_shell_v1`.
+- **Burn-my-window.** Optional top-level `<burnMyWindow>` block with independent `<enable-on-open>` and `<enable-on-close>` toggles (both `no` by default) animates Wayland and Xwayland windows on open and close with `<theme>fire</theme>` (smooth fire, default) or pixelated `doom-fire` over `<duration>600</duration>` ms (up to `10000`) in both GLES2 and software renderers.
+- **Boot splash.** Until the first client commits a buffer after login, Gefach draws a spinning ASCII torus splash instead of an empty background and retires it permanently once the first client buffer arrives.
+- **Multi-monitor DRM/KMS, Winit & Headless backends**, server-side decorations, window snapping/rules, Openbox-compatible menus, `gefnag` notification/prompt tool, and modern Wayland protocols including `wp_viewport`, synchronized `wl_subsurface` (`set_sync`/`set_desync`, `place_above`/`place_below`), `wp_fractional_scale_v1`, `wp_cursor_shape_v1`, `ext_session_lock_v1`, `ext_image_copy_capture_v1`, `ext_workspace_manager_v1`, `zwlr_foreign_toplevel_manager_v1`, `zwlr_data_control_v1` / `ext_data_control_v1`, `wp_tearing_control_v1`, `wp_drm_lease_device_v1`, `zwlr_gamma_control_manager_v1`, `zwlr_output_manager_v1`, `zwlr_screencopy_manager_v1`, and `zwlr_layer_shell_v1`.
 
 ## Running Gefach
 
@@ -136,7 +137,8 @@ sudo ./install.sh          # or: ./install.sh --user-only
 ```
 
 The installer:
-- Installs `gefach`, `gefnag`, `gefach-sensible-terminal`, and `gefach-config-wizard`, desktop/portal/systemd files, and icons.
+- Installs `gefach`, `gefnag`, `gefach-sensible-terminal`, `gefach-config-wizard`, and `gefach-update-wizard`, desktop/portal/systemd files, and icons.
+- `gefach-update-wizard` downloads the latest GitHub release, verifies its `.sha256` checksum, and installs or upgrades `gefach-bin` via `pacman -U` on Arch Linux.
 - Installs system defaults to `/etc/xdg/gefach/` and copies default `rc.xml`, `menu.xml`, and `themerc-override` into `~/.config/gefach/` on first install. On upgrades (if any user config file already exists), auto-generation and the setup wizard are skipped automatically so your settings are never overwritten (use `--force-config` to override).
 - On fresh installs, runs the interactive archinstall-style `gefach-config-wizard` wizard:
   1. Detects preferred monitor resolutions via `wlr-randr` (or DRM sysfs fallback) and asks you to pick the `primary` monitor by number.
@@ -553,14 +555,14 @@ The last copy of a keyword wins. Those four words are reserved, so an output wit
 ### Session, desktops, and input
 
 - `None` does nothing. `Debug` writes outputs, views, the workspace, and the pointer position to the log.
-- `Execute` runs `command` (or `execute`) asynchronously. `Exit` stops the compositor. `Reconfigure` reloads configuration. `ShowMenu` opens `menu` (default `root-menu`). `atCursor` defaults to yes.
+- `Execute` runs `command` (or `execute`) asynchronously. `Exit` stops the compositor. `Reconfigure` reloads configuration, exports `<environment>` variables to the D-Bus/`systemd --user` activation environment, and posts a desktop notification (`org.freedesktop.Notifications`). `ShowMenu` opens `menu` (default `root-menu`). `atCursor` defaults to yes.
 - `GoToDesktop` switches workspace. `to` and `wrap` use the same values as `SendToDesktop`.
 - `ToggleShowDesktop` minimizes every visible window on the current workspace. The next call restores that set.
 - `FocusOutput` moves the pointer to the center of a monitor. `MoveToOutput` uses the same `output`, `direction`, and `wrap` fields, but moves the focused or target window.
 - `ToggleKeybinds` ignores keybinds until it is run again. `ToggleKeybinds` itself still runs while they are ignored.
 - `WarpCursor` moves the pointer to absolute logical `x` and `y`. The `to` value is ignored. `HideCursor` hides the pointer until it moves.
 - `NextLayout`, `PreviousLayout` (`PrevLayout` is the same), and `SetLayout` change the keyboard layout. `SetLayout` reads `layout` or `to`.
-- `If` always runs the actions inside `<then>`. The condition is not evaluated, and `<else>` is ignored. `ForEach` runs its nested actions, or the actions inside `<then>`, once for every window.
+- `If` evaluates `<query>` (`<identifier>` and `<title>` globs, `<shaded>` and `<maximized>` booleans, where `maximized` also matches fullscreen) against the target window, running `<then>` when all specified conditions match (or when `<query>` is empty) and `<else>` otherwise. `ForEach` runs its nested actions, or the actions inside `<then>`, once for every window.
 
 `VirtualOutputAdd` and `VirtualOutputRemove` are accepted in the config and do nothing.
 

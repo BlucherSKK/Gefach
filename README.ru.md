@@ -98,8 +98,9 @@ Gefach вдохновлялся **Openbox** — лёгкий, быстрый и 
 - **Перетаскивание.** `<core><disableFloatingRender>yes</disableFloatingRender>` (по умолчанию `no`) рисует у окна, которое двигают мышью, только рамку. Буфер клиента скрыт, пока кнопка не отпущена. Окно без серверных декораций получает полую обводку цветом рамки. Изменение размера по-прежнему рисует содержимое.
 - **Предпросмотр прилипания.** По умолчанию рисуется поверх окон (`<placement>below</placement>` опускает его под окна). Появляется из половинного размера и нулевой прозрачности от середины края (или угла для углового snap) за `200` мс по кривой `cubic-bezier(0.5, 0.2, 0.8, 0.5)`. Отключается и настраивается через `<snapping><animation>` или `<snapping><overlay><animation>` (`enabled`, `duration`, `curve`). Окна при snap/maximize обрезаются по рабочей области целевого монитора, пока клиент не закоммитит новый буфер.
 - **Адаптивный синк.** `<core><adaptiveSync value="yes" notify="yes"/>` (оба по умолчанию `no`) включает DRM `VRR_ENABLED` только на выходе, который целиком закрывает видимое несвёрнутое полноэкранное окно, и может отправлять D-Bus уведомление при переключении.
-- **Burn-my-window.** Необязательный глобальный блок `<burnMyWindow>` (`<enable-on-open>no</enable-on-open>` и `<enable-on-close>no</enable-on-close>` по умолчанию) добавляет анимацию открытия и закрытия окон с `<theme>fire</theme>` (или пиксельной `doom-fire`) и длительностью `<duration>600</duration>` мс (максимум `10000`) в GLES2 и программном рендерерах.
-- **Бэкенды DRM/KMS, Winit и Headless**, серверные рамки (SSD), прилипание и правила окон, меню в стиле Openbox, утилита уведомлений `gefnag` и протоколы `zwlr_output_manager_v1` / `zwlr_screencopy_manager_v1` / `zwlr_layer_shell_v1`.
+- **Burn-my-window.** Необязательный глобальный блок `<burnMyWindow>` с независимыми переключателями `<enable-on-open>` и `<enable-on-close>` (оба по умолчанию `no`) анимирует открытие и закрытие окон Wayland и Xwayland с `<theme>fire</theme>` (плавный огонь, по умолчанию) или пиксельной `doom-fire` за `<duration>600</duration>` мс (максимум `10000`) в GLES2 и программном рендерерах.
+- **Заставка при входе.** Пока первый клиент не закоммитил буфер после входа, Gefach рисует вращающийся ASCII-пончик вместо пустого фона и навсегда отключает заставку после первого клиентского буфера.
+- **Бэкенды DRM/KMS, Winit и Headless**, серверные рамки (SSD), прилипание и правила окон, меню в стиле Openbox, утилита уведомлений `gefnag` и современные Wayland-протоколы: `wp_viewport`, синхронизируемый `wl_subsurface` (`set_sync`/`set_desync`, `place_above`/`place_below`), `wp_fractional_scale_v1`, `wp_cursor_shape_v1`, `ext_session_lock_v1`, `ext_image_copy_capture_v1`, `ext_workspace_manager_v1`, `zwlr_foreign_toplevel_manager_v1`, `zwlr_data_control_v1` / `ext_data_control_v1`, `wp_tearing_control_v1`, `wp_drm_lease_device_v1`, `zwlr_gamma_control_manager_v1`, `zwlr_output_manager_v1`, `zwlr_screencopy_manager_v1` и `zwlr_layer_shell_v1`.
 
 ## Запуск Gefach
 
@@ -136,7 +137,8 @@ sudo ./install.sh          # или: ./install.sh --user-only
 ```
 
 Установщик:
-- Устанавливает `gefach`, `gefnag`, `gefach-sensible-terminal`, `gefach-config-wizard`, файлы сессии/портала/systemd и иконки.
+- Устанавливает `gefach`, `gefnag`, `gefach-sensible-terminal`, `gefach-config-wizard` и `gefach-update-wizard`, файлы сессии/портала/systemd и иконки.
+- `gefach-update-wizard` скачивает самый новый релиз с GitHub, проверяет контрольную сумму `.sha256` и ставит/обновляет `gefach-bin` через `pacman -U` на Arch Linux.
 - Кладёт системные дефолтные конфиги в `/etc/xdg/gefach/` и копирует `rc.xml`, `menu.xml`, `themerc-override` в `~/.config/gefach/` при первой установке. При обновлении (если в `~/.config/gefach/` уже есть конфиги) автогенерация и опросник автоматически пропускаются, чтобы не затереть ваши настройки (для перезаписи используйте `--force-config`).
 - На чистой установке запускает интерактивный CLI-мастер в стиле `archinstall` (`gefach-config-wizard`):
   1. Определяет приоритетные разрешения мониторов через `wlr-randr` (или DRM sysfs fallback) и спрашивает номер `primary`-монитора.
@@ -553,14 +555,14 @@ Actions — команды в `<keybind>`, `<mousebind>` и пунктах ме�
 ### Сессия, столы и ввод
 
 - `None` ничего не делает. `Debug` пишет в лог число выходов и окон, рабочий стол и позицию указателя.
-- `Execute` асинхронно запускает `command` (или `execute`). `Exit` останавливает композитор. `Reconfigure` перечитывает конфиг. `ShowMenu` открывает `menu` (по умолчанию `root-menu`). `atCursor` по умолчанию да.
+- `Execute` асинхронно запускает `command` (или `execute`). `Exit` останавливает композитор. `Reconfigure` перечитывает конфиг, выгружает переменные из `<environment>` в окружение активации D-Bus/`systemd --user` и отправляет уведомление (`org.freedesktop.Notifications`). `ShowMenu` открывает `menu` (по умолчанию `root-menu`). `atCursor` по умолчанию да.
 - `GoToDesktop` переключает рабочий стол. `to` и `wrap` те же, что у `SendToDesktop`.
 - `ToggleShowDesktop` сворачивает все видимые окна текущего стола. Повторный вызов возвращает этот набор.
 - `FocusOutput` ставит указатель в центр монитора. Поля `output`, `direction` и `wrap` те же, что у `MoveToOutput`. `MoveToOutput` двигает окно, а не указатель.
 - `ToggleKeybinds` игнорирует хоткеи, пока действие не выполнят снова. Само `ToggleKeybinds` в этом состоянии всё ещё выполняется.
 - `WarpCursor` ставит указатель в абсолютные логические `x` и `y`. Значение `to` не читается. `HideCursor` прячет указатель, пока он не сдвинется.
 - `NextLayout`, `PreviousLayout` (то же, что `PrevLayout`) и `SetLayout` меняют раскладку. `SetLayout` читает `layout` или `to`.
-- `If` всегда выполняет действия внутри `<then>`. Условие не проверяется, `<else>` не выполняется. `ForEach` выполняет вложенные действия или действия из `<then>` по одному разу для каждого окна.
+- `If` проверяет `<query>` (шаблоны glob для `<identifier>` и `<title>`, булевы `<shaded>` и `<maximized>`, где `maximized` также совпадает с полноэкранным режимом) на целевом окне: если все указанные условия совпали (или `<query>` пуст), выполняются действия из `<then>`, иначе — из `<else>`. `ForEach` выполняет вложенные действия или действия из `<then>` по одному разу для каждого окна.
 
 `VirtualOutputAdd` и `VirtualOutputRemove` в конфиге принимаются и ничего не делают.
 

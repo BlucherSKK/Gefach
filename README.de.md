@@ -98,8 +98,9 @@ Gefach ist inspiriert von **Openbox** — schlank, schnell und über klares XML 
 - **Ziehen.** `<core><disableFloatingRender>yes</disableFloatingRender>` (Vorgabe `no`) zeichnet vom Fenster, das mit der Maus verschoben wird, nur den Rahmen. Der Client-Puffer bleibt verborgen, bis die Taste losgelassen wird. Ein Fenster ohne serverseitige Dekoration bekommt eine hohle Kontur in der Rahmenfarbe. Eine Größenänderung zeichnet den Inhalt weiter.
 - **Einrast-Vorschau.** Wird standardmäßig über den Fenstern gezeichnet (`<placement>below</placement>` legt sie darunter). Sie blendet sich aus halber Zielgröße und Transparenz null an der Mitte der eingerasteten Kante (oder Ecke bei Eck-Snap) über `200` ms entlang `cubic-bezier(0.5, 0.2, 0.8, 0.5)` ein. Abschaltbar und anpassbar über `<snapping><animation>` oder `<snapping><overlay><animation>` (`enabled`, `duration`, `curve`). Eingerastete und maximierte Fenster bleiben auf den nutzbaren Bereich des Zielmonitors beschnitten, bis der Client seinen neuen Puffer überträgt.
 - **Adaptive Sync.** `<core><adaptiveSync value="yes" notify="yes"/>` (beide Vorgabe `no`) schaltet DRM `VRR_ENABLED` nur für einen Ausgang ein, den ein sichtbares, nicht eingerolltes Vollbildfenster bedeckt, und kann bei Statuswechsel eine D-Bus-Sitzungsmeldung senden.
-- **Burn-my-window.** Ein optionaler Top-Level-Block `<burnMyWindow>` (standardmäßig `<enable-on-open>no</enable-on-open>` und `<enable-on-close>no</enable-on-close>`) animiert das Öffnen und Schließen von Fenstern mit `<theme>fire</theme>` (oder pixeligem `doom-fire`) über `<duration>600</duration>` ms (bis `10000`) im GLES2- und Software-Renderer.
-- **DRM/KMS-, Winit- und Headless-Backends**, serverseitige Fensterdekoration (SSD), Snapping und Fensterregeln, Openbox-kompatible Menüs, Benachrichtigungstool `gefnag` sowie `zwlr_output_manager_v1` / `zwlr_screencopy_manager_v1` / `zwlr_layer_shell_v1`.
+- **Burn-my-window.** Ein optionaler Top-Level-Block `<burnMyWindow>` mit unabhängigen Schaltern `<enable-on-open>` und `<enable-on-close>` (beide standardmäßig `no`) animiert das Öffnen und Schließen von Wayland- und Xwayland-Fenstern mit `<theme>fire</theme>` (glattes Feuer, Standard) oder pixeligem `doom-fire` über `<duration>600</duration>` ms (bis `10000`) im GLES2- und Software-Renderer.
+- **Boot-Splash.** Bis der erste Client nach dem Login einen Puffer überträgt, zeichnet Gefach einen rotierenden ASCII-Torus statt eines leeren Hintergrunds und beendet ihn beim ersten Client-Puffer dauerhaft.
+- **DRM/KMS-, Winit- und Headless-Backends**, serverseitige Fensterdekoration (SSD), Snapping und Fensterregeln, Openbox-kompatible Menüs, Benachrichtigungstool `gefnag` sowie moderne Wayland-Protokolle einschließlich `wp_viewport`, synchronisiertem `wl_subsurface` (`set_sync`/`set_desync`, `place_above`/`place_below`), `wp_fractional_scale_v1`, `wp_cursor_shape_v1`, `ext_session_lock_v1`, `ext_image_copy_capture_v1`, `ext_workspace_manager_v1`, `zwlr_foreign_toplevel_manager_v1`, `zwlr_data_control_v1` / `ext_data_control_v1`, `wp_tearing_control_v1`, `wp_drm_lease_device_v1`, `zwlr_gamma_control_manager_v1`, `zwlr_output_manager_v1`, `zwlr_screencopy_manager_v1` und `zwlr_layer_shell_v1`.
 
 ## Gefach starten
 
@@ -136,7 +137,8 @@ sudo ./install.sh          # oder: ./install.sh --user-only
 ```
 
 Das Installationsskript:
-- Installiert `gefach`, `gefnag`, `gefach-sensible-terminal`, `gefach-config-wizard`, Desktop-/Portal-/systemd-Dateien und Icons.
+- Installiert `gefach`, `gefnag`, `gefach-sensible-terminal`, `gefach-config-wizard` und `gefach-update-wizard`, Desktop-/Portal-/systemd-Dateien und Icons.
+- `gefach-update-wizard` lädt das neueste GitHub-Release herunter, prüft die `.sha256`-Prüfsumme und installiert bzw. aktualisiert `gefach-bin` unter Arch Linux über `pacman -U`.
 - Installiert System-Standards nach `/etc/xdg/gefach/` und legt `rc.xml`, `menu.xml` und `themerc-override` bei der Erstinstallation in `~/.config/gefach/` an. Bei Updates (sobald bereits Benutzerkonfigurationen existieren) werden Auto-Generierung und Assistent automatisch übersprungen (mit `--force-config` erzwingbar).
 - Startet bei Neuinstallation den interaktiven Assistenten `gefach-config-wizard` im `archinstall`-Stil:
   1. Ermittelt bevorzugte Monitorauflösungen über `wlr-randr` (oder DRM-Sysfs-Fallback) und fragt nach der Nummer des `primary`-Monitors.
@@ -553,14 +555,14 @@ Das letzte Vorkommen eines Schlüsselworts gewinnt. Diese vier Wörter sind rese
 ### Sitzung, Arbeitsbereiche und Eingabe
 
 - `None` tut nichts. `Debug` schreibt Ausgaben, Fenster, den Arbeitsbereich und die Zeigerposition ins Log.
-- `Execute` startet `command` (oder `execute`) asynchron. `Exit` beendet den Compositor. `Reconfigure` liest die Konfiguration neu. `ShowMenu` öffnet `menu` (Vorgabe `root-menu`). `atCursor` ist standardmäßig ja.
+- `Execute` startet `command` (oder `execute`) asynchron. `Exit` beendet den Compositor. `Reconfigure` liest die Konfiguration neu, exportiert `<environment>`-Variablen in die Aktivierungsumgebung von D-Bus/`systemd --user` und sendet eine Desktop-Benachrichtigung (`org.freedesktop.Notifications`). `ShowMenu` öffnet `menu` (Vorgabe `root-menu`). `atCursor` ist standardmäßig ja.
 - `GoToDesktop` wechselt den Arbeitsbereich. `to` und `wrap` gelten wie bei `SendToDesktop`.
 - `ToggleShowDesktop` minimiert jedes sichtbare Fenster des aktuellen Bereichs. Der nächste Aufruf stellt diese Menge wieder her.
 - `FocusOutput` setzt den Zeiger in die Mitte eines Monitors. `output`, `direction` und `wrap` gelten wie bei `MoveToOutput`. `MoveToOutput` bewegt das Fenster, nicht den Zeiger.
 - `ToggleKeybinds` ignoriert Tastenbindungen, bis die Action erneut läuft. `ToggleKeybinds` selbst läuft in diesem Zustand weiter.
 - `WarpCursor` setzt den Zeiger auf absolute logische `x` und `y`. Der Wert `to` wird ignoriert. `HideCursor` versteckt den Zeiger, bis er sich bewegt.
 - `NextLayout`, `PreviousLayout` (dasselbe wie `PrevLayout`) und `SetLayout` wechseln das Tastaturlayout. `SetLayout` liest `layout` oder `to`.
-- `If` führt immer die Actions in `<then>` aus. Die Bedingung wird nicht geprüft, `<else>` entfällt. `ForEach` führt die verschachtelten Actions oder die Actions in `<then>` einmal für jedes Fenster aus.
+- `If` wertet `<query>` (`<identifier>`- und `<title>`-Globs sowie boolesche Werte `<shaded>` und `<maximized>`, wobei `maximized` auch Vollbild einschließt) auf dem Zielfenster aus und führt `<then>` aus, wenn alle angegebenen Bedingungen zutreffen (oder `<query>` leer ist), sonst `<else>`. `ForEach` führt die verschachtelten Actions oder die Actions in `<then>` einmal für jedes Fenster aus.
 
 `VirtualOutputAdd` und `VirtualOutputRemove` werden in der Konfiguration angenommen und tun nichts.
 
