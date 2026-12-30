@@ -153,24 +153,38 @@ fn push_surface_tree_culled(
     let Some(sd) = SurfaceData::of(surface) else {
         return;
     };
-    let (size, subs) = {
+    let (size, below, above) = {
         let st = sd.inner.lock().unwrap();
         let sz = st.logical_size();
         if st.subsurfaces.is_empty() {
-            (sz, Vec::new())
+            (sz, Vec::new(), Vec::new())
         } else {
-            let children: Vec<(WlSurface, Point<i32, Logical>)> = st
-                .subsurfaces
-                .iter()
-                .filter_map(|s| {
-                    let csd = SurfaceData::of(s)?;
-                    let pos = csd.inner.lock().unwrap().subsurface_pos;
-                    Some((s.clone(), pos))
-                })
-                .collect();
-            (sz, children)
+            let below_count = st.subsurfaces_below_count.min(st.subsurfaces.len());
+            let mut below = Vec::with_capacity(below_count);
+            let mut above = Vec::with_capacity(st.subsurfaces.len() - below_count);
+            for (idx, s) in st.subsurfaces.iter().enumerate() {
+                let Some(csd) = SurfaceData::of(s) else {
+                    continue;
+                };
+                let pos = csd.inner.lock().unwrap().subsurface_pos;
+                if idx < below_count {
+                    below.push((s.clone(), pos));
+                } else {
+                    above.push((s.clone(), pos));
+                }
+            }
+            (sz, below, above)
         }
     };
+    for (sub, offset) in below {
+        push_surface_tree_culled(
+            items,
+            &sub,
+            Point::new(origin.x + offset.x, origin.y + offset.y),
+            viewport,
+            clip,
+        );
+    }
     if size.w > 0 && size.h > 0 {
         let rect = Rectangle::new(origin, size);
         let visible = viewport.is_none_or(|vp| intersects(rect, vp))
@@ -184,7 +198,7 @@ fn push_surface_tree_culled(
             });
         }
     }
-    for (sub, offset) in subs {
+    for (sub, offset) in above {
         push_surface_tree_culled(
             items,
             &sub,

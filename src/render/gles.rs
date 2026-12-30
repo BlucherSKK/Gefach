@@ -320,7 +320,7 @@ impl GlesRenderer {
                     let Some(sd) = SurfaceData::of(surface) else {
                         continue;
                     };
-                    let (maybe_buf, serial, alpha, viewport, buffer_tf, buffer_px) = {
+                    let (maybe_buf, serial, alpha, viewport, buffer_tf, buffer_px, buffer_scale) = {
                         let st = sd.inner.lock().unwrap();
                         (
                             st.buffer.clone(),
@@ -329,9 +329,10 @@ impl GlesRenderer {
                             st.viewport_src,
                             st.buffer_transform,
                             st.buffer_px,
+                            st.buffer_scale,
                         )
                     };
-                    let uv = surface_sample_uvs(viewport, buffer_px, buffer_tf);
+                    let uv = surface_sample_uvs(viewport, buffer_px, buffer_scale, buffer_tf);
                     let (dx, dy, dw, dh, uv) = if let Some(clip_rect) = clip {
                         let Some(cropped) = clip_quad_uv(
                             pos.x as f32,
@@ -352,6 +353,7 @@ impl GlesRenderer {
                             egl,
                             surface,
                             serial,
+                            buffer_px,
                             &buf,
                             &proj,
                             &mut active_program,
@@ -880,6 +882,7 @@ impl GlesRenderer {
         egl: &EglDevice,
         surface: &WlSurface,
         commit_serial: u64,
+        buffer_px: (i32, i32),
         buf: &WlBuffer,
         proj: &[f32; 9],
         active_program: &mut Option<glow::Program>,
@@ -1012,6 +1015,11 @@ impl GlesRenderer {
         }
 
         if let Some(cached) = self.surface_cache.get_mut(&surface_id) {
+            let dims_match = cached.entry.width == buffer_px.0.max(1)
+                && cached.entry.height == buffer_px.1.max(1);
+            if cached.commit_serial != commit_serial && !dims_match {
+                return;
+            }
             cached.last_used_gen = self.frame_gen;
             let e = &cached.entry;
             let tex = e.tex;
@@ -1359,29 +1367,16 @@ fn quad_vertices(x: f32, y: f32, w: f32, h: f32, uv: [(f32, f32); 4]) -> [f32; 2
     ]
 }
 
-/// `wp_viewport` source mapped through `wl_surface.buffer_transform`.
-/// Corners are top-left, top-right, bottom-right, bottom-left. `(0, 0)` is the
-/// top-left of the uploaded buffer, matching an untransformed surface.
+/// `wp_viewport` source (in post-transform, post-scale surface-local coordinates)
+/// mapped into buffer UV coordinates. Corners are top-left, top-right, bottom-right,
+/// bottom-left. `(0, 0)` is the top-left of the uploaded buffer, matching an
+/// untransformed surface.
 pub fn surface_sample_uvs(
     viewport: Option<(f64, f64, f64, f64)>,
     buffer_px: (i32, i32),
+    buffer_scale: i32,
     transform: WlTransform,
 ) -> [(f32, f32); 4] {
-    let (bw, bh) = buffer_px;
-    let (u0, v0, u1, v1) = if bw > 0 && bh > 0 {
-        if let Some((x, y, w, h)) = viewport {
-            (
-                (x / f64::from(bw)) as f32,
-                (y / f64::from(bh)) as f32,
-                ((x + w) / f64::from(bw)) as f32,
-                ((y + h) / f64::from(bh)) as f32,
-            )
-        } else {
-            (0.0, 0.0, 1.0, 1.0)
-        }
-    } else {
-        (0.0, 0.0, 1.0, 1.0)
-    };
     let unit = match transform {
         WlTransform::Normal => [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)],
         WlTransform::_90 => [(1.0, 0.0), (1.0, 1.0), (0.0, 1.0), (0.0, 0.0)],
@@ -1393,13 +1388,38 @@ pub fn surface_sample_uvs(
         WlTransform::Flipped270 => [(0.0, 0.0), (0.0, 1.0), (1.0, 1.0), (1.0, 0.0)],
         _ => [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)],
     };
-    let lerp = |t: f32, a: f32, b: f32| a + t * (b - a);
-    [
-        (lerp(unit[0].0, u0, u1), lerp(unit[0].1, v0, v1)),
-        (lerp(unit[1].0, u0, u1), lerp(unit[1].1, v0, v1)),
-        (lerp(unit[2].0, u0, u1), lerp(unit[2].1, v0, v1)),
-        (lerp(unit[3].0, u0, u1), lerp(unit[3].1, v0, v1)),
-    ]
+    let (bw, bh) = buffer_px;
+    let Some((x, y, w, h)) = viewport else {
+        return unit;
+    };
+    if bw <= 0 || bh <= 0 || w <= 0.0 || h <= 0.0 {
+        return unit;
+    }
+    let (ow, oh) = match transform {
+        WlTransform::_90 | WlTransform::_270 | WlTransform::Flipped90 | WlTransform::Flipped270 => {
+            (bh, bw)
+        }
+        _ => (bw, bh),
+    };
+    let sc = f64::from(buffer_scale.max(1));
+    let full_w = f64::from(ow) / sc;
+    let full_h = f64::from(oh) / sc;
+    let tx0 = (x / full_w) as f32;
+    let ty0 = (y / full_h) as f32;
+    let tx1 = ((x + w) / full_w) as f32;
+    let ty1 = ((y + h) / full_h) as f32;
+    let [tl, tr, br, bl] = unit;
+    let bilerp = |tx: f32, ty: f32| -> (f32, f32) {
+        let w_tl = (1.0 - tx) * (1.0 - ty);
+        let w_tr = tx * (1.0 - ty);
+        let w_br = tx * ty;
+        let w_bl = (1.0 - tx) * ty;
+        (
+            w_tl * tl.0 + w_tr * tr.0 + w_br * br.0 + w_bl * bl.0,
+            w_tl * tl.1 + w_tr * tr.1 + w_br * br.1 + w_bl * bl.1,
+        )
+    };
+    [bilerp(tx0, ty0), bilerp(tx1, ty0), bilerp(tx1, ty1), bilerp(tx0, ty1)]
 }
 
 fn build_output_projection(w: f32, h: f32, transform: Transform) -> [f32; 9] {
@@ -1481,7 +1501,7 @@ mod tests {
 
     #[test]
     fn normal_uv_covers_the_buffer() {
-        let uv = surface_sample_uvs(None, (100, 50), WlTransform::Normal);
+        let uv = surface_sample_uvs(None, (100, 50), 1, WlTransform::Normal);
         assert_eq!(uv[0], (0.0, 0.0));
         assert_eq!(uv[1], (1.0, 0.0));
         assert_eq!(uv[2], (1.0, 1.0));
@@ -1490,17 +1510,40 @@ mod tests {
 
     #[test]
     fn rotate90_samples_the_buffer_top_right_as_top_left() {
-        let uv = surface_sample_uvs(None, (80, 40), WlTransform::_90);
+        let uv = surface_sample_uvs(None, (80, 40), 1, WlTransform::_90);
         assert_eq!(uv[0], (1.0, 0.0));
         assert_eq!(uv[2], (0.0, 1.0));
     }
 
     #[test]
     fn viewport_source_shrinks_normal_uv() {
-        let uv = surface_sample_uvs(Some((10.0, 0.0, 10.0, 20.0)), (40, 20), WlTransform::Normal);
+        let uv =
+            surface_sample_uvs(Some((10.0, 0.0, 10.0, 20.0)), (40, 20), 1, WlTransform::Normal);
         assert!((uv[0].0 - 0.25).abs() < 1e-5);
         assert!((uv[1].0 - 0.5).abs() < 1e-5);
         assert!((uv[2].1 - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn viewport_source_respects_buffer_scale_and_post_transform_coords() {
+        // 80x40 buffer at buffer_scale=2 has logical size 40x20.
+        let uv =
+            surface_sample_uvs(Some((10.0, 5.0, 20.0, 10.0)), (80, 40), 2, WlTransform::Normal);
+        assert!((uv[0].0 - 0.25).abs() < 1e-5);
+        assert!((uv[0].1 - 0.25).abs() < 1e-5);
+        assert!((uv[2].0 - 0.75).abs() < 1e-5);
+        assert!((uv[2].1 - 0.75).abs() < 1e-5);
+
+        // 80x40 buffer rotated _90 has oriented logical size 40x80.
+        // Source (0, 0, 20, 40) is the top-left quadrant in surface-local coords:
+        // unit _90 is tl=(1,0), tr=(1,1), br=(0,1), bl=(0,0).
+        // tx in [0, 0.5], ty in [0, 0.5]:
+        //   tl=(1.0, 0.0), tr=(1.0, 0.5), br=(0.5, 0.5), bl=(0.5, 0.0).
+        let uv90 = surface_sample_uvs(Some((0.0, 0.0, 20.0, 40.0)), (80, 40), 1, WlTransform::_90);
+        assert!((uv90[0].0 - 1.0).abs() < 1e-5 && (uv90[0].1 - 0.0).abs() < 1e-5);
+        assert!((uv90[1].0 - 1.0).abs() < 1e-5 && (uv90[1].1 - 0.5).abs() < 1e-5);
+        assert!((uv90[2].0 - 0.5).abs() < 1e-5 && (uv90[2].1 - 0.5).abs() < 1e-5);
+        assert!((uv90[3].0 - 0.5).abs() < 1e-5 && (uv90[3].1 - 0.0).abs() < 1e-5);
     }
 
     #[test]
@@ -1519,7 +1562,7 @@ mod tests {
     #[test]
     fn clip_quad_uv_crops_shadow_and_overhang_without_stretching() {
         use crate::types::{Logical, Point, Rectangle, Size};
-        let uv = surface_sample_uvs(None, (120, 120), WlTransform::Normal);
+        let uv = surface_sample_uvs(None, (120, 120), 1, WlTransform::Normal);
         let clip = Rectangle::<i32, Logical>::new(Point::new(0, 20), Size::new(80, 60));
         // Quad starts at (-20, 10) with size 120x120 (CSD shadow past left/top + overhang right/bottom).
         let (dx, dy, dw, dh, out) =
@@ -1540,7 +1583,7 @@ mod tests {
         assert!(super::clip_quad_uv(0.0, 0.0, 100.0, 100.0, uv, disjoint).is_none());
 
         // Rotated 90 deg UV interpolates along the rotated axes.
-        let uv90 = surface_sample_uvs(None, (100, 100), WlTransform::_90);
+        let uv90 = surface_sample_uvs(None, (100, 100), 1, WlTransform::_90);
         let right_half = Rectangle::<i32, Logical>::new(Point::new(50, 0), Size::new(50, 100));
         let (rx, ry, rw, rh, out90) =
             super::clip_quad_uv(0.0, 0.0, 100.0, 100.0, uv90, right_half).unwrap();

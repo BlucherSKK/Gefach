@@ -1682,6 +1682,7 @@ fn firefox_subsurface_empty_input_region_passes_clicks_to_parent() {
     child.set_input_region(Some(&hole_region));
     hole_region.destroy();
     child.commit();
+    parent.commit();
     pump(&conn, &mut display, &mut state, &mut eq, &mut cdata);
 
     let hit_hole = state
@@ -1696,6 +1697,7 @@ fn firefox_subsurface_empty_input_region_passes_clicks_to_parent() {
     // set_input_region(None) resets subsurface to accept input everywhere again.
     child.set_input_region(None);
     child.commit();
+    parent.commit();
     pump(&conn, &mut display, &mut state, &mut eq, &mut cdata);
 
     let hit_reset = state
@@ -6653,6 +6655,7 @@ fn drag_unmaximize_without_natural_geometry_sends_unmaximized_configure() {
     state.views[0].natural_geometry = None;
     state.views[0].constrained_outer = Some(Rectangle::new(Point::new(0, 0), Size::new(1280, 720)));
     state.views[0].toplevel.set_maximized(true);
+    state.views[0].toplevel.set_pending_size(Some((1280, 720)));
     state.views[0].location = Point::new(0, 30);
     state.interactive_move = Some(gefach::state::InteractiveMove {
         view_id: id,
@@ -6665,6 +6668,7 @@ fn drag_unmaximize_without_natural_geometry_sends_unmaximized_configure() {
     assert!(!state.views[0].maximized.is_any());
     assert!(state.views[0].constrained_outer.is_none());
     assert!(!state.views[0].toplevel.inner.lock().unwrap().maximized);
+    assert!(state.views[0].toplevel.inner.lock().unwrap().pending_size.is_none());
     let mv = state.interactive_move.as_ref().unwrap();
     assert_eq!(mv.start_cursor, Point::from((400.0, 300.0)));
     assert_eq!(mv.start_location, state.views[0].location);
@@ -7079,4 +7083,417 @@ fn snap_preview_animation_lifecycle_and_edge_switch() {
     assert_eq!(done_rect, target);
     assert!((done_color.a - full_fill_a).abs() < 1e-4);
     assert!(state.snap_preview_animating_rect().is_none());
+}
+
+#[test]
+fn subsurface_sync_caches_commits_and_position_until_parent_commit() {
+    use std::os::unix::io::AsFd;
+    use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
+
+    use gefach::output::{OutputModeInfo, OutputState};
+    use gefach::render::{RenderItem, collect_output_render_items};
+    use gefach::state::{GefachClientState, GefachState};
+    use gefach::wayland::compositor::{SurfaceData, surface_hit_test};
+    use wayland_client::protocol::{
+        wl_buffer, wl_callback, wl_compositor, wl_registry, wl_shm, wl_shm_pool, wl_subcompositor,
+        wl_subsurface, wl_surface,
+    };
+    use wayland_client::{Connection, Dispatch, Proxy, QueueHandle};
+    use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
+    use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+    use wayland_server::Display;
+
+    #[derive(Default)]
+    struct Cli {
+        comp: Option<wl_compositor::WlCompositor>,
+        subcomp: Option<wl_subcompositor::WlSubcompositor>,
+        shm: Option<wl_shm::WlShm>,
+        wm: Option<xdg_wm_base::XdgWmBase>,
+        viewporter: Option<wp_viewporter::WpViewporter>,
+        released: Vec<u32>,
+        frame_done: u32,
+    }
+    impl Dispatch<wl_registry::WlRegistry, ()> for Cli {
+        fn event(
+            c: &mut Self,
+            reg: &wl_registry::WlRegistry,
+            ev: wl_registry::Event,
+            _: &(),
+            _: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            if let wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } = ev
+            {
+                match interface.as_str() {
+                    "wl_compositor" => c.comp = Some(reg.bind(name, version.min(4), qh, ())),
+                    "wl_subcompositor" => c.subcomp = Some(reg.bind(name, 1, qh, ())),
+                    "wl_shm" => c.shm = Some(reg.bind(name, 1, qh, ())),
+                    "xdg_wm_base" => c.wm = Some(reg.bind(name, version.min(5), qh, ())),
+                    "wp_viewporter" => c.viewporter = Some(reg.bind(name, 1, qh, ())),
+                    _ => {}
+                }
+            }
+        }
+    }
+    impl Dispatch<wl_compositor::WlCompositor, ()> for Cli {
+        fn event(
+            _: &mut Self,
+            _: &wl_compositor::WlCompositor,
+            _: wl_compositor::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<wl_subcompositor::WlSubcompositor, ()> for Cli {
+        fn event(
+            _: &mut Self,
+            _: &wl_subcompositor::WlSubcompositor,
+            _: wl_subcompositor::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<wl_surface::WlSurface, ()> for Cli {
+        fn event(
+            _: &mut Self,
+            _: &wl_surface::WlSurface,
+            _: wl_surface::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<wl_subsurface::WlSubsurface, ()> for Cli {
+        fn event(
+            _: &mut Self,
+            _: &wl_subsurface::WlSubsurface,
+            _: wl_subsurface::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<wl_shm::WlShm, ()> for Cli {
+        fn event(
+            _: &mut Self,
+            _: &wl_shm::WlShm,
+            _: wl_shm::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<wl_shm_pool::WlShmPool, ()> for Cli {
+        fn event(
+            _: &mut Self,
+            _: &wl_shm_pool::WlShmPool,
+            _: wl_shm_pool::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<wl_buffer::WlBuffer, ()> for Cli {
+        fn event(
+            c: &mut Self,
+            buf: &wl_buffer::WlBuffer,
+            ev: wl_buffer::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if matches!(ev, wl_buffer::Event::Release) {
+                c.released.push(buf.id().protocol_id());
+            }
+        }
+    }
+    impl Dispatch<wl_callback::WlCallback, ()> for Cli {
+        fn event(
+            c: &mut Self,
+            _: &wl_callback::WlCallback,
+            ev: wl_callback::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if matches!(ev, wl_callback::Event::Done { .. }) {
+                c.frame_done += 1;
+            }
+        }
+    }
+    impl Dispatch<xdg_wm_base::XdgWmBase, ()> for Cli {
+        fn event(
+            _: &mut Self,
+            wm: &xdg_wm_base::XdgWmBase,
+            ev: xdg_wm_base::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let xdg_wm_base::Event::Ping {
+                serial,
+            } = ev
+            {
+                wm.pong(serial);
+            }
+        }
+    }
+    impl Dispatch<xdg_surface::XdgSurface, ()> for Cli {
+        fn event(
+            _: &mut Self,
+            xs: &xdg_surface::XdgSurface,
+            ev: xdg_surface::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let xdg_surface::Event::Configure {
+                serial,
+            } = ev
+            {
+                xs.ack_configure(serial);
+            }
+        }
+    }
+    impl Dispatch<xdg_toplevel::XdgToplevel, ()> for Cli {
+        fn event(
+            _: &mut Self,
+            _: &xdg_toplevel::XdgToplevel,
+            _: xdg_toplevel::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<wp_viewporter::WpViewporter, ()> for Cli {
+        fn event(
+            _: &mut Self,
+            _: &wp_viewporter::WpViewporter,
+            _: wp_viewporter::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<wp_viewport::WpViewport, ()> for Cli {
+        fn event(
+            _: &mut Self,
+            _: &wp_viewport::WpViewport,
+            _: wp_viewport::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut display: Display<GefachState> = Display::new().unwrap();
+    let mut dh = display.handle();
+    let mut state = GefachState::new(
+        dh.clone(),
+        "test-subsurface-sync".to_string(),
+        None,
+        Some(tmp.path().to_path_buf()),
+        false,
+    );
+    let mode = OutputModeInfo {
+        width: 800,
+        height: 600,
+        refresh_mhz: 60_000,
+        preferred: true,
+    };
+    state.outputs.push(OutputState::new(
+        &dh,
+        "OUT".to_string(),
+        "out".to_string(),
+        (300, 200),
+        gefach::types::Subpixel::None,
+        vec![mode],
+        mode,
+        Point::new(0, 0),
+        Transform::Normal,
+        1.0,
+        true,
+    ));
+    state.refresh_outputs_and_notify();
+
+    let (srv_sock, cli_sock) = UnixStream::pair().unwrap();
+    dh.insert_client(srv_sock, Arc::new(GefachClientState::default())).unwrap();
+    let conn = Connection::from_socket(cli_sock).unwrap();
+    let mut eq = conn.new_event_queue::<Cli>();
+    let qh = eq.handle();
+    let mut cli = Cli::default();
+    let _reg = conn.display().get_registry(&qh, ());
+
+    let pump = |conn: &Connection,
+                display: &mut Display<GefachState>,
+                state: &mut GefachState,
+                eq: &mut wayland_client::EventQueue<Cli>,
+                cli: &mut Cli| {
+        for _ in 0..3 {
+            let _ = conn.flush();
+            let _ = display.dispatch_clients(state);
+            let _ = display.flush_clients();
+            let _ = eq.dispatch_pending(cli);
+            let _ = conn.prepare_read().and_then(|g| g.read().ok());
+            let _ = eq.dispatch_pending(cli);
+        }
+    };
+    pump(&conn, &mut display, &mut state, &mut eq, &mut cli);
+
+    let len = (200 * 150 * 4) as usize;
+    let file = tempfile::tempfile().unwrap();
+    file.set_len(len as u64).unwrap();
+    let pool = cli.shm.as_ref().unwrap().create_pool(file.as_fd(), len as i32, &qh, ());
+    let p_buf = pool.create_buffer(0, 100, 100, 400, wl_shm::Format::Argb8888, &qh, ());
+    let c_buf1 = pool.create_buffer(0, 200, 150, 800, wl_shm::Format::Argb8888, &qh, ());
+    let c_buf2 = pool.create_buffer(0, 160, 120, 640, wl_shm::Format::Argb8888, &qh, ());
+    let c_buf3 = pool.create_buffer(0, 80, 60, 320, wl_shm::Format::Argb8888, &qh, ());
+
+    let parent = cli.comp.as_ref().unwrap().create_surface(&qh, ());
+    let xs = cli.wm.as_ref().unwrap().get_xdg_surface(&parent, &qh, ());
+    let _tl = xs.get_toplevel(&qh, ());
+    xs.set_window_geometry(0, 0, 100, 100);
+    parent.attach(Some(&p_buf), 0, 0);
+    parent.commit();
+
+    let child = cli.comp.as_ref().unwrap().create_surface(&qh, ());
+    let sub = cli.subcomp.as_ref().unwrap().get_subsurface(&child, &parent, &qh, ());
+    let vp = cli.viewporter.as_ref().unwrap().get_viewport(&child, &qh, ());
+    pump(&conn, &mut display, &mut state, &mut eq, &mut cli);
+
+    let srv_parent = state.views[0].toplevel.wl_surface();
+    let srv_child =
+        SurfaceData::of(&srv_parent).unwrap().inner.lock().unwrap().subsurfaces[0].clone();
+
+    // New subsurface starts synchronized: child commit & set_position must not apply yet.
+    sub.set_position(15, 25);
+    vp.set_source(0.0, 0.0, 120.0, 90.0);
+    child.attach(Some(&c_buf1), 0, 0);
+    child.commit();
+    pump(&conn, &mut display, &mut state, &mut eq, &mut cli);
+
+    {
+        let st = SurfaceData::of(&srv_child).unwrap();
+        let cst = st.inner.lock().unwrap();
+        assert_eq!(cst.subsurface_pos, Point::new(0, 0));
+        assert_eq!(cst.logical_size(), Size::new(0, 0));
+        assert!(cst.buffer.is_none());
+    }
+
+    // Replacing a cached buffer while still synced immediately releases the superseded buffer.
+    child.attach(Some(&c_buf2), 0, 0);
+    let _cb = child.frame(&qh, ());
+    child.commit();
+    pump(&conn, &mut display, &mut state, &mut eq, &mut cli);
+    assert!(
+        cli.released.contains(&c_buf1.id().protocol_id()),
+        "superseded buffer in synced cache must be released"
+    );
+    assert!(SurfaceData::of(&srv_child).unwrap().inner.lock().unwrap().buffer.is_none());
+
+    // Parent commit atomically applies child's position, viewport_src size (not 160x120), buffer, and frame cb.
+    parent.commit();
+    pump(&conn, &mut display, &mut state, &mut eq, &mut cli);
+    {
+        let st = SurfaceData::of(&srv_child).unwrap();
+        let cst = st.inner.lock().unwrap();
+        assert_eq!(cst.subsurface_pos, Point::new(15, 25));
+        assert_eq!(cst.logical_size(), Size::new(120, 90));
+        assert!(cst.buffer.is_some());
+    }
+    state.send_queued_frame_callbacks(1);
+    pump(&conn, &mut display, &mut state, &mut eq, &mut cli);
+    assert_eq!(cli.frame_done, 1);
+
+    // place_below(parent) is double-buffered on parent commit and affects both render order and hit-testing.
+    sub.place_below(&parent);
+    pump(&conn, &mut display, &mut state, &mut eq, &mut cli);
+    let before_commit = collect_output_render_items(&mut state, "OUT", false);
+    let p_pos = before_commit
+        .iter()
+        .position(|i| matches!(i, RenderItem::Surface { surface, .. } if surface == &srv_parent))
+        .unwrap();
+    let c_pos = before_commit
+        .iter()
+        .position(|i| matches!(i, RenderItem::Surface { surface, .. } if surface == &srv_child))
+        .unwrap();
+    assert!(c_pos > p_pos, "place_below must wait for parent commit");
+
+    parent.commit();
+    pump(&conn, &mut display, &mut state, &mut eq, &mut cli);
+    let after_below = collect_output_render_items(&mut state, "OUT", false);
+    let p_pos = after_below
+        .iter()
+        .position(|i| matches!(i, RenderItem::Surface { surface, .. } if surface == &srv_parent))
+        .unwrap();
+    let c_pos = after_below
+        .iter()
+        .position(|i| matches!(i, RenderItem::Surface { surface, .. } if surface == &srv_child))
+        .unwrap();
+    assert!(c_pos < p_pos, "place_below must render child behind parent");
+    assert_eq!(
+        surface_hit_test(&srv_parent, Point::from((30.0, 40.0))).map(|(s, _)| s),
+        Some(srv_parent.clone())
+    );
+
+    sub.place_above(&parent);
+    parent.commit();
+    pump(&conn, &mut display, &mut state, &mut eq, &mut cli);
+    let after_above = collect_output_render_items(&mut state, "OUT", false);
+    let p_pos = after_above
+        .iter()
+        .position(|i| matches!(i, RenderItem::Surface { surface, .. } if surface == &srv_parent))
+        .unwrap();
+    let c_pos = after_above
+        .iter()
+        .position(|i| matches!(i, RenderItem::Surface { surface, .. } if surface == &srv_child))
+        .unwrap();
+    assert!(c_pos > p_pos, "place_above must render child above parent");
+    assert_eq!(
+        surface_hit_test(&srv_parent, Point::from((30.0, 40.0))).map(|(s, _)| s),
+        Some(srv_child.clone())
+    );
+
+    // set_desync flushes cached state immediately, while set_position stays double-buffered.
+    vp.set_source(0.0, 0.0, 80.0, 60.0);
+    child.attach(Some(&c_buf3), 0, 0);
+    child.commit();
+    pump(&conn, &mut display, &mut state, &mut eq, &mut cli);
+    assert_eq!(SurfaceData::logical_size(&srv_child), Size::new(120, 90));
+    sub.set_desync();
+    pump(&conn, &mut display, &mut state, &mut eq, &mut cli);
+    assert_eq!(SurfaceData::logical_size(&srv_child), Size::new(80, 60));
+
+    sub.set_position(40, 50);
+    vp.set_source(0.0, 0.0, 40.0, 30.0);
+    child.commit();
+    pump(&conn, &mut display, &mut state, &mut eq, &mut cli);
+    assert_eq!(SurfaceData::logical_size(&srv_child), Size::new(40, 30));
+    assert_eq!(
+        SurfaceData::of(&srv_child).unwrap().inner.lock().unwrap().subsurface_pos,
+        Point::new(15, 25)
+    );
+    parent.commit();
+    pump(&conn, &mut display, &mut state, &mut eq, &mut cli);
+    assert_eq!(
+        SurfaceData::of(&srv_child).unwrap().inner.lock().unwrap().subsurface_pos,
+        Point::new(40, 50)
+    );
 }

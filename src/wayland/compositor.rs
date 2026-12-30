@@ -111,6 +111,18 @@ pub struct SurfacePending {
     pub tearing_async: Option<bool>,
 }
 
+#[derive(Debug, Clone)]
+pub enum SubsurfaceOrderOp {
+    Above {
+        child: Weak<WlSurface>,
+        sibling: Weak<WlSurface>,
+    },
+    Below {
+        child: Weak<WlSurface>,
+        sibling: Weak<WlSurface>,
+    },
+}
+
 #[derive(Debug)]
 pub struct SurfaceState {
     pub role: SurfaceRole,
@@ -131,8 +143,18 @@ pub struct SurfaceState {
     pub frame_callbacks: Vec<WlCallback>,
     pub pending: SurfacePending,
     pub subsurfaces: Vec<WlSurface>,
+    /// Leading entries in `subsurfaces` stacked below `self`.
+    pub subsurfaces_below_count: usize,
     pub subsurface_parent: Option<Weak<WlSurface>>,
     pub subsurface_pos: Point<i32, Logical>,
+    /// Double-buffered `wl_subsurface.set_position`, applied on parent commit.
+    pub pending_subsurface_pos: Option<Point<i32, Logical>>,
+    /// Wayland subsurfaces start synchronized; `set_desync` clears this.
+    pub subsurface_sync: bool,
+    /// Committed state cached while effectively synchronized.
+    pub cached: Option<SurfacePending>,
+    /// Double-buffered `place_above`/`place_below` operations, applied on parent commit.
+    pub pending_subsurface_order: Vec<SubsurfaceOrderOp>,
     pub fractional_scales: Vec<Weak<WpFractionalScaleV1>>,
     pub last_preferred_scale: Option<u32>,
     /// Premultiplied opacity from `wp_alpha_modifier_v1`. 1.0 is unchanged.
@@ -164,8 +186,13 @@ impl Default for SurfaceState {
             frame_callbacks: Vec::new(),
             pending: SurfacePending::default(),
             subsurfaces: Vec::new(),
+            subsurfaces_below_count: 0,
             subsurface_parent: None,
             subsurface_pos: Point::new(0, 0),
+            pending_subsurface_pos: None,
+            subsurface_sync: false,
+            cached: None,
+            pending_subsurface_order: Vec::new(),
             fractional_scales: Vec::new(),
             last_preferred_scale: None,
             alpha: 1.0,
@@ -211,10 +238,290 @@ fn buffer_is_opaque(buf: &WlBuffer) -> bool {
 
 impl SurfaceState {
     pub fn logical_size(&self) -> Size<i32, Logical> {
+        if self.buffer_px.0 <= 0 || self.buffer_px.1 <= 0 {
+            return Size::new(0, 0);
+        }
         if let Some((dw, dh)) = self.viewport_dst {
             return Size::new(dw.max(0), dh.max(0));
         }
+        if let Some((_, _, sw, sh)) = self.viewport_src {
+            return Size::new(sw.round().max(0.0) as i32, sh.round().max(0.0) as i32);
+        }
         self.buffer_size
+    }
+}
+
+pub fn is_effectively_synchronized(surface: &WlSurface) -> bool {
+    let mut cur = surface.clone();
+    for _ in 0..32 {
+        let Some(sd) = SurfaceData::of(&cur) else {
+            return false;
+        };
+        let (is_sub, sync, parent) = {
+            let st = sd.inner.lock().unwrap();
+            (st.role == SurfaceRole::Subsurface, st.subsurface_sync, st.subsurface_parent.clone())
+        };
+        if !is_sub {
+            return false;
+        }
+        if sync {
+            return true;
+        }
+        let Some(p) = parent.and_then(|w| w.upgrade().ok()) else {
+            return false;
+        };
+        cur = p;
+    }
+    false
+}
+
+fn merge_pending(dst: &mut SurfacePending, src: SurfacePending) -> Option<WlBuffer> {
+    let mut superseded = None;
+    if let Some(new_buf) = src.buffer {
+        if let Some(Some(old_buf)) = dst.buffer.take() {
+            if new_buf.as_ref() != Some(&old_buf) {
+                superseded = Some(old_buf);
+            }
+        }
+        dst.buffer = Some(new_buf);
+    }
+    if let Some((dx, dy)) = src.buffer_offset {
+        dst.buffer_offset = Some(match dst.buffer_offset {
+            Some((ox, oy)) => (ox.wrapping_add(dx), oy.wrapping_add(dy)),
+            None => (dx, dy),
+        });
+    }
+    if let Some(sc) = src.buffer_scale {
+        dst.buffer_scale = Some(sc);
+    }
+    if let Some(tf) = src.buffer_transform {
+        dst.buffer_transform = Some(tf);
+    }
+    dst.frame_callbacks.extend(src.frame_callbacks);
+    if let Some(vs) = src.viewport_src {
+        dst.viewport_src = Some(vs);
+    }
+    if let Some(vd) = src.viewport_dst {
+        dst.viewport_dst = Some(vd);
+    }
+    if let Some(ir) = src.input_region {
+        dst.input_region = Some(ir);
+    }
+    if let Some(mul) = src.alpha_multiplier {
+        dst.alpha_multiplier = Some(mul);
+    }
+    if let Some(tear) = src.tearing_async {
+        dst.tearing_async = Some(tear);
+    }
+    superseded
+}
+
+fn apply_pending_to_state(
+    st: &mut SurfaceState,
+    pending: SurfacePending,
+) -> (Option<WlBuffer>, bool) {
+    let scale_changed = pending.buffer_scale.is_some();
+    let transform_changed = pending.buffer_transform.is_some();
+    if let Some(sc) = pending.buffer_scale {
+        st.buffer_scale = sc.max(1);
+    }
+    if let Some(tf) = pending.buffer_transform {
+        st.buffer_transform = tf;
+    }
+    if let Some(vs) = pending.viewport_src {
+        st.viewport_src = vs;
+    }
+    if let Some(vd) = pending.viewport_dst {
+        st.viewport_dst = vd;
+    }
+    if let Some(ir) = pending.input_region {
+        st.input_region = ir;
+    }
+    if let Some(mul) = pending.alpha_multiplier {
+        st.alpha = (mul as f32) / (u32::MAX as f32);
+    }
+    if let Some(tear) = pending.tearing_async {
+        st.tearing_async = tear;
+    }
+    let queued_frame = !pending.frame_callbacks.is_empty();
+    st.frame_callbacks.extend(pending.frame_callbacks);
+    if let Some((dx, dy)) = pending.buffer_offset {
+        st.buffer_origin.0 = st.buffer_origin.0.wrapping_add(dx);
+        st.buffer_origin.1 = st.buffer_origin.1.wrapping_add(dy);
+    }
+    let mut released = None;
+    if let Some(maybe_buf) = pending.buffer {
+        if st.buffer.as_ref() != maybe_buf.as_ref() && !st.shm_released {
+            released = st.buffer.take();
+        }
+        st.shm_released = false;
+        if let Some(ref b) = maybe_buf {
+            let (bw, bh) = b.data::<BufferData>().map(BufferData::dimensions).unwrap_or((0, 0));
+            st.buffer_px = (bw, bh);
+            st.buffer_size = oriented_buffer_size(bw, bh, st.buffer_scale, st.buffer_transform);
+            st.buffer_opaque = buffer_is_opaque(b);
+        } else {
+            st.buffer_px = (0, 0);
+            st.buffer_size = Size::new(0, 0);
+            st.buffer_opaque = false;
+        }
+        st.buffer = maybe_buf;
+        st.commit_serial = st.commit_serial.wrapping_add(1);
+    } else if scale_changed || transform_changed {
+        let (bw, bh) = if st.buffer_px.0 > 0 && st.buffer_px.1 > 0 {
+            st.buffer_px
+        } else if let Some(ref b) = st.buffer {
+            b.data::<BufferData>().map(BufferData::dimensions).unwrap_or((0, 0))
+        } else {
+            (0, 0)
+        };
+        if bw > 0 && bh > 0 {
+            st.buffer_px = (bw, bh);
+            st.buffer_size = oriented_buffer_size(bw, bh, st.buffer_scale, st.buffer_transform);
+        }
+    }
+    (released, queued_frame)
+}
+
+fn remove_subsurface_child(pst: &mut SurfaceState, child: &WlSurface) {
+    let mut i = 0;
+    while i < pst.subsurfaces.len() {
+        if &pst.subsurfaces[i] == child {
+            pst.subsurfaces.remove(i);
+            if i < pst.subsurfaces_below_count {
+                pst.subsurfaces_below_count -= 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn apply_subsurface_order_ops(parent: &WlSurface, pst: &mut SurfaceState) {
+    let ops = std::mem::take(&mut pst.pending_subsurface_order);
+    for op in ops {
+        let (is_above, child_w, sibling_w) = match op {
+            SubsurfaceOrderOp::Above {
+                child,
+                sibling,
+            } => (true, child, sibling),
+            SubsurfaceOrderOp::Below {
+                child,
+                sibling,
+            } => (false, child, sibling),
+        };
+        let (Ok(child), Ok(sibling)) = (child_w.upgrade(), sibling_w.upgrade()) else {
+            continue;
+        };
+        if !child.is_alive() || !sibling.is_alive() || child == sibling {
+            continue;
+        }
+        if !pst.subsurfaces.contains(&child) {
+            continue;
+        }
+        remove_subsurface_child(pst, &child);
+        if sibling == *parent {
+            let idx = pst.subsurfaces_below_count.min(pst.subsurfaces.len());
+            pst.subsurfaces.insert(idx, child);
+            if !is_above {
+                pst.subsurfaces_below_count = idx + 1;
+            }
+        } else if let Some(sib_pos) = pst.subsurfaces.iter().position(|s| s == &sibling) {
+            let insert_at = if is_above {
+                sib_pos + 1
+            } else {
+                sib_pos
+            };
+            pst.subsurfaces.insert(insert_at, child);
+            if sib_pos < pst.subsurfaces_below_count {
+                pst.subsurfaces_below_count += 1;
+            }
+        } else {
+            pst.subsurfaces.push(child);
+        }
+    }
+}
+
+fn apply_committed_subsurfaces(state: &mut GefachState, parent: &WlSurface, depth: u8) {
+    if depth >= 32 {
+        return;
+    }
+    let Some(pd) = SurfaceData::of(parent) else {
+        return;
+    };
+    let children = {
+        let mut pst = pd.inner.lock().unwrap();
+        apply_subsurface_order_ops(parent, &mut pst);
+        pst.subsurfaces.clone()
+    };
+    for child in children {
+        let Some(cd) = SurfaceData::of(&child) else {
+            continue;
+        };
+        let (applied, should_recurse) = {
+            let mut cst = cd.inner.lock().unwrap();
+            if let Some(pos) = cst.pending_subsurface_pos.take() {
+                cst.subsurface_pos = pos;
+            }
+            if cst.subsurface_sync || cst.cached.is_some() {
+                if let Some(cached) = cst.cached.take() {
+                    let res = apply_pending_to_state(&mut cst, cached);
+                    (Some(res), true)
+                } else {
+                    (None, cst.subsurface_sync)
+                }
+            } else {
+                (None, false)
+            }
+        };
+        if let Some((old_buf, queued_frame)) = applied {
+            if let Some(buf) = old_buf {
+                if buf.is_alive() {
+                    buf.release();
+                }
+            }
+            if queued_frame {
+                state.note_frame_callback(&child);
+            }
+            crate::protocols::drm_ext::wait_acquire(state, &child);
+        }
+        if should_recurse {
+            apply_committed_subsurfaces(state, &child, depth + 1);
+        }
+    }
+}
+
+fn flush_desynced_subtree(state: &mut GefachState, surface: &WlSurface, depth: u8) {
+    if depth >= 32 {
+        return;
+    }
+    let Some(sd) = SurfaceData::of(surface) else {
+        return;
+    };
+    let (applied, children) = {
+        let mut st = sd.inner.lock().unwrap();
+        let applied = st.cached.take().map(|cached| apply_pending_to_state(&mut st, cached));
+        (applied, st.subsurfaces.clone())
+    };
+    if let Some((old_buf, queued_frame)) = applied {
+        if let Some(buf) = old_buf {
+            if buf.is_alive() {
+                buf.release();
+            }
+        }
+        if queued_frame {
+            state.note_frame_callback(surface);
+        }
+        crate::protocols::drm_ext::wait_acquire(state, surface);
+        apply_committed_subsurfaces(state, surface, depth + 1);
+        state.mark_all_outputs_dirty();
+    }
+    for child in children {
+        let desynced =
+            SurfaceData::of(&child).is_some_and(|cd| !cd.inner.lock().unwrap().subsurface_sync);
+        if desynced {
+            flush_desynced_subtree(state, &child, depth + 1);
+        }
     }
 }
 
@@ -312,7 +619,7 @@ pub fn surface_hit_test(
     pt: Point<f64, Logical>,
 ) -> Option<(WlSurface, Point<f64, Logical>)> {
     let data = SurfaceData::of(surface)?;
-    let (self_hit, subs) = {
+    let (self_hit, below, above) = {
         let st = data.inner.lock().unwrap();
         let size = st.logical_size();
         let hit = size.w > 0
@@ -322,26 +629,42 @@ pub fn surface_hit_test(
         if st.subsurfaces.is_empty() {
             return hit.then(|| (surface.clone(), pt));
         }
-        let list: Vec<(WlSurface, Point<i32, Logical>)> = st
-            .subsurfaces
-            .iter()
-            .filter_map(|s| {
-                let sd = SurfaceData::of(s)?;
-                let pos = sd.inner.lock().unwrap().subsurface_pos;
-                Some((s.clone(), pos))
-            })
-            .collect();
-        (hit, list)
+        let below_count = st.subsurfaces_below_count.min(st.subsurfaces.len());
+        let mut below = Vec::with_capacity(below_count);
+        let mut above = Vec::with_capacity(st.subsurfaces.len() - below_count);
+        for (idx, s) in st.subsurfaces.iter().enumerate() {
+            let Some(sd) = SurfaceData::of(s) else {
+                continue;
+            };
+            let pos = sd.inner.lock().unwrap().subsurface_pos;
+            if idx < below_count {
+                below.push((s.clone(), pos));
+            } else {
+                above.push((s.clone(), pos));
+            }
+        }
+        (hit, below, above)
     };
 
-    for (sub, pos) in subs.into_iter().rev() {
+    for (sub, pos) in above.into_iter().rev() {
         let sub_pt = Point::new(pt.x - pos.x as f64, pt.y - pos.y as f64);
         if let Some(hit) = surface_hit_test(&sub, sub_pt) {
             return Some(hit);
         }
     }
 
-    self_hit.then(|| (surface.clone(), pt))
+    if self_hit {
+        return Some((surface.clone(), pt));
+    }
+
+    for (sub, pos) in below.into_iter().rev() {
+        let sub_pt = Point::new(pt.x - pos.x as f64, pt.y - pos.y as f64);
+        if let Some(hit) = surface_hit_test(&sub, sub_pt) {
+            return Some(hit);
+        }
+    }
+
+    None
 }
 
 pub struct CompositorState {
@@ -523,76 +846,41 @@ impl Dispatch<WlSurface, SurfaceData> for GefachState {
                 data.inner.lock().unwrap().pending.input_region = Some(snapshot);
             }
             wl_surface::Request::Commit => {
-                let (old_buf, queued_frame) = {
+                if is_effectively_synchronized(resource) {
+                    let superseded = {
+                        let mut st = data.inner.lock().unwrap();
+                        let pending = std::mem::take(&mut st.pending);
+                        if let Some(ref mut cached) = st.cached {
+                            merge_pending(cached, pending)
+                        } else {
+                            st.cached = Some(pending);
+                            None
+                        }
+                    };
+                    if let Some(buf) = superseded {
+                        if buf.is_alive() {
+                            buf.release();
+                        }
+                    }
+                    return;
+                }
+                let (superseded, old_buf, queued_frame) = {
                     let mut st = data.inner.lock().unwrap();
                     let pending = std::mem::take(&mut st.pending);
-                    let scale_changed = pending.buffer_scale.is_some();
-                    let transform_changed = pending.buffer_transform.is_some();
-                    if let Some(sc) = pending.buffer_scale {
-                        st.buffer_scale = sc.max(1);
-                    }
-                    if let Some(tf) = pending.buffer_transform {
-                        st.buffer_transform = tf;
-                    }
-                    if let Some(vs) = pending.viewport_src {
-                        st.viewport_src = vs;
-                    }
-                    if let Some(vd) = pending.viewport_dst {
-                        st.viewport_dst = vd;
-                    }
-                    if let Some(ir) = pending.input_region {
-                        st.input_region = ir;
-                    }
-                    if let Some(mul) = pending.alpha_multiplier {
-                        st.alpha = (mul as f32) / (u32::MAX as f32);
-                    }
-                    if let Some(tear) = pending.tearing_async {
-                        st.tearing_async = tear;
-                    }
-                    let queued_frame = !pending.frame_callbacks.is_empty();
-                    st.frame_callbacks.extend(pending.frame_callbacks);
-                    if let Some((dx, dy)) = pending.buffer_offset {
-                        st.buffer_origin.0 = st.buffer_origin.0.wrapping_add(dx);
-                        st.buffer_origin.1 = st.buffer_origin.1.wrapping_add(dy);
-                    }
-                    let mut released = None;
-                    if let Some(maybe_buf) = pending.buffer {
-                        if st.buffer.as_ref() != maybe_buf.as_ref() && !st.shm_released {
-                            released = st.buffer.take();
-                        }
-                        st.shm_released = false;
-                        if let Some(ref b) = maybe_buf {
-                            let (bw, bh) = b
-                                .data::<BufferData>()
-                                .map(BufferData::dimensions)
-                                .unwrap_or((0, 0));
-                            st.buffer_px = (bw, bh);
-                            st.buffer_size =
-                                oriented_buffer_size(bw, bh, st.buffer_scale, st.buffer_transform);
-                            st.buffer_opaque = buffer_is_opaque(b);
-                        } else {
-                            st.buffer_px = (0, 0);
-                            st.buffer_size = Size::new(0, 0);
-                            st.buffer_opaque = false;
-                        }
-                        st.buffer = maybe_buf;
-                        st.commit_serial = st.commit_serial.wrapping_add(1);
-                    } else if scale_changed || transform_changed {
-                        let (bw, bh) = if st.buffer_px.0 > 0 && st.buffer_px.1 > 0 {
-                            st.buffer_px
-                        } else if let Some(ref b) = st.buffer {
-                            b.data::<BufferData>().map(BufferData::dimensions).unwrap_or((0, 0))
-                        } else {
-                            (0, 0)
-                        };
-                        if bw > 0 && bh > 0 {
-                            st.buffer_px = (bw, bh);
-                            st.buffer_size =
-                                oriented_buffer_size(bw, bh, st.buffer_scale, st.buffer_transform);
-                        }
-                    }
-                    (released, queued_frame)
+                    let (superseded, combined) = if let Some(mut cached) = st.cached.take() {
+                        let sup = merge_pending(&mut cached, pending);
+                        (sup, cached)
+                    } else {
+                        (None, pending)
+                    };
+                    let (released, queued) = apply_pending_to_state(&mut st, combined);
+                    (superseded, released, queued)
                 };
+                if let Some(buf) = superseded {
+                    if buf.is_alive() {
+                        buf.release();
+                    }
+                }
                 if let Some(buf) = old_buf {
                     if buf.is_alive() {
                         buf.release();
@@ -601,21 +889,24 @@ impl Dispatch<WlSurface, SurfaceData> for GefachState {
                 if queued_frame {
                     state.note_frame_callback(resource);
                 }
+                apply_committed_subsurfaces(state, resource, 0);
                 state.on_surface_commit(resource);
                 crate::protocols::drm_ext::wait_acquire(state, resource);
             }
             wl_surface::Request::Destroy => {
-                data.inner.lock().unwrap().buffer = None;
-                let parent = data
-                    .inner
-                    .lock()
-                    .unwrap()
-                    .subsurface_parent
-                    .take()
-                    .and_then(|w| w.upgrade().ok());
+                let parent = {
+                    let mut st = data.inner.lock().unwrap();
+                    st.buffer = None;
+                    st.pending.buffer = None;
+                    st.cached = None;
+                    st.pending_subsurface_order.clear();
+                    st.pending_subsurface_pos = None;
+                    st.subsurface_sync = false;
+                    st.subsurface_parent.take().and_then(|w| w.upgrade().ok())
+                };
                 if let Some(p) = parent {
                     if let Some(pd) = SurfaceData::of(&p) {
-                        pd.inner.lock().unwrap().subsurfaces.retain(|s| s != resource);
+                        remove_subsurface_child(&mut pd.inner.lock().unwrap(), resource);
                     }
                 }
                 crate::xwayland::on_destroy(state, resource);
@@ -638,6 +929,13 @@ impl Dispatch<WlSurface, SurfaceData> for GefachState {
         let is_layer = {
             let mut st = data.inner.lock().unwrap();
             st.buffer = None;
+            st.pending.buffer = None;
+            st.cached = None;
+            st.pending_subsurface_order.clear();
+            st.pending_subsurface_pos = None;
+            st.subsurface_sync = false;
+            st.subsurfaces.clear();
+            st.subsurfaces_below_count = 0;
             matches!(st.role, SurfaceRole::LayerSurface)
         };
         if is_layer {
@@ -679,6 +977,9 @@ impl Dispatch<WlSubcompositor, ()> for GefachState {
                 let mut st = sd.inner.lock().unwrap();
                 st.role = SurfaceRole::Subsurface;
                 st.subsurface_parent = Some(parent.downgrade());
+                st.subsurface_sync = true;
+                st.pending_subsurface_pos = None;
+                st.cached = None;
             }
             if let Some(pd) = SurfaceData::of(&parent) {
                 let mut pst = pd.inner.lock().unwrap();
@@ -693,7 +994,7 @@ impl Dispatch<WlSubcompositor, ()> for GefachState {
 
 impl Dispatch<WlSubsurface, WlSurface> for GefachState {
     fn request(
-        _state: &mut Self,
+        state: &mut Self,
         _client: &Client,
         _resource: &WlSubsurface,
         request: wl_subsurface::Request,
@@ -707,7 +1008,7 @@ impl Dispatch<WlSubsurface, WlSurface> for GefachState {
                 y,
             } => {
                 if let Some(sd) = SurfaceData::of(surface) {
-                    sd.inner.lock().unwrap().subsurface_pos = Point::new(x, y);
+                    sd.inner.lock().unwrap().pending_subsurface_pos = Some(Point::new(x, y));
                 }
             }
             wl_subsurface::Request::PlaceAbove {
@@ -718,15 +1019,12 @@ impl Dispatch<WlSubsurface, WlSurface> for GefachState {
                     .and_then(|w| w.upgrade().ok())
                 {
                     if let Some(pd) = SurfaceData::of(&parent) {
-                        let mut pst = pd.inner.lock().unwrap();
-                        pst.subsurfaces.retain(|s| s != surface);
-                        let pos = pst
-                            .subsurfaces
-                            .iter()
-                            .position(|s| s == &sibling)
-                            .map(|i| i + 1)
-                            .unwrap_or(pst.subsurfaces.len());
-                        pst.subsurfaces.insert(pos, surface.clone());
+                        pd.inner.lock().unwrap().pending_subsurface_order.push(
+                            SubsurfaceOrderOp::Above {
+                                child: surface.downgrade(),
+                                sibling: sibling.downgrade(),
+                            },
+                        );
                     }
                 }
             }
@@ -738,20 +1036,40 @@ impl Dispatch<WlSubsurface, WlSurface> for GefachState {
                     .and_then(|w| w.upgrade().ok())
                 {
                     if let Some(pd) = SurfaceData::of(&parent) {
-                        let mut pst = pd.inner.lock().unwrap();
-                        pst.subsurfaces.retain(|s| s != surface);
-                        let pos = pst.subsurfaces.iter().position(|s| s == &sibling).unwrap_or(0);
-                        pst.subsurfaces.insert(pos, surface.clone());
+                        pd.inner.lock().unwrap().pending_subsurface_order.push(
+                            SubsurfaceOrderOp::Below {
+                                child: surface.downgrade(),
+                                sibling: sibling.downgrade(),
+                            },
+                        );
                     }
                 }
             }
+            wl_subsurface::Request::SetSync => {
+                if let Some(sd) = SurfaceData::of(surface) {
+                    sd.inner.lock().unwrap().subsurface_sync = true;
+                }
+            }
+            wl_subsurface::Request::SetDesync => {
+                let was_sync = is_effectively_synchronized(surface);
+                if let Some(sd) = SurfaceData::of(surface) {
+                    sd.inner.lock().unwrap().subsurface_sync = false;
+                }
+                if was_sync && !is_effectively_synchronized(surface) {
+                    flush_desynced_subtree(state, surface, 0);
+                }
+            }
             wl_subsurface::Request::Destroy => {
-                if let Some(parent) = SurfaceData::of(surface)
-                    .and_then(|d| d.inner.lock().unwrap().subsurface_parent.take())
-                    .and_then(|w| w.upgrade().ok())
-                {
+                let parent = SurfaceData::of(surface).and_then(|d| {
+                    let mut st = d.inner.lock().unwrap();
+                    st.subsurface_sync = false;
+                    st.pending_subsurface_pos = None;
+                    st.cached = None;
+                    st.subsurface_parent.take().and_then(|w| w.upgrade().ok())
+                });
+                if let Some(parent) = parent {
                     if let Some(pd) = SurfaceData::of(&parent) {
-                        pd.inner.lock().unwrap().subsurfaces.retain(|s| s != surface);
+                        remove_subsurface_child(&mut pd.inner.lock().unwrap(), surface);
                     }
                 }
             }
@@ -814,7 +1132,7 @@ impl Dispatch<WpViewport, WlSurface> for GefachState {
                 height,
             } => {
                 let mut st = sd.inner.lock().unwrap();
-                if x < 0.0 || y < 0.0 || width < 0.0 || height < 0.0 {
+                if x < 0.0 || y < 0.0 || width <= 0.0 || height <= 0.0 {
                     st.pending.viewport_src = Some(None);
                 } else {
                     st.pending.viewport_src = Some(Some((x, y, width, height)));

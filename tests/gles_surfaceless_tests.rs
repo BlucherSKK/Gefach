@@ -404,20 +404,27 @@ fn all_eight_buffer_transforms_and_viewport_source_crop_pixel_exact() {
         }
     }
 
-    // Corners of the 4x4 are the four colours. The 2x2 crop at (2, 2) is the
-    // same four colours, one pixel each, so a 64x64 destination has four quadrants.
+    // Corners of the 4x4 are the four colours. Verify all 8 buffer_transforms
+    // across the full 4x4 buffer mapped onto a 64x64 destination.
     let mut pix = vec![[0u8, 0u8, 0u8]; 16];
     pix[0] = [255, 0, 0];
+    pix[1] = [255, 0, 0];
+    pix[4] = [255, 0, 0];
+    pix[5] = [255, 0, 0];
+    pix[2] = [0, 255, 0];
     pix[3] = [0, 255, 0];
+    pix[6] = [0, 255, 0];
+    pix[7] = [0, 255, 0];
+    pix[8] = [0, 0, 255];
+    pix[9] = [0, 0, 255];
     pix[12] = [0, 0, 255];
+    pix[13] = [0, 0, 255];
+    pix[10] = [255, 255, 255];
+    pix[11] = [255, 255, 255];
+    pix[14] = [255, 255, 255];
     pix[15] = [255, 255, 255];
-    pix[2 + 2 * 4] = [255, 0, 0];
-    pix[3 + 2 * 4] = [0, 255, 0];
-    pix[2 + 3 * 4] = [0, 0, 255];
-    pix[3 + 3 * 4] = [255, 255, 255];
     let bytes: Vec<u8> = pix.iter().flat_map(|c| xrgb(c[0], c[1], c[2])).collect();
     commit_shm(&mut link, &surface, &bytes, 4, 4, wl_shm::Format::Xrgb8888);
-    viewport.set_source(2.0, 2.0, 2.0, 2.0);
     viewport.set_destination(64, 64);
 
     let expect = [
@@ -460,6 +467,109 @@ fn all_eight_buffer_transforms_and_viewport_source_crop_pixel_exact() {
         assert!(near(got.2, bl), "{tf:?} bottom-left {:?} != {bl:?}", got.2);
         assert!(near(got.3, br), "{tf:?} bottom-right {:?} != {br:?}", got.3);
     }
+
+    // set_source is in post-transform, post-scale surface-local coordinates.
+    // On _90, top-left quadrant (0, 0, 2, 2) of the rotated 4x4 buffer is green ([0, 255, 0]).
+    surface.set_buffer_transform(ClientTransform::_90);
+    viewport.set_source(0.0, 0.0, 2.0, 2.0);
+    viewport.set_destination(64, 64);
+    surface.commit();
+    pump(&mut display, &mut state, &mut link);
+    gl.render(
+        Transform::Normal,
+        clear,
+        &[RenderItem::Surface {
+            surface: server.clone(),
+            pos: Point::new(0, 0),
+            size: Size::new(64, 64),
+            clip: None,
+        }],
+    );
+    let (frame, w, _) = gl.pixels(Transform::Normal);
+    assert!(near(sample(&frame, w, 32, 32), [0, 255, 0]), "_90 source crop should sample green");
+
+    // At buffer_scale=2 on Normal, 4x4 buffer is 2x2 logical, so (1, 1, 1, 1) samples the
+    // bottom-right white quadrant (not a zoomed-in corner of the top-left red quadrant).
+    surface.set_buffer_transform(ClientTransform::Normal);
+    surface.set_buffer_scale(2);
+    viewport.set_source(1.0, 1.0, 1.0, 1.0);
+    viewport.set_destination(64, 64);
+    surface.commit();
+    pump(&mut display, &mut state, &mut link);
+    gl.render(
+        Transform::Normal,
+        clear,
+        &[RenderItem::Surface {
+            surface: server.clone(),
+            pos: Point::new(0, 0),
+            size: Size::new(64, 64),
+            clip: None,
+        }],
+    );
+    let (frame, w, _) = gl.pixels(Transform::Normal);
+    assert!(
+        near(sample(&frame, w, 32, 32), [255, 255, 255]),
+        "scale=2 source crop should sample bottom-right white, got {:?}",
+        sample(&frame, w, 32, 32)
+    );
+}
+
+#[test]
+fn viewport_source_without_destination_uses_source_size_without_stretching() {
+    let _gl_guard = gl_lock();
+    let (mut display, mut state, _tmp) = fresh("gles-vp-src-only");
+    let mut link = connect(&mut display, &mut state);
+    let qh = link.eq.handle();
+    let surface = link.app.compositor.as_ref().unwrap().create_surface(&qh, ());
+    let viewport = link.app.viewporter.as_ref().unwrap().get_viewport(&surface, &qh, ());
+
+    let (bw, bh) = (128i32, 128i32);
+    let mut pixels = Vec::with_capacity((bw * bh * 4) as usize);
+    for y in 0..bh {
+        for x in 0..bw {
+            if x < 64 && y < 64 {
+                pixels.extend_from_slice(&xrgb(255, 0, 0));
+            } else {
+                pixels.extend_from_slice(&xrgb(0, 255, 0));
+            }
+        }
+    }
+    commit_shm(&mut link, &surface, &pixels, bw, bh, wl_shm::Format::Xrgb8888);
+    viewport.set_source(0.0, 0.0, 64.0, 64.0);
+    viewport.set_destination(-1, -1);
+    surface.commit();
+    pump(&mut display, &mut state, &mut link);
+
+    let server = server_surface(&display, &link, &surface);
+    let logical = SurfaceData::logical_size(&server);
+    assert_eq!(logical, Size::new(64, 64));
+
+    let mut gl = Gl::new(128, 128);
+    let clear = Color32F::new(0.0, 0.0, 1.0, 1.0);
+    for clip in [None, Some(gefach::types::Rectangle::new(Point::new(0, 0), Size::new(64, 64)))] {
+        gl.render(
+            Transform::Normal,
+            clear,
+            &[RenderItem::Surface {
+                surface: server.clone(),
+                pos: Point::new(0, 0),
+                size: logical,
+                clip,
+            }],
+        );
+        let (frame, w, _) = gl.pixels(Transform::Normal);
+        assert!(near(sample(&frame, w, 32, 32), [255, 0, 0]), "clip={clip:?} top-left red");
+        assert!(near(sample(&frame, w, 96, 32), [0, 0, 255]), "clip={clip:?} right stays blue");
+        assert!(near(sample(&frame, w, 32, 96), [0, 0, 255]), "clip={clip:?} bottom stays blue");
+        assert!(near(sample(&frame, w, 96, 96), [0, 0, 255]), "clip={clip:?} corner stays blue");
+    }
+
+    // Attaching a null buffer must report logical_size 0x0 even with viewport_dst set.
+    viewport.set_destination(64, 64);
+    surface.attach(None, 0, 0);
+    surface.commit();
+    pump(&mut display, &mut state, &mut link);
+    assert_eq!(SurfaceData::logical_size(&server), Size::new(0, 0));
 }
 
 #[test]

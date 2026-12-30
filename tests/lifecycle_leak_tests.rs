@@ -551,6 +551,9 @@ fn dropping_display_with_connected_clients_leaves_no_resource_cycles() {
     drop(qh);
 
     settle(&mut display, &mut state, &mut [&mut link]);
+    // Queue a pending order op targeting the parent without committing parent_wl.
+    _subsurface.place_below(&parent_wl);
+    settle(&mut display, &mut state, &mut [&mut link]);
 
     let weak_toplevel = Arc::downgrade(&state.views[0].toplevel.inner);
     let weak_xdg_surface = {

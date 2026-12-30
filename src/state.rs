@@ -1916,7 +1916,7 @@ impl GefachState {
                 let dist = dx.abs().max(dy.abs());
                 if is_max && dist > self.rc.unmaximize_threshold {
                     // Unmaximize centered under cursor
-                    let saved = self.views[idx].natural_geometry;
+                    let saved = self.views[idx].natural_geometry.take();
                     self.views[idx].maximized = MaximizeState::default();
                     self.views[idx].tiled = None;
                     self.views[idx].constrained_outer = None;
@@ -1929,6 +1929,7 @@ impl GefachState {
                         mv.start_cursor = cursor;
                         self.views[idx].location = mv.start_location;
                     } else {
+                        self.views[idx].toplevel.set_pending_size(None);
                         self.views[idx].send_configure(true, None);
                         mv.start_cursor = cursor;
                         mv.start_location = self.views[idx].location;
@@ -2312,6 +2313,7 @@ impl GefachState {
                 self.views[idx]
                     .send_configure(Some(view_id) == self.active_view_id, Some(nat.size));
             } else {
+                self.views[idx].toplevel.set_pending_size(None);
                 self.views[idx].send_configure(Some(view_id) == self.active_view_id, None);
             }
             self.views[idx].mark_ssd_dirty();
@@ -2403,6 +2405,7 @@ impl GefachState {
                 self.views[idx]
                     .send_configure(Some(view_id) == self.active_view_id, Some(nat.size));
             } else {
+                self.views[idx].toplevel.set_pending_size(None);
                 self.views[idx].send_configure(Some(view_id) == self.active_view_id, None);
             }
         }

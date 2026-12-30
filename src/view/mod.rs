@@ -218,47 +218,21 @@ impl View {
     }
 
     /// Bounding box covering both the SSD outer frame and the committed client surface
-    /// (including CSD shadow margins). When constrained, the surface rect is intersected
-    /// with `constrained_outer` so unrelated monitors are not dirtied.
+    /// (including child subsurfaces and CSD shadow margins). When constrained, surface
+    /// rects are intersected with `constrained_outer` so unrelated monitors are not dirtied.
     pub fn damage_bounds(&self, theme: &Theme, rc: &RcXml) -> Rectangle<i32, Logical> {
         let outer = self.outer_geometry(theme, rc);
         if self.shaded {
             return outer;
         }
-        let surf_size = self
-            .toplevel
-            .try_wl_surface()
-            .map(|s| crate::wayland::compositor::SurfaceData::logical_size(&s))
-            .unwrap_or_default();
-        if surf_size.w <= 0 || surf_size.h <= 0 {
+        let Some(surface) = self.toplevel.try_wl_surface() else {
             return outer;
-        }
-        let win_geo = self.toplevel.geometry();
-        let surf_rect = Rectangle::new(
-            Point::new(self.location.x - win_geo.loc.x, self.location.y - win_geo.loc.y),
-            surf_size,
-        );
-        let surf_visible = if let Some(bounds) = self.constrained_outer {
-            match surf_rect.intersection(bounds) {
-                Some(inter) => inter,
-                None => return outer,
-            }
-        } else {
-            surf_rect
         };
-        let min_x = outer.loc.x.min(surf_visible.loc.x);
-        let min_y = outer.loc.y.min(surf_visible.loc.y);
-        let max_x = outer
-            .loc
-            .x
-            .saturating_add(outer.size.w)
-            .max(surf_visible.loc.x.saturating_add(surf_visible.size.w));
-        let max_y = outer
-            .loc
-            .y
-            .saturating_add(outer.size.h)
-            .max(surf_visible.loc.y.saturating_add(surf_visible.size.h));
-        Rectangle::new(Point::new(min_x, min_y), Size::new(max_x - min_x, max_y - min_y))
+        let win_geo = self.toplevel.geometry();
+        let origin = Point::new(self.location.x - win_geo.loc.x, self.location.y - win_geo.loc.y);
+        let mut bounds = outer;
+        union_surface_tree_damage(&surface, origin, self.constrained_outer, &mut bounds, 0);
+        bounds
     }
 
     pub fn mark_ssd_dirty(&mut self) {
@@ -326,5 +300,60 @@ impl View {
         if self.natural_geometry.is_none() {
             self.natural_geometry = Some(self.client_geometry());
         }
+    }
+}
+
+fn union_surface_tree_damage(
+    surface: &wayland_server::protocol::wl_surface::WlSurface,
+    origin: Point<i32, Logical>,
+    constrained_outer: Option<Rectangle<i32, Logical>>,
+    bounds: &mut Rectangle<i32, Logical>,
+    depth: u8,
+) {
+    if depth >= 32 {
+        return;
+    }
+    let Some(sd) = crate::wayland::compositor::SurfaceData::of(surface) else {
+        return;
+    };
+    let (surf_size, children) = {
+        let st = sd.inner.lock().unwrap();
+        let sz = st.logical_size();
+        let subs: Vec<(wayland_server::protocol::wl_surface::WlSurface, Point<i32, Logical>)> = st
+            .subsurfaces
+            .iter()
+            .filter_map(|s| {
+                let csd = crate::wayland::compositor::SurfaceData::of(s)?;
+                let pos = csd.inner.lock().unwrap().subsurface_pos;
+                Some((s.clone(), pos))
+            })
+            .collect();
+        (sz, subs)
+    };
+    if surf_size.w > 0 && surf_size.h > 0 {
+        let surf_rect = Rectangle::new(origin, surf_size);
+        let visible = match constrained_outer {
+            Some(c) => surf_rect.intersection(c),
+            None => Some(surf_rect),
+        };
+        if let Some(v) = visible {
+            let min_x = bounds.loc.x.min(v.loc.x);
+            let min_y = bounds.loc.y.min(v.loc.y);
+            let max_x =
+                bounds.loc.x.saturating_add(bounds.size.w).max(v.loc.x.saturating_add(v.size.w));
+            let max_y =
+                bounds.loc.y.saturating_add(bounds.size.h).max(v.loc.y.saturating_add(v.size.h));
+            *bounds =
+                Rectangle::new(Point::new(min_x, min_y), Size::new(max_x - min_x, max_y - min_y));
+        }
+    }
+    for (sub, offset) in children {
+        union_surface_tree_damage(
+            &sub,
+            Point::new(origin.x + offset.x, origin.y + offset.y),
+            constrained_outer,
+            bounds,
+            depth + 1,
+        );
     }
 }
