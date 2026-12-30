@@ -780,41 +780,58 @@ fn prepare_secondary_gpu_dmabufs(
 
     {
         let secondary = &mut gpus[gpu_idx];
-        for item in items {
-            let RenderItem::Surface {
-                surface,
-                ..
-            } = item
-            else {
-                continue;
-            };
-            let sid = surface.id();
-            if !seen.insert(sid.clone()) {
-                continue;
-            }
-            let Some(sd) = SurfaceData::of(surface) else {
-                continue;
-            };
-            let (maybe_buf, serial) = {
-                let st = sd.inner.lock().unwrap();
-                (st.buffer.clone(), st.commit_serial)
-            };
-            let Some(buf) = maybe_buf else {
-                continue;
-            };
-            if secondary.renderer.has_cached_surface(&sid, serial) {
-                continue;
-            }
-            if let Some(BufferData::Dmabuf(dmabuf)) = buf.data::<BufferData>() {
-                if !secondary.renderer.try_import_dmabuf_surface(
-                    &secondary.egl,
+        fn visit_item(
+            secondary: &mut GpuBackend,
+            item: &RenderItem,
+            seen: &mut HashSet<ObjectId>,
+            need_primary: &mut Vec<(WlSurface, u64, Arc<DmabufData>)>,
+        ) {
+            match item {
+                RenderItem::Surface {
                     surface,
-                    serial,
-                    dmabuf,
-                ) {
-                    need_primary.push((surface.clone(), serial, dmabuf.clone()));
+                    ..
+                } => {
+                    let sid = surface.id();
+                    if !seen.insert(sid.clone()) {
+                        return;
+                    }
+                    let Some(sd) = SurfaceData::of(surface) else {
+                        return;
+                    };
+                    let (maybe_buf, serial) = {
+                        let st = sd.inner.lock().unwrap();
+                        (st.buffer.clone(), st.commit_serial)
+                    };
+                    let Some(buf) = maybe_buf else {
+                        return;
+                    };
+                    if secondary.renderer.has_cached_surface(&sid, serial) {
+                        return;
+                    }
+                    if let Some(BufferData::Dmabuf(dmabuf)) = buf.data::<BufferData>() {
+                        if !secondary.renderer.try_import_dmabuf_surface(
+                            &secondary.egl,
+                            surface,
+                            serial,
+                            dmabuf,
+                        ) {
+                            need_primary.push((surface.clone(), serial, dmabuf.clone()));
+                        }
+                    }
                 }
+                RenderItem::BurnWindow {
+                    live_items,
+                    ..
+                } => {
+                    for sub in live_items {
+                        visit_item(secondary, sub, seen, need_primary);
+                    }
+                }
+                _ => {}
             }
+        }
+        for item in items {
+            visit_item(secondary, item, &mut seen, &mut need_primary);
         }
     }
 
@@ -1028,6 +1045,28 @@ fn render_output_surface(data: &mut UdevData, gpu_idx: usize, crtc_h: crtc::Hand
         }
         data.state.mark_output_dirty(out_idx);
         return;
+    }
+
+    if !data.state.burn_animations.is_empty() {
+        let gpu_rects: Vec<Rectangle<i32, Logical>> = data.gpus[gpu_idx]
+            .surfaces
+            .values()
+            .filter_map(|s| data.state.outputs.get(s.output_index).map(|o| o.logical_geometry()))
+            .collect();
+        let relevant: Vec<crate::render::burn::BurnAnimation> = data
+            .state
+            .burn_animations
+            .iter()
+            .filter(|anim| {
+                let pr = anim.padded_rect();
+                gpu_rects.iter().any(|r| r.intersection(pr).is_some())
+            })
+            .cloned()
+            .collect();
+        if !relevant.is_empty() {
+            let gpu = &mut data.gpus[gpu_idx];
+            gpu.renderer.bake_pending_burns(&gpu.egl, &relevant);
+        }
     }
 
     let cursor_snapshot =
@@ -1878,6 +1917,7 @@ pub fn run_udev(
         if let Some(rect) = data.state.snap_preview_animating_rect() {
             data.state.mark_rect_dirty(rect);
         }
+        data.state.mark_active_burn_animations_dirty();
 
         let _ = data.display.flush_clients();
 

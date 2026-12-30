@@ -7497,3 +7497,396 @@ fn subsurface_sync_caches_commits_and_position_until_parent_commit() {
         Point::new(40, 50)
     );
 }
+
+#[test]
+fn burn_my_window_disabled_by_default_and_lifecycle() {
+    use gefach::output::{OutputModeInfo, OutputState};
+    use gefach::render::burn::{BurnDirection, BurnSource};
+    use gefach::render::software::SoftwareRenderer;
+    use gefach::render::{RenderItem, collect_output_render_items, presented_surfaces};
+    use gefach::state::{GefachClientState, GefachState};
+    use gefach::types::Color32F;
+    use std::os::fd::AsFd;
+    use std::time::{Duration, Instant};
+    use wayland_client::protocol::{
+        wl_buffer, wl_compositor, wl_registry, wl_shm, wl_shm_pool, wl_surface,
+    };
+    use wayland_client::{Connection, Dispatch, QueueHandle};
+    use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+    use wayland_server::Display;
+
+    #[derive(Default)]
+    struct BurnCli {
+        compositor: Option<wl_compositor::WlCompositor>,
+        shm: Option<wl_shm::WlShm>,
+        xdg_wm_base: Option<xdg_wm_base::XdgWmBase>,
+    }
+
+    impl Dispatch<wl_registry::WlRegistry, ()> for BurnCli {
+        fn event(
+            c: &mut Self,
+            reg: &wl_registry::WlRegistry,
+            ev: wl_registry::Event,
+            _: &(),
+            _: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            if let wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } = ev
+            {
+                match interface.as_str() {
+                    "wl_compositor" => {
+                        c.compositor = Some(reg.bind(name, version.min(6), qh, ()));
+                    }
+                    "wl_shm" => {
+                        c.shm = Some(reg.bind(name, version.min(1), qh, ()));
+                    }
+                    "xdg_wm_base" => {
+                        c.xdg_wm_base = Some(reg.bind(name, version.min(3), qh, ()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    impl Dispatch<wl_compositor::WlCompositor, ()> for BurnCli {
+        fn event(
+            _: &mut Self,
+            _: &wl_compositor::WlCompositor,
+            _: wl_compositor::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<wl_surface::WlSurface, ()> for BurnCli {
+        fn event(
+            _: &mut Self,
+            _: &wl_surface::WlSurface,
+            _: wl_surface::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<wl_shm::WlShm, ()> for BurnCli {
+        fn event(
+            _: &mut Self,
+            _: &wl_shm::WlShm,
+            _: wl_shm::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<wl_shm_pool::WlShmPool, ()> for BurnCli {
+        fn event(
+            _: &mut Self,
+            _: &wl_shm_pool::WlShmPool,
+            _: wl_shm_pool::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<wl_buffer::WlBuffer, ()> for BurnCli {
+        fn event(
+            _: &mut Self,
+            _: &wl_buffer::WlBuffer,
+            _: wl_buffer::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<xdg_wm_base::XdgWmBase, ()> for BurnCli {
+        fn event(
+            _: &mut Self,
+            wm: &xdg_wm_base::XdgWmBase,
+            ev: xdg_wm_base::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let xdg_wm_base::Event::Ping {
+                serial,
+            } = ev
+            {
+                wm.pong(serial);
+            }
+        }
+    }
+    impl Dispatch<xdg_surface::XdgSurface, ()> for BurnCli {
+        fn event(
+            _: &mut Self,
+            xs: &xdg_surface::XdgSurface,
+            ev: xdg_surface::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let xdg_surface::Event::Configure {
+                serial,
+            } = ev
+            {
+                xs.ack_configure(serial);
+            }
+        }
+    }
+    impl Dispatch<xdg_toplevel::XdgToplevel, ()> for BurnCli {
+        fn event(
+            _: &mut Self,
+            _: &xdg_toplevel::XdgToplevel,
+            _: xdg_toplevel::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    fn pump(
+        conn: &Connection,
+        display: &mut Display<GefachState>,
+        state: &mut GefachState,
+        eq: &mut wayland_client::EventQueue<BurnCli>,
+        cli: &mut BurnCli,
+    ) {
+        for _ in 0..4 {
+            let _ = conn.flush();
+            let _ = display.dispatch_clients(state);
+            state.after_dispatch();
+            let _ = display.flush_clients();
+            let _ = eq.dispatch_pending(cli);
+            if let Some(guard) = eq.prepare_read() {
+                let _ = guard.read();
+            }
+            let _ = eq.dispatch_pending(cli);
+        }
+    }
+
+    fn make_solid_buf(
+        shm: &wl_shm::WlShm,
+        qh: &QueueHandle<BurnCli>,
+        w: i32,
+        h: i32,
+        bgra: [u8; 4],
+    ) -> (std::fs::File, wl_buffer::WlBuffer) {
+        let len = (w * h * 4) as usize;
+        let mut f = tempfile::tempfile().unwrap();
+        let mut data = Vec::with_capacity(len);
+        for _ in 0..(w * h) {
+            data.extend_from_slice(&bgra);
+        }
+        std::io::Write::write_all(&mut f, &data).unwrap();
+        let pool = shm.create_pool(f.as_fd(), len as i32, qh, ());
+        let buf = pool.create_buffer(0, w, h, w * 4, wl_shm::Format::Argb8888, qh, ());
+        pool.destroy();
+        (f, buf)
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut display: Display<GefachState> = Display::new().unwrap();
+    let mut dh = display.handle();
+    let mut state = GefachState::new(
+        dh.clone(),
+        "test-burn-my-window".to_string(),
+        None,
+        Some(tmp.path().to_path_buf()),
+        false,
+    );
+    let mode = OutputModeInfo {
+        width: 400,
+        height: 300,
+        refresh_mhz: 60_000,
+        preferred: true,
+    };
+    state.outputs.push(OutputState::new(
+        &dh,
+        "OUT".to_string(),
+        "out".to_string(),
+        (300, 200),
+        gefach::types::Subpixel::None,
+        vec![mode],
+        mode,
+        Point::new(0, 0),
+        Transform::Normal,
+        1.0,
+        true,
+    ));
+    state.workspaces.reconfigure(&gefach::config::rcxml::RcXml {
+        workspace_names: vec!["1".into(), "2".into()],
+        ..Default::default()
+    });
+    assert!(!state.rc.burn_my_window_enabled);
+
+    let (srv_sock, cli_sock) = std::os::unix::net::UnixStream::pair().unwrap();
+    dh.insert_client(srv_sock, std::sync::Arc::new(GefachClientState::default())).unwrap();
+    let conn = Connection::from_socket(cli_sock).unwrap();
+    let mut eq = conn.new_event_queue::<BurnCli>();
+    let qh = eq.handle();
+    let _reg = conn.display().get_registry(&qh, ());
+    let mut cli = BurnCli::default();
+    pump(&conn, &mut display, &mut state, &mut eq, &mut cli);
+
+    let comp = cli.compositor.clone().unwrap();
+    let shm = cli.shm.clone().unwrap();
+    let wm = cli.xdg_wm_base.clone().unwrap();
+    let (_f1, buf_blue) = make_solid_buf(&shm, &qh, 100, 80, [255, 0, 0, 255]);
+
+    // 1. Disabled by default: opening and closing produces no burn animations.
+    let s1 = comp.create_surface(&qh, ());
+    let x1 = wm.get_xdg_surface(&s1, &qh, ());
+    let t1 = x1.get_toplevel(&qh, ());
+    s1.commit();
+    pump(&conn, &mut display, &mut state, &mut eq, &mut cli);
+    s1.attach(Some(&buf_blue), 0, 0);
+    s1.commit();
+    pump(&conn, &mut display, &mut state, &mut eq, &mut cli);
+    assert!(state.burn_animations.is_empty());
+    t1.destroy();
+    x1.destroy();
+    s1.destroy();
+    pump(&conn, &mut display, &mut state, &mut eq, &mut cli);
+    assert!(state.burn_animations.is_empty());
+    assert!(state.views.is_empty());
+
+    // 2. Enable via rc.xml: opening emits BurnWindow, keeps surface presented, retires boot_splash.
+    state.rc.burn_my_window_enabled = true;
+    state.rc.burn_my_window_duration_ms = 500;
+    state.boot_splash = true;
+
+    let s2 = comp.create_surface(&qh, ());
+    let x2 = wm.get_xdg_surface(&s2, &qh, ());
+    let t2 = x2.get_toplevel(&qh, ());
+    s2.commit();
+    pump(&conn, &mut display, &mut state, &mut eq, &mut cli);
+    s2.attach(Some(&buf_blue), 0, 0);
+    s2.commit();
+    pump(&conn, &mut display, &mut state, &mut eq, &mut cli);
+    let srv_s2 = state.views[0].toplevel.wl_surface();
+    assert_eq!(state.burn_animations.len(), 1);
+    assert_eq!(state.burn_animations[0].direction, BurnDirection::Open);
+
+    let open_items = collect_output_render_items(&mut state, "OUT", false);
+    assert!(open_items.iter().any(|i| matches!(
+        i,
+        RenderItem::BurnWindow {
+            direction: BurnDirection::Open,
+            ..
+        }
+    )));
+    assert!(presented_surfaces(&open_items).contains(&srv_s2));
+    assert!(!state.boot_splash, "opening BurnWindow should still retire boot splash");
+
+    let expired = state.burn_animations[0].started_at + Duration::from_millis(600);
+    assert!(state.tick_burn_animations(expired));
+    assert!(state.burn_animations.is_empty());
+
+    // 3. Closing via xdg_toplevel.destroy creates a Close snapshot and renders fire in SoftwareRenderer.
+    t2.destroy();
+    x2.destroy();
+    pump(&conn, &mut display, &mut state, &mut eq, &mut cli);
+    s2.destroy();
+    pump(&conn, &mut display, &mut state, &mut eq, &mut cli);
+    assert!(state.views.is_empty());
+    assert_eq!(state.burn_animations.len(), 1);
+    assert_eq!(state.burn_animations[0].direction, BurnDirection::Close);
+    assert!(matches!(state.burn_animations[0].source, BurnSource::ClosedSnapshot(_)));
+
+    // Set progress to ~0.5 and render with SoftwareRenderer.
+    state.burn_animations[0].started_at = Instant::now() - Duration::from_millis(250);
+    let close_items = collect_output_render_items(&mut state, "OUT", false);
+    let mut sw = SoftwareRenderer::new();
+    sw.render_items(400, 300, Color32F::new(0.0, 0.0, 0.0, 1.0), &close_items);
+    let saw_fire =
+        sw.pixels.chunks_exact(4).any(|px| px[2] > 180 && px[2] > px[0].saturating_add(80));
+    assert!(saw_fire, "SoftwareRenderer should draw doom-fire pixels on closing window");
+
+    let done_at = Instant::now() + Duration::from_millis(500);
+    state.tick_burn_animations(done_at);
+    assert!(state.burn_animations.is_empty());
+
+    // 4. GTK-style null-buffer attach+commit before xdg_toplevel.destroy still captures snapshot.
+    let s3 = comp.create_surface(&qh, ());
+    let x3 = wm.get_xdg_surface(&s3, &qh, ());
+    let t3 = x3.get_toplevel(&qh, ());
+    s3.commit();
+    pump(&conn, &mut display, &mut state, &mut eq, &mut cli);
+    s3.attach(Some(&buf_blue), 0, 0);
+    s3.commit();
+    pump(&conn, &mut display, &mut state, &mut eq, &mut cli);
+    state.burn_animations.clear();
+
+    s3.attach(None, 0, 0);
+    s3.commit();
+    pump(&conn, &mut display, &mut state, &mut eq, &mut cli);
+    t3.destroy();
+    x3.destroy();
+    s3.destroy();
+    pump(&conn, &mut display, &mut state, &mut eq, &mut cli);
+    assert_eq!(state.burn_animations.len(), 1);
+    assert_eq!(state.burn_animations[0].direction, BurnDirection::Close);
+    state.burn_animations.clear();
+
+    // 5. Closing a minimized or other-workspace window does not spawn a burn animation.
+    let s4 = comp.create_surface(&qh, ());
+    let x4 = wm.get_xdg_surface(&s4, &qh, ());
+    let t4 = x4.get_toplevel(&qh, ());
+    s4.commit();
+    pump(&conn, &mut display, &mut state, &mut eq, &mut cli);
+    s4.attach(Some(&buf_blue), 0, 0);
+    s4.commit();
+    pump(&conn, &mut display, &mut state, &mut eq, &mut cli);
+    state.burn_animations.clear();
+    state.views[0].minimized = true;
+    t4.destroy();
+    x4.destroy();
+    s4.destroy();
+    pump(&conn, &mut display, &mut state, &mut eq, &mut cli);
+    assert!(state.burn_animations.is_empty());
+
+    let s5 = comp.create_surface(&qh, ());
+    let x5 = wm.get_xdg_surface(&s5, &qh, ());
+    let t5 = x5.get_toplevel(&qh, ());
+    s5.commit();
+    pump(&conn, &mut display, &mut state, &mut eq, &mut cli);
+    s5.attach(Some(&buf_blue), 0, 0);
+    s5.commit();
+    pump(&conn, &mut display, &mut state, &mut eq, &mut cli);
+    state.burn_animations.clear();
+    state.views[0].workspace = 1;
+    t5.destroy();
+    x5.destroy();
+    s5.destroy();
+    pump(&conn, &mut display, &mut state, &mut eq, &mut cli);
+    assert!(state.burn_animations.is_empty());
+
+    // 6. Reconfigure turning enable=no clears active animations.
+    let s6 = comp.create_surface(&qh, ());
+    let x6 = wm.get_xdg_surface(&s6, &qh, ());
+    let _t6 = x6.get_toplevel(&qh, ());
+    s6.commit();
+    pump(&conn, &mut display, &mut state, &mut eq, &mut cli);
+    s6.attach(Some(&buf_blue), 0, 0);
+    s6.commit();
+    pump(&conn, &mut display, &mut state, &mut eq, &mut cli);
+    assert!(!state.burn_animations.is_empty());
+
+    std::fs::write(
+        tmp.path().join("rc.xml"),
+        "<gefach_config><burnMyWindow><enable>no</enable></burnMyWindow></gefach_config>",
+    )
+    .unwrap();
+    state.reconfigure();
+    assert!(!state.rc.burn_my_window_enabled);
+    assert!(state.burn_animations.is_empty());
+}

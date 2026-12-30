@@ -25,6 +25,7 @@ use crate::actions::Action;
 use crate::config::keybind::{Keybind, KeybindTrigger, default_keybinds};
 use crate::config::mousebind::{MouseAction, MouseBind, MouseContext, default_mousebinds};
 use crate::config::window_rules::WindowRule;
+use crate::render::burn::{BurnMyWindowTheme, DEFAULT_BURN_DURATION_MS, MAX_BURN_DURATION_MS};
 use crate::view::snap::{
     CubicBezier, DEFAULT_SNAP_OVERLAY_ANIMATION_MS, DEFAULT_SNAP_OVERLAY_CURVE,
     MAX_SNAP_OVERLAY_ANIMATION_MS,
@@ -506,6 +507,11 @@ pub struct RcXml {
     // environment & autostart (inline in rc.xml)
     pub environment: Vec<EnvVarConfig>,
     pub autostart: Vec<AutostartEntry>,
+
+    // burn-my-window
+    pub burn_my_window_enabled: bool,
+    pub burn_my_window_theme: BurnMyWindowTheme,
+    pub burn_my_window_duration_ms: u64,
 }
 
 impl Default for RcXml {
@@ -610,6 +616,10 @@ impl Default for RcXml {
             outputs: Vec::new(),
             environment: Vec::new(),
             autostart: Vec::new(),
+
+            burn_my_window_enabled: false,
+            burn_my_window_theme: BurnMyWindowTheme::DoomFire,
+            burn_my_window_duration_ms: DEFAULT_BURN_DURATION_MS,
         }
     }
 }
@@ -656,6 +666,9 @@ impl RcXml {
                 "outputs" => self.parse_outputs(child),
                 "environment" => self.parse_environment(child),
                 "autostart" => self.parse_autostart(child),
+                "burnMyWindow" | "burnMyWindows" | "burn-my-window" | "burn-my-windows" => {
+                    self.parse_burn_my_window(child)
+                }
                 _ => {}
             }
         }
@@ -1549,6 +1562,68 @@ impl RcXml {
             });
         }
     }
+
+    fn parse_burn_my_window(&mut self, node: Node) {
+        let mut saw_attr = false;
+        if let Some(en) = node.attribute("enable").or_else(|| node.attribute("enabled")) {
+            self.burn_my_window_enabled = parse_bool(en, false);
+            saw_attr = true;
+        }
+        if let Some(theme) = node.attribute("theme") {
+            let trimmed = theme.trim();
+            if !trimmed.is_empty() {
+                match BurnMyWindowTheme::parse(trimmed) {
+                    Some(parsed) => self.burn_my_window_theme = parsed,
+                    None => warn!("Unknown burnMyWindow theme: {}", trimmed),
+                }
+            }
+            saw_attr = true;
+        }
+        if let Some(dur) = node.attribute("duration") {
+            if let Some(ms) = parse_duration_ms(dur) {
+                self.burn_my_window_duration_ms = ms.min(MAX_BURN_DURATION_MS);
+            }
+            saw_attr = true;
+        }
+        let has_children = node.children().any(|n| n.is_element());
+        if !has_children && !saw_attr {
+            let text = node.text().unwrap_or("").trim();
+            if !text.is_empty() {
+                self.burn_my_window_enabled = parse_bool(text, false);
+            }
+            return;
+        }
+        for c in node.children().filter(|n| n.is_element()) {
+            let raw_text = c.text().unwrap_or("").trim();
+            let val_attr = c.attribute("value").map(str::trim).filter(|s| !s.is_empty());
+            let text = val_attr.unwrap_or(raw_text);
+            match c.tag_name().name().to_ascii_lowercase().as_str() {
+                "enable" | "enabled" => {
+                    self.burn_my_window_enabled = parse_bool(text, false);
+                }
+                "theme" if !text.is_empty() => match BurnMyWindowTheme::parse(text) {
+                    Some(parsed) => self.burn_my_window_theme = parsed,
+                    None => warn!("Unknown burnMyWindow theme: {}", text),
+                },
+                "duration" => {
+                    if let Some(ms) = parse_duration_ms(text) {
+                        self.burn_my_window_duration_ms = ms.min(MAX_BURN_DURATION_MS);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+fn parse_duration_ms(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    let num = if trimmed.len() >= 2 && trimmed[trimmed.len() - 2..].eq_ignore_ascii_case("ms") {
+        trimmed[..trimmed.len() - 2].trim()
+    } else {
+        trimmed
+    };
+    num.parse::<u64>().ok()
 }
 
 /// Generated workspace names. Explicit `<name>` lists are not capped.
@@ -1784,5 +1859,74 @@ mod tests {
             r#"<openbox_config><snapping><animation curve="cubic-bezier(2.0, 0.0, 0.5, 1.0)"><curve>bogus</curve></animation></snapping></openbox_config>"#,
         );
         assert_eq!(invalid_curve.snap_overlay_animation_curve, DEFAULT_SNAP_OVERLAY_CURVE);
+    }
+
+    #[test]
+    fn burn_my_window_defaults_and_overrides() {
+        let rc = RcXml::default();
+        assert!(!rc.burn_my_window_enabled);
+        assert_eq!(rc.burn_my_window_theme, BurnMyWindowTheme::DoomFire);
+        assert_eq!(rc.burn_my_window_duration_ms, DEFAULT_BURN_DURATION_MS);
+
+        let text_yes = merge(r#"<gefach_config><burnMyWindow>yes</burnMyWindow></gefach_config>"#);
+        assert!(text_yes.burn_my_window_enabled);
+
+        let children = merge(
+            r#"<gefach_config>
+                <burnMyWindow>
+                    <enable>yes</enable>
+                    <theme>doom-fire</theme>
+                    <duration>750ms</duration>
+                </burnMyWindow>
+            </gefach_config>"#,
+        );
+        assert!(children.burn_my_window_enabled);
+        assert_eq!(children.burn_my_window_theme, BurnMyWindowTheme::DoomFire);
+        assert_eq!(children.burn_my_window_duration_ms, 750);
+
+        let attrs_and_override = merge(
+            r#"<gefach_config>
+                <burn-my-window enabled="yes" theme="doom-fire" duration="400">
+                    <enable value="no"/>
+                    <duration>0</duration>
+                </burn-my-window>
+            </gefach_config>"#,
+        );
+        assert!(!attrs_and_override.burn_my_window_enabled);
+        assert_eq!(attrs_and_override.burn_my_window_duration_ms, 0);
+
+        let aliases_and_clamping = merge(
+            r#"<openbox_config>
+                <burnMyWindows enable="true" duration="999999">
+                    <theme>unknown-effect</theme>
+                </burnMyWindows>
+            </openbox_config>"#,
+        );
+        assert!(aliases_and_clamping.burn_my_window_enabled);
+        assert_eq!(aliases_and_clamping.burn_my_window_theme, BurnMyWindowTheme::DoomFire);
+        assert_eq!(aliases_and_clamping.burn_my_window_duration_ms, MAX_BURN_DURATION_MS);
+
+        let neg_ignored = merge(
+            r#"<gefach_config>
+                <burn-my-windows>
+                    <duration>-50</duration>
+                </burn-my-windows>
+            </gefach_config>"#,
+        );
+        assert_eq!(neg_ignored.burn_my_window_duration_ms, DEFAULT_BURN_DURATION_MS);
+
+        let invalid_dur_ignored = merge(
+            r#"<gefach_config>
+                <burnMyWindow duration="500">
+                    <duration>fast</duration>
+                </burnMyWindow>
+            </gefach_config>"#,
+        );
+        assert_eq!(invalid_dur_ignored.burn_my_window_duration_ms, 500);
+
+        let docs_rc = merge(include_str!("../../docs/rc.xml"));
+        assert!(!docs_rc.burn_my_window_enabled);
+        assert_eq!(docs_rc.burn_my_window_theme, BurnMyWindowTheme::DoomFire);
+        assert_eq!(docs_rc.burn_my_window_duration_ms, DEFAULT_BURN_DURATION_MS);
     }
 }

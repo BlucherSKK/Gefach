@@ -930,6 +930,9 @@ impl Dispatch<XdgToplevel, ToplevelHandle> for GefachState {
 fn drop_toplevel(state: &mut GefachState, data: &ToplevelHandle) {
     let wl = data.try_wl_surface();
     let idx = wl.as_ref().and_then(|surface| state.view_index_by_surface(surface));
+    if let Some(idx) = idx {
+        state.start_burn_close_for_view(idx);
+    }
     {
         let mut inner = data.inner.lock().unwrap();
         inner.xdg_toplevel = None;

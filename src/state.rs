@@ -58,6 +58,7 @@ use crate::output::wlr_output_mgmt::{
 use crate::protocols::LabwcExt;
 use crate::protocols::image_copy_capture::ImageCopyCaptureState;
 use crate::protocols::screencopy::ScreencopyState;
+use crate::render::burn::{BurnAnimation, BurnSource, BurnSurfacePart, BurnWindowSnapshot};
 use crate::theme::Theme;
 use crate::theme::font::FontRenderer;
 use crate::view::placement::place_window;
@@ -201,6 +202,7 @@ pub struct GefachState {
     pub workspaces: WorkspaceManager,
     pub open_menu: Option<OpenMenu>,
     pub cycle: Option<CycleState>,
+    pub burn_animations: Vec<BurnAnimation>,
     pub keybinds_inhibited: bool,
     pub cascade_counter: usize,
 
@@ -360,6 +362,7 @@ impl GefachState {
             workspaces,
             open_menu: None,
             cycle: None,
+            burn_animations: Vec::new(),
             keybinds_inhibited: false,
             cascade_counter: 0,
             active_layout_index: 0,
@@ -563,9 +566,14 @@ impl GefachState {
             });
             if unmapped {
                 self.detach_unmapped_toplevel_drag(surface);
+            } else if let Some(idx) = self.view_index_by_id(vid) {
+                self.views[idx].pending_close_burn = None;
             }
             self.place_view_if_needed(vid);
             self.note_view_size_changed(vid);
+            if !unmapped {
+                self.maybe_start_burn_open(vid);
+            }
             if let Some(idx) = self.view_index_by_id(vid) {
                 let prev = self.views[idx].last_damage_bounds;
                 let now = self.views[idx].damage_bounds(&self.theme, &self.rc);
@@ -980,6 +988,12 @@ impl GefachState {
         let max_idx = self.rc.keyboard_layouts.len().max(1);
         let clamped_idx = self.active_layout_index % max_idx;
         self.set_layout_index(clamped_idx);
+        if !self.rc.burn_my_window_enabled || self.rc.burn_my_window_duration_ms == 0 {
+            self.burn_animations.clear();
+            for v in &mut self.views {
+                v.pending_close_burn = None;
+            }
+        }
         for v in &mut self.views {
             v.mark_ssd_dirty();
         }
@@ -1068,6 +1082,7 @@ impl GefachState {
         for action in matched_actions {
             self.execute_action(&action, Some(id));
         }
+        self.maybe_start_burn_open(id);
         self.mark_desktop_dirty();
         id
     }
@@ -1125,6 +1140,258 @@ impl GefachState {
         self.views[idx].mark_ssd_dirty();
     }
 
+    pub fn has_active_burn_animations(&self) -> bool {
+        !self.burn_animations.is_empty()
+    }
+
+    pub fn has_live_burn_for_view(&self, view_id: u64, now: Instant) -> bool {
+        self.burn_animations.iter().any(|anim| {
+            matches!(anim.source, BurnSource::LiveView(id) if id == view_id)
+                && !anim.is_finished(now)
+        })
+    }
+
+    pub fn mark_active_burn_animations_dirty(&mut self) {
+        let rects: Vec<Rectangle<i32, Logical>> =
+            self.burn_animations.iter().map(BurnAnimation::padded_rect).collect();
+        for rect in rects {
+            self.mark_rect_dirty(rect);
+        }
+    }
+
+    pub fn tick_burn_animations(&mut self, now: Instant) -> bool {
+        if self.burn_animations.is_empty() {
+            return false;
+        }
+        let mut dirty_rects = Vec::new();
+        let mut removed = false;
+        let mut keep = Vec::with_capacity(self.burn_animations.len());
+        let views = &self.views;
+        for anim in self.burn_animations.drain(..) {
+            let dead_live = match anim.source {
+                BurnSource::LiveView(vid) => {
+                    views.iter().find(|v| v.id == vid).is_none_or(|v| v.minimized)
+                }
+                BurnSource::ClosedSnapshot(_) => false,
+            };
+            if anim.is_finished(now) || dead_live {
+                dirty_rects.push(anim.padded_rect());
+                removed = true;
+            } else {
+                keep.push(anim);
+            }
+        }
+        self.burn_animations = keep;
+        for rect in dirty_rects {
+            self.mark_rect_dirty(rect);
+        }
+        removed || !self.burn_animations.is_empty()
+    }
+
+    pub fn maybe_start_burn_open(&mut self, view_id: u64) {
+        let Some(idx) = self.view_index_by_id(view_id) else {
+            return;
+        };
+        if self.views[idx].burn_opened
+            || !self.views[idx].placed
+            || self.views[idx].minimized
+            || self.toplevel_drag_view == Some(view_id)
+        {
+            return;
+        }
+        let has_buffer = self.views[idx].toplevel.try_wl_surface().is_some_and(|surface| {
+            let sz = SurfaceData::logical_size(&surface);
+            sz.w > 0 && sz.h > 0
+        });
+        if !has_buffer {
+            return;
+        }
+        self.views[idx].burn_opened = true;
+        if !self.rc.burn_my_window_enabled
+            || self.rc.burn_my_window_duration_ms == 0
+            || !self.views[idx].is_visible_on_workspace(self.workspaces.current)
+        {
+            return;
+        }
+        let capture_rect = self.views[idx].damage_bounds(&self.theme, &self.rc);
+        if capture_rect.size.w <= 0 || capture_rect.size.h <= 0 {
+            return;
+        }
+        let workspace = self.views[idx].workspace;
+        let omnipresent = self.views[idx].omnipresent;
+        let stacking = self.views[idx].stacking;
+        self.burn_animations
+            .retain(|anim| !matches!(anim.source, BurnSource::LiveView(id) if id == view_id));
+        let anim = BurnAnimation::open(
+            view_id,
+            self.rc.burn_my_window_theme,
+            self.rc.burn_my_window_duration_ms,
+            capture_rect,
+            workspace,
+            omnipresent,
+            stacking,
+            Instant::now(),
+        );
+        let dirty = anim.padded_rect();
+        self.burn_animations.push(anim);
+        self.mark_rect_dirty(dirty);
+    }
+
+    pub fn capture_view_burn_snapshot(&mut self, idx: usize) -> Option<BurnWindowSnapshot> {
+        if !self.rc.burn_my_window_enabled || self.rc.burn_my_window_duration_ms == 0 {
+            return None;
+        }
+        let current_ws = self.workspaces.current;
+        let active_view_id = self.active_view_id;
+        let hide_floating = self.rc.disable_floating_render;
+        let moving_id = self.interactive_move.as_ref().map(|mv| mv.view_id);
+        let drag_id = self.toplevel_drag_view;
+
+        let GefachState {
+            views,
+            theme,
+            rc,
+            font,
+            ..
+        } = self;
+        let view = views.get_mut(idx)?;
+        if !view.is_visible_on_workspace(current_ws) || (!view.burn_opened && !view.placed) {
+            return None;
+        }
+        let capture_rect = view.damage_bounds(theme, rc);
+        if capture_rect.size.w <= 0 || capture_rect.size.h <= 0 {
+            return None;
+        }
+        let is_active = Some(view.id) == active_view_id;
+        let view_loc = view.location;
+        let shaded = view.shaded;
+        let metrics = view.ssd_metrics(theme, rc);
+        let client_size = view.display_client_size(theme, rc);
+        let cap_loc = capture_rect.loc;
+
+        let ssd_titlebar = view.ensure_ssd_cache(is_active, theme, rc, font).and_then(|ssd| {
+            ssd.titlebar.as_ref().map(|(buf, offset, sz)| {
+                (
+                    buf.clone(),
+                    Point::new(
+                        view_loc.x + offset.x - cap_loc.x,
+                        view_loc.y + offset.y - cap_loc.y,
+                    ),
+                    *sz,
+                )
+            })
+        });
+
+        let mut ssd_borders = Vec::new();
+        if !shaded && metrics.border_width > 0 && client_size.h > 0 {
+            let bw = metrics.border_width;
+            let outer_w = (client_size.w + bw * 2).max(1);
+            let border_color = if is_active {
+                theme.active.border_color
+            } else {
+                theme.inactive.border_color
+            }
+            .to_color32f();
+            ssd_borders.push((
+                Rectangle::new(
+                    Point::new(view_loc.x - bw - cap_loc.x, view_loc.y - cap_loc.y),
+                    Size::new(bw, client_size.h),
+                ),
+                border_color,
+            ));
+            ssd_borders.push((
+                Rectangle::new(
+                    Point::new(view_loc.x + client_size.w - cap_loc.x, view_loc.y - cap_loc.y),
+                    Size::new(bw, client_size.h),
+                ),
+                border_color,
+            ));
+            ssd_borders.push((
+                Rectangle::new(
+                    Point::new(view_loc.x - bw - cap_loc.x, view_loc.y + client_size.h - cap_loc.y),
+                    Size::new(outer_w, bw),
+                ),
+                border_color,
+            ));
+        }
+
+        let mut surfaces = Vec::new();
+        let hide_content =
+            crate::render::hides_dragged_content(hide_floating, moving_id, drag_id, view.id);
+        if !shaded && !hide_content {
+            if let Some(surface) = view.toplevel.try_wl_surface() {
+                let win_geo = view.toplevel.geometry();
+                let origin = Point::new(
+                    view_loc.x - win_geo.loc.x - cap_loc.x,
+                    view_loc.y - win_geo.loc.y - cap_loc.y,
+                );
+                let clip_local = view.constrained_outer.map(|bounds| {
+                    let cc = outer_to_client_rect(bounds, metrics);
+                    Rectangle::new(Point::new(cc.loc.x - cap_loc.x, cc.loc.y - cap_loc.y), cc.size)
+                });
+                collect_burn_surface_parts(&surface, origin, clip_local, &mut surfaces, 0);
+            }
+        }
+
+        if ssd_titlebar.is_none() && ssd_borders.is_empty() && surfaces.is_empty() {
+            return None;
+        }
+        Some(BurnWindowSnapshot {
+            outer_rect: capture_rect,
+            workspace: view.workspace,
+            omnipresent: view.omnipresent,
+            stacking: view.stacking,
+            ssd_titlebar,
+            ssd_borders,
+            surfaces,
+        })
+    }
+
+    pub fn capture_closing_burn_for_surface(&mut self, surface: &WlSurface) {
+        if !self.rc.burn_my_window_enabled || self.rc.burn_my_window_duration_ms == 0 {
+            return;
+        }
+        let Some(idx) = self.view_index_by_surface(surface) else {
+            return;
+        };
+        if self.views[idx].pending_close_burn.is_some() {
+            return;
+        }
+        if let Some(snapshot) = self.capture_view_burn_snapshot(idx) {
+            self.views[idx].pending_close_burn = Some(snapshot);
+        }
+    }
+
+    pub fn start_burn_close_for_view(&mut self, idx: usize) {
+        let Some(view_id) = self.views.get(idx).map(|v| v.id) else {
+            return;
+        };
+        self.burn_animations
+            .retain(|anim| !matches!(anim.source, BurnSource::LiveView(id) if id == view_id));
+        let pending = self.views[idx].pending_close_burn.take();
+        if !self.rc.burn_my_window_enabled || self.rc.burn_my_window_duration_ms == 0 {
+            return;
+        }
+        let snapshot = pending.or_else(|| self.capture_view_burn_snapshot(idx));
+        if let Some(snapshot) = snapshot {
+            let anim = BurnAnimation::close(
+                self.rc.burn_my_window_theme,
+                self.rc.burn_my_window_duration_ms,
+                snapshot,
+                Instant::now(),
+            );
+            let dirty = anim.padded_rect();
+            self.burn_animations.push(anim);
+            self.mark_rect_dirty(dirty);
+        }
+    }
+
+    pub fn start_burn_close_for_view_id(&mut self, view_id: u64) {
+        if let Some(idx) = self.view_index_by_id(view_id) {
+            self.start_burn_close_for_view(idx);
+        }
+    }
+
     pub fn prune_dead_views(&mut self) -> bool {
         let dead_ids: Vec<u64> =
             self.views.iter().filter(|v| !v.is_alive()).map(|v| v.id).collect();
@@ -1132,6 +1399,7 @@ impl GefachState {
             return false;
         }
         for &id in &dead_ids {
+            self.start_burn_close_for_view_id(id);
             close_foreign_toplevel(self, id);
         }
         self.views.retain(|v| v.is_alive());
@@ -3543,6 +3811,7 @@ impl GefachState {
         }
         let mut redraw = self.workspaces.clear_expired_osd();
         redraw |= self.prune_dead_views();
+        redraw |= self.tick_burn_animations(Instant::now());
         let mut any_layer_pruned = false;
         for out in &mut self.outputs {
             if out.layer_map.prune_dead() {
@@ -3679,5 +3948,157 @@ fn build_xkb_layout_string(layouts: &[KeyboardLayoutConfig]) -> String {
         "us".to_string()
     } else {
         layouts.iter().map(|l| l.code.as_str()).collect::<Vec<_>>().join(",")
+    }
+}
+
+fn collect_burn_surface_parts(
+    surface: &WlSurface,
+    origin: Point<i32, Logical>,
+    clip: Option<Rectangle<i32, Logical>>,
+    out: &mut Vec<BurnSurfacePart>,
+    depth: u8,
+) {
+    if depth >= 32 {
+        return;
+    }
+    let Some(sd) = SurfaceData::of(surface) else {
+        return;
+    };
+    let (size, part_opt, below, above) = {
+        let st = sd.inner.lock().unwrap();
+        let sz = st.logical_size();
+        let part_opt = if sz.w > 0 && sz.h > 0 {
+            let rect = Rectangle::new(origin, sz);
+            let visible = clip.is_none_or(|c| rect.intersection(c).is_some());
+            if visible {
+                let uv = crate::render::gles::surface_sample_uvs(
+                    st.viewport_src,
+                    st.buffer_px,
+                    st.buffer_scale,
+                    st.buffer_transform,
+                );
+                let mut single_pixel = None;
+                let mut shm_fallback = None;
+                if let Some(ref buf) = st.buffer {
+                    use crate::wayland::shm::{BufferData, with_shm_buffer_contents};
+                    use wayland_server::protocol::wl_shm::Format as ShmFormat;
+                    match buf.data::<BufferData>() {
+                        Some(BufferData::SinglePixel {
+                            r,
+                            g,
+                            b,
+                            a,
+                        }) => {
+                            let inv = 1.0 / (u32::MAX as f32);
+                            let af = *a as f32 * inv * st.alpha.clamp(0.0, 1.0);
+                            single_pixel = Some(crate::types::Color32F::new(
+                                *r as f32 * inv * af,
+                                *g as f32 * inv * af,
+                                *b as f32 * inv * af,
+                                af,
+                            ));
+                        }
+                        Some(BufferData::Shm(_)) => {
+                            shm_fallback = with_shm_buffer_contents(buf, |bytes, spec| {
+                                let fourcc = match spec.format {
+                                    ShmFormat::Argb8888 => crate::types::Fourcc::ARGB8888,
+                                    ShmFormat::Xrgb8888 => crate::types::Fourcc::XRGB8888,
+                                    ShmFormat::Abgr8888 => crate::types::Fourcc::ABGR8888,
+                                    ShmFormat::Xbgr8888 => crate::types::Fourcc::XBGR8888,
+                                    _ => crate::types::Fourcc::ARGB8888,
+                                };
+                                let w = spec.width.max(1);
+                                let h = spec.height.max(1);
+                                let row_bytes = w as usize * 4;
+                                let stride = spec.stride.max(0) as usize;
+                                let packed = if stride == row_bytes
+                                    && bytes.len() >= row_bytes * h as usize
+                                {
+                                    bytes[..row_bytes * h as usize].to_vec()
+                                } else {
+                                    let mut data = vec![0u8; row_bytes * h as usize];
+                                    for y in 0..h as usize {
+                                        let src_start = y * stride;
+                                        let dst_start = y * row_bytes;
+                                        let n =
+                                            bytes.len().saturating_sub(src_start).min(row_bytes);
+                                        if n > 0 {
+                                            data[dst_start..dst_start + n]
+                                                .copy_from_slice(&bytes[src_start..src_start + n]);
+                                        }
+                                    }
+                                    data
+                                };
+                                crate::types::PixelBuffer::from_slice(
+                                    &packed,
+                                    fourcc,
+                                    (w, h),
+                                    st.buffer_scale.max(1),
+                                    crate::types::Transform::Normal,
+                                )
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+                Some(BurnSurfacePart {
+                    surface_id: surface.id(),
+                    commit_serial: st.commit_serial,
+                    pos: origin,
+                    size: sz,
+                    uv,
+                    alpha: st.alpha,
+                    clip,
+                    single_pixel,
+                    shm_fallback,
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if st.subsurfaces.is_empty() {
+            (sz, part_opt, Vec::new(), Vec::new())
+        } else {
+            let below_count = st.subsurfaces_below_count.min(st.subsurfaces.len());
+            let mut below = Vec::with_capacity(below_count);
+            let mut above = Vec::with_capacity(st.subsurfaces.len() - below_count);
+            for (idx, s) in st.subsurfaces.iter().enumerate() {
+                let Some(csd) = SurfaceData::of(s) else {
+                    continue;
+                };
+                let pos = csd.inner.lock().unwrap().subsurface_pos;
+                if idx < below_count {
+                    below.push((s.clone(), pos));
+                } else {
+                    above.push((s.clone(), pos));
+                }
+            }
+            (sz, part_opt, below, above)
+        }
+    };
+    let _ = size;
+    for (sub, offset) in below {
+        collect_burn_surface_parts(
+            &sub,
+            Point::new(origin.x + offset.x, origin.y + offset.y),
+            clip,
+            out,
+            depth + 1,
+        );
+    }
+    if let Some(part) = part_opt {
+        out.push(part);
+    }
+    for (sub, offset) in above {
+        collect_burn_surface_parts(
+            &sub,
+            Point::new(origin.x + offset.x, origin.y + offset.y),
+            clip,
+            out,
+            depth + 1,
+        );
     }
 }

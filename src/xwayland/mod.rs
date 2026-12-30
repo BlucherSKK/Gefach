@@ -943,6 +943,7 @@ fn hide_window(state: &mut GefachState, id: u32) {
     let ids: Vec<u64> =
         state.views.iter().filter(|view| view.x11_window == Some(id)).map(|view| view.id).collect();
     for vid in ids {
+        state.start_burn_close_for_view_id(vid);
         close_foreign_toplevel(state, vid);
         state.views.retain(|view| view.id != vid);
         state.focus_history.retain(|existing| *existing != vid);

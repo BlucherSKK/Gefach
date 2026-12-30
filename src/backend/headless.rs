@@ -262,6 +262,7 @@ pub fn run_headless(
         if data.state.boot_splash {
             data.state.mark_all_outputs_dirty();
         }
+        data.state.mark_active_burn_animations_dirty();
         let _ = data.display.flush_clients();
     }
 

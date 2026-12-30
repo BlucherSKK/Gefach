@@ -379,6 +379,7 @@ pub fn run_winit(
                 } else {
                     let bg = backdrop_color(0);
                     let clear = Color32F::new(bg[0], bg[1], bg[2], bg[3]);
+                    renderer.bake_pending_burns(egl, &data.state.burn_animations);
                     let cursor_snapshot = if data
                         .state
                         .image_copy
@@ -520,6 +521,9 @@ pub fn run_winit(
             data.state.mark_output_dirty(0);
         }
         if data.state.snap_preview_animating_rect().is_some() {
+            data.state.mark_output_dirty(0);
+        }
+        if data.state.has_active_burn_animations() {
             data.state.mark_output_dirty(0);
         }
 

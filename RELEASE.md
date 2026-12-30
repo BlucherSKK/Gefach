@@ -1,14 +1,12 @@
-# Gefach 1.0.9
+# Gefach 1.0.10
 
-1.0.9 fixes momentary cropped-and-stretched buffer flashes on Chromium/Electron windows (such as Vesktop) during dragging and maximizing by properly honoring `wp_viewport` source sizing, post-transform/post-scale viewport UVs, and synchronized `wl_subsurface` commits. An `rc.xml` from 1.0.0 through 1.0.8 still loads. A compositor that is already running does not pick this up until it is replaced.
+1.0.10 adds optional burn-my-window open/close window animations via a top-level `<burnMyWindow>` block in `rc.xml` (disabled by default) with the `doom-fire` theme in both GLES2 and software renderers. An `rc.xml` from 1.0.0 through 1.0.9 still loads. A compositor that is already running does not pick this up until it is replaced.
 
-## Viewport and subsurface synchronization
+## Burn-my-window
 
-- `wp_viewport.set_source` without `set_destination` now sets the surface logical size to the source rectangle (and detaching the buffer resets logical size to `0x0`), preventing oversized pool buffers cropped via `wp_viewport` from stretching across their full buffer dimensions.
-- `wp_viewport.set_source` UV sampling in `GlesRenderer` now applies `buffer_transform` and `buffer_scale` before mapping the source rectangle, and `draw_wl_buffer` avoids stretching a stale cached texture whose dimensions do not match the committed buffer.
-- `wl_subsurface` now implements synchronized mode (`set_sync`/`set_desync`, enabled by default on new subsurfaces): child commits are cached until the parent commits (releasing superseded cached buffers immediately), and `set_position`, `place_above`, and `place_below` are double-buffered on parent commit.
-- Subsurfaces ordered below their parent (`place_below`) now render and hit-test behind the parent, and `View::damage_bounds` includes the full subsurface tree so moving or shrinking multi-surface windows clears neighboring outputs cleanly.
-- Unmaximizing or leaving fullscreen without saved `natural_geometry` now clears stale `pending_size` before sending `configure` so clients receive `(0, 0)` instead of the previous maximized/fullscreen size, and drag-unmaximize consumes `natural_geometry`.
+- Added top-level `<burnMyWindow>` configuration block (aliases `<burn-my-window>`, `<burnMyWindows>`, `<burn-my-windows>`) with `enable` (`no` by default, alias `enabled`), `theme` (`doom-fire`), and `duration` (`600` ms default, clamped to `10000`, `0` disables), accepted as attributes or child elements.
+- Added the `doom-fire` GLSL ES 1.00 fragment shader in `GlesRenderer` with offscreen FBO capture (preserving the active FBO and viewport, pre-baking closing windows before dead-surface texture eviction on multi-monitor/multi-GPU setups) and a matching CPU fallback in `SoftwareRenderer`.
+- Handled open and close lifecycles for Wayland (`xdg_toplevel`, subsurfaces, null-buffer unmap before destroy, client disconnects) and `Xwayland`, skipping minimized and off-workspace windows and clearing active effects on `Reconfigure`.
 
 ## Install
 

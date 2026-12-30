@@ -35,6 +35,7 @@ Leichtgewichtiger Wayland-Stacking-Kompositor in reinem Rust auf einem **eigenen
   - [outputs](#outputs)
   - [environment](#environment)
   - [autostart](#autostart)
+  - [burnMyWindow](#burnmywindow)
 - [Thema](#thema)
 - [Fensterwechsler](#fensterwechsler)
 - [Actions](#actions)
@@ -97,6 +98,7 @@ Gefach ist inspiriert von **Openbox** — schlank, schnell und über klares XML 
 - **Ziehen.** `<core><disableFloatingRender>yes</disableFloatingRender>` (Vorgabe `no`) zeichnet vom Fenster, das mit der Maus verschoben wird, nur den Rahmen. Der Client-Puffer bleibt verborgen, bis die Taste losgelassen wird. Ein Fenster ohne serverseitige Dekoration bekommt eine hohle Kontur in der Rahmenfarbe. Eine Größenänderung zeichnet den Inhalt weiter.
 - **Einrast-Vorschau.** Wird standardmäßig über den Fenstern gezeichnet (`<placement>below</placement>` legt sie darunter). Sie blendet sich aus halber Zielgröße und Transparenz null an der Mitte der eingerasteten Kante (oder Ecke bei Eck-Snap) über `200` ms entlang `cubic-bezier(0.5, 0.2, 0.8, 0.5)` ein. Abschaltbar und anpassbar über `<snapping><animation>` oder `<snapping><overlay><animation>` (`enabled`, `duration`, `curve`). Eingerastete und maximierte Fenster bleiben auf den nutzbaren Bereich des Zielmonitors beschnitten, bis der Client seinen neuen Puffer überträgt.
 - **Adaptive Sync.** `<core><adaptiveSync value="yes" notify="yes"/>` (beide Vorgabe `no`) schaltet DRM `VRR_ENABLED` nur für einen Ausgang ein, den ein sichtbares, nicht eingerolltes Vollbildfenster bedeckt, und kann bei Statuswechsel eine D-Bus-Sitzungsmeldung senden.
+- **Burn-my-window.** Ein optionaler Top-Level-Block `<burnMyWindow>` (standardmäßig `<enable>no</enable>`) animiert das Öffnen und Schließen von Fenstern mit `<theme>doom-fire</theme>` über `<duration>600</duration>` ms (bis `10000`) im GLES2- und Software-Renderer.
 - **DRM/KMS-, Winit- und Headless-Backends**, serverseitige Fensterdekoration (SSD), Snapping und Fensterregeln, Openbox-kompatible Menüs, Benachrichtigungstool `gefnag` sowie `zwlr_output_manager_v1` / `zwlr_screencopy_manager_v1` / `zwlr_layer_shell_v1`.
 
 ## Gefach starten
@@ -336,6 +338,24 @@ Ein `<output>` je Monitor. Ein späterer Eintrag mit demselben `name` ersetzt de
 ### autostart
 
 `<exec>`, `<command>`, `<run>` und `<item>` starten ein Programm. Der Befehl ist das Attribut `command` oder der Elementtext. `delay` sind Millisekunden vor dem Start. Die Vorgabe ist `0`.
+
+### burnMyWindow
+
+Top-Level-Block für Burn-my-window-Öffnungs- und Schließanimationen. Akzeptiert außerdem `<burn-my-window>`, `<burnMyWindows>` und `<burn-my-windows>`. Optionen können als Attribute oder Kindelemente angegeben werden (Kindelemente haben Vorrang).
+
+| Option | Standard | Wirkung |
+| --- | --- | --- |
+| `enable` | `no` | `yes`/`no`-Schalter (Alias `enabled`). Auch `<burnMyWindow>yes</burnMyWindow>` wird akzeptiert. |
+| `theme` | `doom-fire` | Name der Animation. Derzeit verfügbar: `doom-fire` (Aliase `doom_fire`, `doomfire`). Unbekannte Werte behalten das aktuelle Thema und protokollieren eine Warnung. |
+| `duration` | `600` | Animationsdauer in Millisekunden (optionales Suffix `ms`, auf `10000` begrenzt). `0` spielt keine Animation ab. |
+
+```xml
+<burnMyWindow>
+  <enable>no</enable>
+  <theme>doom-fire</theme>
+  <duration>600</duration>
+</burnMyWindow>
+```
 
 ## Thema
 

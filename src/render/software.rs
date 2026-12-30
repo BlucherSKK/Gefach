@@ -155,6 +155,145 @@ impl SoftwareRenderer {
                         _ => {}
                     }
                 }
+                RenderItem::BurnWindow {
+                    theme,
+                    direction,
+                    progress,
+                    seed,
+                    window_rect,
+                    effect_rect,
+                    live_items,
+                    snapshot,
+                    ..
+                } => {
+                    let mut scratch = SoftwareRenderer::new();
+                    let clear_zero = Color32F::new(0.0, 0.0, 0.0, 0.0);
+                    let win_w = window_rect.size.w.max(1);
+                    let win_h = window_rect.size.h.max(1);
+                    if let Some(snap) = snapshot {
+                        scratch.render_items(win_w, win_h, clear_zero, &[]);
+                        if let Some((ref buf, pos, _)) = snap.ssd_titlebar {
+                            let swizzle_rb =
+                                matches!(buf.format, Fourcc::ABGR8888 | Fourcc::XBGR8888);
+                            let force_opaque =
+                                matches!(buf.format, Fourcc::XRGB8888 | Fourcc::XBGR8888);
+                            let pixels = buf.bytes.lock();
+                            scratch.blit_bgra(
+                                &pixels,
+                                buf.width,
+                                buf.height,
+                                buf.width * 4,
+                                pos.x,
+                                pos.y,
+                                swizzle_rb,
+                                force_opaque,
+                                1.0,
+                                None,
+                            );
+                        }
+                        for &(rect, color) in &snap.ssd_borders {
+                            scratch.blend_solid(
+                                rect.loc.x,
+                                rect.loc.y,
+                                rect.size.w,
+                                rect.size.h,
+                                color,
+                            );
+                        }
+                        for part in &snap.surfaces {
+                            if let Some(color) = part.single_pixel {
+                                let target = Rectangle::new(part.pos, part.size);
+                                let Some(draw) =
+                                    part.clip.map_or(Some(target), |c| target.intersection(c))
+                                else {
+                                    continue;
+                                };
+                                scratch.blend_solid(
+                                    draw.loc.x,
+                                    draw.loc.y,
+                                    draw.size.w,
+                                    draw.size.h,
+                                    color,
+                                );
+                            } else if let Some(ref buf) = part.shm_fallback {
+                                let swizzle_rb =
+                                    matches!(buf.format, Fourcc::ABGR8888 | Fourcc::XBGR8888);
+                                let force_opaque =
+                                    matches!(buf.format, Fourcc::XRGB8888 | Fourcc::XBGR8888);
+                                let pixels = buf.bytes.lock();
+                                scratch.blit_bgra(
+                                    &pixels,
+                                    buf.width,
+                                    buf.height,
+                                    buf.width * 4,
+                                    part.pos.x,
+                                    part.pos.y,
+                                    swizzle_rb,
+                                    force_opaque,
+                                    part.alpha,
+                                    part.clip,
+                                );
+                            }
+                        }
+                    } else {
+                        scratch.render_items(win_w, win_h, clear_zero, live_items);
+                    }
+
+                    let opening = matches!(direction, crate::render::burn::BurnDirection::Open);
+                    let x0 = effect_rect.loc.x.max(0);
+                    let y0 = effect_rect.loc.y.max(0);
+                    let x1 = (effect_rect.loc.x + effect_rect.size.w).min(self.width);
+                    let y1 = (effect_rect.loc.y + effect_rect.size.h).min(self.height);
+                    let dst_stride = self.width as usize * 4;
+                    let ww = scratch.width as f32;
+                    let wh = scratch.height as f32;
+                    for py in y0..y1 {
+                        let v = (py - window_rect.loc.y) as f32 / wh;
+                        let d_row = py as usize * dst_stride;
+                        for px in x0..x1 {
+                            let u = (px - window_rect.loc.x) as f32 / ww;
+                            let out = match theme {
+                                crate::render::burn::BurnMyWindowTheme::DoomFire => {
+                                    crate::render::burn::eval_doom_fire_pixel(
+                                        &scratch.pixels,
+                                        scratch.width,
+                                        scratch.height,
+                                        u,
+                                        v,
+                                        *progress,
+                                        opening,
+                                        *seed,
+                                    )
+                                }
+                            };
+                            let sa = out[3] as u32;
+                            if sa == 0 {
+                                continue;
+                            }
+                            let di = d_row + px as usize * 4;
+                            if sa == 255 {
+                                self.pixels[di] = out[0];
+                                self.pixels[di + 1] = out[1];
+                                self.pixels[di + 2] = out[2];
+                                self.pixels[di + 3] = 255;
+                            } else {
+                                let inv_a = 255 - sa;
+                                self.pixels[di] =
+                                    (out[0] as u32 + (self.pixels[di] as u32 * inv_a) / 255)
+                                        .min(255) as u8;
+                                self.pixels[di + 1] =
+                                    (out[1] as u32 + (self.pixels[di + 1] as u32 * inv_a) / 255)
+                                        .min(255) as u8;
+                                self.pixels[di + 2] =
+                                    (out[2] as u32 + (self.pixels[di + 2] as u32 * inv_a) / 255)
+                                        .min(255) as u8;
+                                self.pixels[di + 3] =
+                                    (sa + (self.pixels[di + 3] as u32 * inv_a) / 255).min(255)
+                                        as u8;
+                            }
+                        }
+                    }
+                }
             }
         }
     }

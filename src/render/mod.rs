@@ -14,6 +14,7 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 //! Backend-agnostic render scene builder (back-to-front order) for GLES2 & Software renderers.
 
+pub mod burn;
 pub mod egl;
 pub mod gles;
 pub mod software;
@@ -50,6 +51,18 @@ pub enum RenderItem {
         size: Size<i32, Logical>,
         clip: Option<Rectangle<i32, Logical>>,
     },
+    BurnWindow {
+        burn_id: u64,
+        owner: std::sync::Weak<()>,
+        theme: burn::BurnMyWindowTheme,
+        direction: burn::BurnDirection,
+        progress: f32,
+        seed: f32,
+        window_rect: Rectangle<i32, Logical>,
+        effect_rect: Rectangle<i32, Logical>,
+        live_items: Vec<RenderItem>,
+        snapshot: Option<std::sync::Arc<burn::BurnWindowSnapshot>>,
+    },
 }
 
 #[inline]
@@ -63,7 +76,7 @@ fn intersects(a: Rectangle<i32, Logical>, b: Rectangle<i32, Logical>) -> bool {
 }
 
 /// Window whose client buffer is omitted while `<core><disableFloatingRender>` is `yes`.
-fn hides_dragged_content(
+pub(crate) fn hides_dragged_content(
     enabled: bool,
     moving_id: Option<u64>,
     drag_id: Option<u64>,
@@ -268,16 +281,150 @@ fn view_is_opaque_fullscreen_covering(
 
 /// Surfaces painted in this frame, in back-to-front order.
 pub fn presented_surfaces(items: &[RenderItem]) -> Vec<WlSurface> {
-    items
-        .iter()
-        .filter_map(|item| match item {
+    let mut out = Vec::new();
+    collect_presented_surfaces(items, &mut out);
+    out
+}
+
+fn collect_presented_surfaces(items: &[RenderItem], out: &mut Vec<WlSurface>) {
+    for item in items {
+        match item {
             RenderItem::Surface {
                 surface,
                 ..
-            } => Some(surface.clone()),
-            _ => None,
-        })
-        .collect()
+            } => out.push(surface.clone()),
+            RenderItem::BurnWindow {
+                live_items,
+                ..
+            } => collect_presented_surfaces(live_items, out),
+            _ => {}
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_view_items(
+    items: &mut Vec<RenderItem>,
+    origin_offset: Point<i32, Logical>,
+    viewport: Rectangle<i32, Logical>,
+    view: &mut View,
+    is_active: bool,
+    hide_content: bool,
+    theme: &crate::theme::Theme,
+    rc: &crate::config::rcxml::RcXml,
+    font: &crate::theme::font::FontRenderer,
+) {
+    let to_local = |pt: Point<i32, Logical>| -> Point<i32, Logical> {
+        Point::new(pt.x - origin_offset.x, pt.y - origin_offset.y)
+    };
+    let view_loc = view.location;
+    let shaded = view.shaded;
+    let metrics = view.ssd_metrics(theme, rc);
+    let mut client_clip_local: Option<Rectangle<i32, Logical>> = None;
+    if let Some(bounds) = view.constrained_outer {
+        let bounds_local = Rectangle::new(to_local(bounds.loc), bounds.size);
+        if bounds_local.intersection(viewport).is_none() {
+            return;
+        }
+        let client_clip_global = crate::view::snap::outer_to_client_rect(bounds, metrics);
+        client_clip_local =
+            Rectangle::new(to_local(client_clip_global.loc), client_clip_global.size)
+                .intersection(viewport);
+    }
+    let client_size = view.display_client_size(theme, rc);
+    let mut drew_frame = false;
+
+    if let Some(ssd) = view.ensure_ssd_cache(is_active, theme, rc, font) {
+        if let Some((ref buf, offset, sz)) = ssd.titlebar {
+            drew_frame = true;
+            push_pixel_culled(
+                items,
+                viewport,
+                buf.clone(),
+                to_local(Point::new(view_loc.x + offset.x, view_loc.y + offset.y)),
+                sz,
+            );
+        }
+    }
+
+    // Side and bottom borders are emitted as zero-texture Solid quads.
+    if !shaded && metrics.border_width > 0 && client_size.h > 0 {
+        drew_frame = true;
+        let bw = metrics.border_width;
+        let outer_w = (client_size.w + bw * 2).max(1);
+        let border_color = if is_active {
+            theme.active.border_color
+        } else {
+            theme.inactive.border_color
+        }
+        .to_color32f();
+        push_solid_culled(
+            items,
+            viewport,
+            Rectangle::new(
+                to_local(Point::new(view_loc.x - bw, view_loc.y)),
+                Size::new(bw, client_size.h),
+            ),
+            border_color,
+        );
+        push_solid_culled(
+            items,
+            viewport,
+            Rectangle::new(
+                to_local(Point::new(view_loc.x + client_size.w, view_loc.y)),
+                Size::new(bw, client_size.h),
+            ),
+            border_color,
+        );
+        push_solid_culled(
+            items,
+            viewport,
+            Rectangle::new(
+                to_local(Point::new(view_loc.x - bw, view_loc.y + client_size.h)),
+                Size::new(outer_w, bw),
+            ),
+            border_color,
+        );
+    }
+
+    // No server frame (client decorations or none): keep a hollow outline
+    // so the dragged window does not disappear with its buffer.
+    if hide_content && !drew_frame && !shaded && client_size.w > 0 && client_size.h > 0 {
+        let color = if is_active {
+            theme.active.border_color
+        } else {
+            theme.inactive.border_color
+        }
+        .to_color32f();
+        push_rect_outline(
+            items,
+            viewport,
+            Rectangle::new(to_local(view_loc), client_size),
+            theme.border_width.max(1),
+            color,
+        );
+    }
+
+    if !shaded && !hide_content {
+        if let Some(surface) = view.toplevel.try_wl_surface() {
+            let win_geo = view.toplevel.geometry();
+            let origin =
+                to_local(Point::new(view_loc.x - win_geo.loc.x, view_loc.y - win_geo.loc.y));
+            if view.constrained_outer.is_some() {
+                if let Some(clip_rect) = client_clip_local {
+                    push_surface_tree_culled(
+                        items,
+                        &surface,
+                        origin,
+                        Some(viewport),
+                        Some(clip_rect),
+                    );
+                }
+            } else {
+                push_surface_tree_culled(items, &surface, origin, Some(viewport), None);
+            }
+        }
+    }
 }
 
 /// Build an ordered back-to-front list of `RenderItem`s in output-local logical coordinates.
@@ -324,6 +471,7 @@ pub fn collect_output_render_items(
         return items;
     }
 
+    let now = Instant::now();
     let current_ws = state.workspaces.current;
     let hide_floating = state.rc.disable_floating_render;
     let moving_id = state.interactive_move.as_ref().map(|mv| mv.view_id);
@@ -331,7 +479,7 @@ pub fn collect_output_render_items(
 
     // Check if an opaque fullscreen view completely covers this output so occluded
     // background layers and views underneath can be skipped. A window drawn as a
-    // frame only does not cover what is behind it.
+    // frame only or currently playing an open burn animation does not cover what is behind it.
     let mut occluding: Option<(crate::view::StackingLayer, usize)> = None;
     for layer in [
         crate::view::StackingLayer::Top,
@@ -346,6 +494,7 @@ pub fn collect_output_render_items(
             .find(|(_, v)| {
                 v.stacking == layer
                     && !hides_dragged_content(hide_floating, moving_id, drag_id, v.id)
+                    && !state.has_live_burn_for_view(v.id, now)
                     && view_is_opaque_fullscreen_covering(v, current_ws, out_geo)
             })
             .map(|(i, _)| i)
@@ -385,6 +534,7 @@ pub fn collect_output_render_items(
     {
         let GefachState {
             views,
+            burn_animations,
             theme,
             rc,
             font,
@@ -418,126 +568,93 @@ pub fn collect_output_render_items(
                     }
                 }
                 let is_active = Some(view.id) == active_view_id;
-                let view_loc = view.location;
-                let shaded = view.shaded;
-                let metrics = view.ssd_metrics(theme, rc);
-                let mut client_clip_local: Option<Rectangle<i32, Logical>> = None;
-                if let Some(bounds) = view.constrained_outer {
-                    let bounds_local = Rectangle::new(to_local(bounds.loc), bounds.size);
-                    if bounds_local.intersection(viewport).is_none() {
-                        continue;
-                    }
-                    let client_clip_global =
-                        crate::view::snap::outer_to_client_rect(bounds, metrics);
-                    client_clip_local =
-                        Rectangle::new(to_local(client_clip_global.loc), client_clip_global.size)
-                            .intersection(viewport);
-                }
-                let client_size = view.display_client_size(theme, rc);
                 let hide_content =
                     hides_dragged_content(hide_floating, moving_id, drag_id, view.id);
-                let mut drew_frame = false;
-
-                if let Some(ssd) = view.ensure_ssd_cache(is_active, theme, rc, font) {
-                    if let Some((ref buf, offset, sz)) = ssd.titlebar {
-                        drew_frame = true;
-                        push_pixel_culled(
-                            &mut items,
-                            viewport,
-                            buf.clone(),
-                            to_local(Point::new(view_loc.x + offset.x, view_loc.y + offset.y)),
-                            sz,
-                        );
-                    }
-                }
-
-                // Side and bottom borders are emitted as zero-texture Solid quads.
-                if !shaded && metrics.border_width > 0 && client_size.h > 0 {
-                    drew_frame = true;
-                    let bw = metrics.border_width;
-                    let outer_w = (client_size.w + bw * 2).max(1);
-                    let border_color = if is_active {
-                        theme.active.border_color
-                    } else {
-                        theme.inactive.border_color
-                    }
-                    .to_color32f();
-                    push_solid_culled(
-                        &mut items,
-                        viewport,
-                        Rectangle::new(
-                            to_local(Point::new(view_loc.x - bw, view_loc.y)),
-                            Size::new(bw, client_size.h),
-                        ),
-                        border_color,
-                    );
-                    push_solid_culled(
-                        &mut items,
-                        viewport,
-                        Rectangle::new(
-                            to_local(Point::new(view_loc.x + client_size.w, view_loc.y)),
-                            Size::new(bw, client_size.h),
-                        ),
-                        border_color,
-                    );
-                    push_solid_culled(
-                        &mut items,
-                        viewport,
-                        Rectangle::new(
-                            to_local(Point::new(view_loc.x - bw, view_loc.y + client_size.h)),
-                            Size::new(outer_w, bw),
-                        ),
-                        border_color,
-                    );
-                }
-
-                // No server frame (client decorations or none): keep a hollow outline
-                // so the dragged window does not disappear with its buffer.
-                if hide_content && !drew_frame && !shaded && client_size.w > 0 && client_size.h > 0
-                {
-                    let color = if is_active {
-                        theme.active.border_color
-                    } else {
-                        theme.inactive.border_color
-                    }
-                    .to_color32f();
-                    push_rect_outline(
-                        &mut items,
-                        viewport,
-                        Rectangle::new(to_local(view_loc), client_size),
-                        theme.border_width.max(1),
-                        color,
-                    );
-                }
-
-                if !shaded && !hide_content {
-                    if let Some(surface) = view.toplevel.try_wl_surface() {
-                        let win_geo = view.toplevel.geometry();
-                        let origin = to_local(Point::new(
-                            view_loc.x - win_geo.loc.x,
-                            view_loc.y - win_geo.loc.y,
-                        ));
-                        if view.constrained_outer.is_some() {
-                            if let Some(clip_rect) = client_clip_local {
-                                push_surface_tree_culled(
-                                    &mut items,
-                                    &surface,
-                                    origin,
-                                    Some(viewport),
-                                    Some(clip_rect),
-                                );
-                            }
-                        } else {
-                            push_surface_tree_culled(
-                                &mut items,
-                                &surface,
-                                origin,
-                                Some(viewport),
-                                None,
+                let live_burn = burn_animations.iter_mut().find(|anim| {
+                    matches!(anim.source, burn::BurnSource::LiveView(id) if id == view.id)
+                        && !anim.is_finished(now)
+                });
+                if let Some(anim) = live_burn {
+                    let capture_rect = view.damage_bounds(theme, rc);
+                    if capture_rect.size.w > 0 && capture_rect.size.h > 0 {
+                        anim.rect = capture_rect;
+                        let padded_global = anim.padded_rect();
+                        let window_rect =
+                            Rectangle::new(to_local(capture_rect.loc), capture_rect.size);
+                        let effect_rect =
+                            Rectangle::new(to_local(padded_global.loc), padded_global.size);
+                        if intersects(effect_rect, viewport) {
+                            let mut live_items = Vec::new();
+                            let cap_vp = Rectangle::new(Point::new(0, 0), capture_rect.size);
+                            emit_view_items(
+                                &mut live_items,
+                                capture_rect.loc,
+                                cap_vp,
+                                view,
+                                is_active,
+                                hide_content,
+                                theme,
+                                rc,
+                                font,
                             );
+                            items.push(RenderItem::BurnWindow {
+                                burn_id: anim.id,
+                                owner: anim.owner_token(),
+                                theme: anim.theme,
+                                direction: anim.direction,
+                                progress: anim.progress_at(now),
+                                seed: anim.seed,
+                                window_rect,
+                                effect_rect,
+                                live_items,
+                                snapshot: None,
+                            });
                         }
+                        continue;
                     }
                 }
+                emit_view_items(
+                    &mut items,
+                    out_loc,
+                    viewport,
+                    view,
+                    is_active,
+                    hide_content,
+                    theme,
+                    rc,
+                    font,
+                );
+            }
+
+            // Closing burn-my-window animations stay on the layer where the window lived.
+            for anim in burn_animations.iter() {
+                let burn::BurnSource::ClosedSnapshot(ref snap) = anim.source else {
+                    continue;
+                };
+                if anim.stacking != layer
+                    || !anim.is_visible_on_workspace(current_ws)
+                    || anim.is_finished(now)
+                {
+                    continue;
+                }
+                let padded_global = anim.padded_rect();
+                let window_rect = Rectangle::new(to_local(anim.rect.loc), anim.rect.size);
+                let effect_rect = Rectangle::new(to_local(padded_global.loc), padded_global.size);
+                if !intersects(effect_rect, viewport) {
+                    continue;
+                }
+                items.push(RenderItem::BurnWindow {
+                    burn_id: anim.id,
+                    owner: anim.owner_token(),
+                    theme: anim.theme,
+                    direction: anim.direction,
+                    progress: anim.progress_at(now),
+                    seed: anim.seed,
+                    window_rect,
+                    effect_rect,
+                    live_items: Vec::new(),
+                    snapshot: Some(snap.clone()),
+                });
             }
         }
     }
@@ -726,7 +843,16 @@ fn push_switcher_outline(
 }
 
 fn scene_has_client_buffer(items: &[RenderItem]) -> bool {
-    items.iter().any(|item| matches!(item, RenderItem::Surface { .. }))
+    items.iter().any(|item| match item {
+        RenderItem::Surface {
+            ..
+        } => true,
+        RenderItem::BurnWindow {
+            live_items,
+            ..
+        } => scene_has_client_buffer(live_items),
+        _ => false,
+    })
 }
 
 /// Keep the spinning donut on the empty desktop. The first committed client

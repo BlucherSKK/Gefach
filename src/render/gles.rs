@@ -29,6 +29,10 @@ use wayland_server::protocol::wl_shm::Format as ShmFormat;
 use wayland_server::protocol::wl_surface::WlSurface;
 
 use crate::render::RenderItem;
+use crate::render::burn::{
+    BurnAnimation, BurnDirection, BurnMyWindowTheme, BurnSource, BurnWindowSnapshot,
+    DOOM_FIRE_FRAG_SRC,
+};
 use crate::render::egl::{EGLImageKHR, EglDevice, create_glow_context};
 use crate::types::{Color32F, Fourcc, Logical, PixelBuffer, Rectangle, Transform};
 use crate::wayland::compositor::SurfaceData;
@@ -122,16 +126,28 @@ struct CachedSurfaceTex {
     entry: CachedTexture,
 }
 
+struct CachedBurnTex {
+    owner: Weak<()>,
+    tex: glow::Texture,
+    width: i32,
+    height: i32,
+    baked_static: bool,
+}
+
 pub struct GlesRenderer {
     gl: glow::Context,
     tex_program: glow::Program,
     solid_program: glow::Program,
+    doom_fire_program: glow::Program,
     vbo: glow::Buffer,
     vbo_capacity: usize,
     solid_batch: Vec<f32>,
     frame_gen: u64,
+    max_tex_size: i32,
     pixel_cache: HashMap<u64, CachedPixelTex>,
     surface_cache: HashMap<ObjectId, CachedSurfaceTex>,
+    burn_fbo: Option<glow::Framebuffer>,
+    burn_cache: HashMap<u64, CachedBurnTex>,
     tex_a_pos: Option<u32>,
     tex_a_uv: Option<u32>,
     solid_a_pos: Option<u32>,
@@ -142,6 +158,12 @@ pub struct GlesRenderer {
     u_tex_opaque: glow::UniformLocation,
     u_tex_alpha: glow::UniformLocation,
     u_solid_proj: glow::UniformLocation,
+    u_doom_proj: glow::UniformLocation,
+    u_doom_tex: glow::UniformLocation,
+    u_doom_progress: glow::UniformLocation,
+    u_doom_opening: glow::UniformLocation,
+    u_doom_seed: glow::UniformLocation,
+    u_doom_win_size: glow::UniformLocation,
     /// Reused `glReadPixels` storage. Capture used to allocate two full-frame
     /// buffers on every screencopy. Both are dropped after a few frames with
     /// no capture session.
@@ -165,6 +187,13 @@ impl GlesRenderer {
                 SOLID_FRAG_SRC,
                 &[(0, "a_pos"), (1, "a_color")],
             )?;
+            let doom_fire_program = compile_program(
+                &gl,
+                QUAD_VERT_SRC,
+                DOOM_FIRE_FRAG_SRC,
+                &[(0, "a_pos"), (1, "a_uv")],
+            )?;
+            let max_tex_size = gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE).clamp(1024, 8192);
             let vbo = gl.create_buffer().map_err(|e| anyhow!("create_buffer: {e}"))?;
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
             gl.buffer_data_size(glow::ARRAY_BUFFER, INITIAL_VBO_BYTES, glow::DYNAMIC_DRAW);
@@ -194,16 +223,39 @@ impl GlesRenderer {
                 .get_uniform_location(solid_program, "u_proj")
                 .ok_or_else(|| anyhow!("missing solid u_proj"))?;
 
+            let u_doom_proj = gl
+                .get_uniform_location(doom_fire_program, "u_proj")
+                .ok_or_else(|| anyhow!("missing doom u_proj"))?;
+            let u_doom_tex = gl
+                .get_uniform_location(doom_fire_program, "u_tex")
+                .ok_or_else(|| anyhow!("missing doom u_tex"))?;
+            let u_doom_progress = gl
+                .get_uniform_location(doom_fire_program, "u_progress")
+                .ok_or_else(|| anyhow!("missing doom u_progress"))?;
+            let u_doom_opening = gl
+                .get_uniform_location(doom_fire_program, "u_opening")
+                .ok_or_else(|| anyhow!("missing doom u_opening"))?;
+            let u_doom_seed = gl
+                .get_uniform_location(doom_fire_program, "u_seed")
+                .ok_or_else(|| anyhow!("missing doom u_seed"))?;
+            let u_doom_win_size = gl
+                .get_uniform_location(doom_fire_program, "u_win_size")
+                .ok_or_else(|| anyhow!("missing doom u_win_size"))?;
+
             Ok(Self {
                 gl,
                 tex_program,
                 solid_program,
+                doom_fire_program,
                 vbo,
                 vbo_capacity: INITIAL_VBO_BYTES as usize,
                 solid_batch: Vec::with_capacity(64 * 6 * 6),
                 frame_gen: 0,
+                max_tex_size,
                 pixel_cache: HashMap::new(),
                 surface_cache: HashMap::new(),
+                burn_fbo: None,
+                burn_cache: HashMap::new(),
                 tex_a_pos,
                 tex_a_uv,
                 solid_a_pos,
@@ -214,6 +266,12 @@ impl GlesRenderer {
                 u_tex_opaque,
                 u_tex_alpha,
                 u_solid_proj,
+                u_doom_proj,
+                u_doom_tex,
+                u_doom_progress,
+                u_doom_opening,
+                u_doom_seed,
+                u_doom_win_size,
                 readback_src: Vec::new(),
                 readback_dst: Vec::new(),
                 capture_idle: 0,
@@ -239,6 +297,49 @@ impl GlesRenderer {
         for (_, v) in old_surfaces {
             self.delete_cached_texture(egl, v.entry);
         }
+        let old_burns = std::mem::take(&mut self.burn_cache);
+        for (_, v) in old_burns {
+            unsafe {
+                self.gl.delete_texture(v.tex);
+            }
+        }
+        if let Some(fbo) = self.burn_fbo.take() {
+            unsafe {
+                self.gl.delete_framebuffer(fbo);
+            }
+        }
+    }
+
+    /// Pre-bake closing burn-my-window snapshots into offscreen textures before `prune_caches`
+    /// can evict textures of just-closed surfaces on another output.
+    pub fn bake_pending_burns(&mut self, egl: &EglDevice, animations: &[BurnAnimation]) {
+        let mut any = false;
+        let mut prev_fbo = None;
+        let mut prev_vp = [0i32; 4];
+        for anim in animations {
+            let BurnSource::ClosedSnapshot(ref snap) = anim.source else {
+                continue;
+            };
+            if self.burn_cache.get(&anim.id).is_some_and(|c| c.baked_static) {
+                continue;
+            }
+            if !any {
+                prev_fbo = current_framebuffer(&self.gl);
+                unsafe {
+                    self.gl.get_parameter_i32_slice(glow::VIEWPORT, &mut prev_vp);
+                }
+                any = true;
+            }
+            self.bake_snapshot_to_fbo(egl, anim.id, anim.owner_token(), snap);
+        }
+        if any {
+            unsafe {
+                self.gl.bind_framebuffer(glow::FRAMEBUFFER, prev_fbo);
+                self.gl.viewport(prev_vp[0], prev_vp[1], prev_vp[2], prev_vp[3]);
+                self.gl.enable(glow::BLEND);
+                self.gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
+            }
+        }
     }
 
     /// Render a back-to-front list of `RenderItem`s into the currently bound framebuffer.
@@ -262,6 +363,7 @@ impl GlesRenderer {
                 self.readback_dst = Vec::new();
             }
         }
+        let prev_fbo = current_framebuffer(&self.gl);
         let (lw, lh) = transform.transform_size(fb_width.max(1), fb_height.max(1));
         let proj = build_output_projection(lw as f32, lh as f32, transform);
 
@@ -281,111 +383,526 @@ impl GlesRenderer {
 
         for item in items {
             match item {
-                RenderItem::Solid {
-                    rect,
-                    color,
-                } => {
-                    push_solid_quad(
-                        &mut self.solid_batch,
-                        rect.loc.x as f32,
-                        rect.loc.y as f32,
-                        rect.size.w as f32,
-                        rect.size.h as f32,
-                        *color,
-                    );
-                }
-                RenderItem::Pixel {
-                    buffer,
-                    pos,
-                    size,
+                RenderItem::BurnWindow {
+                    burn_id,
+                    owner,
+                    theme,
+                    direction,
+                    progress,
+                    seed,
+                    window_rect,
+                    effect_rect,
+                    live_items,
+                    snapshot,
                 } => {
                     self.flush_solid_batch(&proj, &mut active_program);
-                    self.draw_pixel_buffer(
-                        &proj,
-                        &mut active_program,
-                        buffer,
-                        pos.x as f32,
-                        pos.y as f32,
-                        size.w as f32,
-                        size.h as f32,
-                    );
-                }
-                RenderItem::Surface {
-                    surface,
-                    pos,
-                    size,
-                    clip,
-                } => {
-                    self.flush_solid_batch(&proj, &mut active_program);
-                    let Some(sd) = SurfaceData::of(surface) else {
-                        continue;
-                    };
-                    let (maybe_buf, serial, alpha, viewport, buffer_tf, buffer_px, buffer_scale) = {
-                        let st = sd.inner.lock().unwrap();
-                        (
-                            st.buffer.clone(),
-                            st.commit_serial,
-                            st.alpha,
-                            st.viewport_src,
-                            st.buffer_transform,
-                            st.buffer_px,
-                            st.buffer_scale,
+                    let tex_opt = if let Some(snap) = snapshot {
+                        if !self.burn_cache.get(burn_id).is_some_and(|c| c.baked_static) {
+                            self.bake_snapshot_to_fbo(egl, *burn_id, owner.clone(), snap);
+                        }
+                        self.burn_cache.get(burn_id).map(|c| c.tex)
+                    } else {
+                        self.bake_live_items_to_fbo(
+                            egl,
+                            *burn_id,
+                            owner.clone(),
+                            window_rect.size,
+                            live_items,
                         )
                     };
-                    let uv = surface_sample_uvs(viewport, buffer_px, buffer_scale, buffer_tf);
-                    let (dx, dy, dw, dh, uv) = if let Some(clip_rect) = clip {
-                        let Some(cropped) = clip_quad_uv(
-                            pos.x as f32,
-                            pos.y as f32,
-                            size.w as f32,
-                            size.h as f32,
-                            uv,
-                            *clip_rect,
-                        ) else {
-                            continue;
-                        };
-                        cropped
-                    } else {
-                        (pos.x as f32, pos.y as f32, size.w as f32, size.h as f32, uv)
-                    };
-                    if let Some(buf) = maybe_buf {
-                        self.draw_wl_buffer(
-                            egl,
-                            surface,
-                            serial,
-                            buffer_px,
-                            &buf,
-                            &proj,
-                            &mut active_program,
-                            dx,
-                            dy,
-                            dw,
-                            dh,
-                            alpha,
-                            uv,
-                        );
-                    } else if self
-                        .surface_cache
-                        .get(&surface.id())
-                        .is_some_and(|c| c.commit_serial == serial)
-                    {
-                        self.draw_cached_surface(
-                            &proj,
-                            &mut active_program,
-                            surface,
-                            dx,
-                            dy,
-                            dw,
-                            dh,
-                            alpha,
-                            uv,
-                        );
+                    unsafe {
+                        self.gl.bind_framebuffer(glow::FRAMEBUFFER, prev_fbo);
+                        self.gl.viewport(0, 0, fb_width.max(1), fb_height.max(1));
+                        self.gl.disable(glow::DEPTH_TEST);
+                        self.gl.disable(glow::CULL_FACE);
+                        self.gl.enable(glow::BLEND);
+                        self.gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
+                    }
+                    active_program = None;
+                    if let Some(tex) = tex_opt {
+                        let ww = window_rect.size.w.max(1) as f32;
+                        let wh = window_rect.size.h.max(1) as f32;
+                        let u0 = (effect_rect.loc.x - window_rect.loc.x) as f32 / ww;
+                        let v0 = (effect_rect.loc.y - window_rect.loc.y) as f32 / wh;
+                        let u1 = (effect_rect.loc.x + effect_rect.size.w - window_rect.loc.x)
+                            as f32
+                            / ww;
+                        let v1 = (effect_rect.loc.y + effect_rect.size.h - window_rect.loc.y)
+                            as f32
+                            / wh;
+                        let uv = [(u0, v0), (u1, v0), (u1, v1), (u0, v1)];
+                        match theme {
+                            BurnMyWindowTheme::DoomFire => {
+                                let opening = if matches!(direction, BurnDirection::Open) {
+                                    1.0
+                                } else {
+                                    0.0
+                                };
+                                self.draw_doom_fire_quad(
+                                    &proj,
+                                    &mut active_program,
+                                    tex,
+                                    effect_rect.loc.x as f32,
+                                    effect_rect.loc.y as f32,
+                                    effect_rect.size.w as f32,
+                                    effect_rect.size.h as f32,
+                                    *progress,
+                                    opening,
+                                    *seed,
+                                    (ww, wh),
+                                    uv,
+                                );
+                            }
+                        }
                     }
                 }
+                other => self.render_basic_item(egl, &proj, &mut active_program, other),
             }
         }
         self.flush_solid_batch(&proj, &mut active_program);
         self.prune_caches(egl);
+    }
+
+    fn render_basic_item(
+        &mut self,
+        egl: &EglDevice,
+        proj: &[f32; 9],
+        active_program: &mut Option<glow::Program>,
+        item: &RenderItem,
+    ) {
+        match item {
+            RenderItem::Solid {
+                rect,
+                color,
+            } => {
+                push_solid_quad(
+                    &mut self.solid_batch,
+                    rect.loc.x as f32,
+                    rect.loc.y as f32,
+                    rect.size.w as f32,
+                    rect.size.h as f32,
+                    *color,
+                );
+            }
+            RenderItem::Pixel {
+                buffer,
+                pos,
+                size,
+            } => {
+                self.flush_solid_batch(proj, active_program);
+                self.draw_pixel_buffer(
+                    proj,
+                    active_program,
+                    buffer,
+                    pos.x as f32,
+                    pos.y as f32,
+                    size.w as f32,
+                    size.h as f32,
+                );
+            }
+            RenderItem::Surface {
+                surface,
+                pos,
+                size,
+                clip,
+            } => {
+                self.flush_solid_batch(proj, active_program);
+                let Some(sd) = SurfaceData::of(surface) else {
+                    return;
+                };
+                let (maybe_buf, serial, alpha, viewport, buffer_tf, buffer_px, buffer_scale) = {
+                    let st = sd.inner.lock().unwrap();
+                    (
+                        st.buffer.clone(),
+                        st.commit_serial,
+                        st.alpha,
+                        st.viewport_src,
+                        st.buffer_transform,
+                        st.buffer_px,
+                        st.buffer_scale,
+                    )
+                };
+                let uv = surface_sample_uvs(viewport, buffer_px, buffer_scale, buffer_tf);
+                let (dx, dy, dw, dh, uv) = if let Some(clip_rect) = clip {
+                    let Some(cropped) = clip_quad_uv(
+                        pos.x as f32,
+                        pos.y as f32,
+                        size.w as f32,
+                        size.h as f32,
+                        uv,
+                        *clip_rect,
+                    ) else {
+                        return;
+                    };
+                    cropped
+                } else {
+                    (pos.x as f32, pos.y as f32, size.w as f32, size.h as f32, uv)
+                };
+                if let Some(buf) = maybe_buf {
+                    self.draw_wl_buffer(
+                        egl,
+                        surface,
+                        serial,
+                        buffer_px,
+                        &buf,
+                        proj,
+                        active_program,
+                        dx,
+                        dy,
+                        dw,
+                        dh,
+                        alpha,
+                        uv,
+                    );
+                } else if self
+                    .surface_cache
+                    .get(&surface.id())
+                    .is_some_and(|c| c.commit_serial == serial)
+                {
+                    self.draw_cached_surface(
+                        proj,
+                        active_program,
+                        surface,
+                        dx,
+                        dy,
+                        dw,
+                        dh,
+                        alpha,
+                        uv,
+                    );
+                }
+            }
+            RenderItem::BurnWindow {
+                ..
+            } => {}
+        }
+    }
+
+    fn ensure_burn_fbo(&mut self) -> Option<glow::Framebuffer> {
+        if let Some(fbo) = self.burn_fbo {
+            return Some(fbo);
+        }
+        let fbo = unsafe { self.gl.create_framebuffer().ok() }?;
+        self.burn_fbo = Some(fbo);
+        Some(fbo)
+    }
+
+    fn ensure_burn_texture(
+        &mut self,
+        burn_id: u64,
+        owner: Weak<()>,
+        req_w: i32,
+        req_h: i32,
+    ) -> Option<glow::Texture> {
+        let tw = req_w.max(1).min(self.max_tex_size);
+        let th = req_h.max(1).min(self.max_tex_size);
+        if let Some(existing) = self.burn_cache.get_mut(&burn_id) {
+            if existing.width == tw && existing.height == th {
+                existing.owner = owner;
+                return Some(existing.tex);
+            }
+            unsafe {
+                self.gl.delete_texture(existing.tex);
+            }
+            self.burn_cache.remove(&burn_id);
+        }
+        let tex = unsafe { self.gl.create_texture().ok() }?;
+        unsafe {
+            self.gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+            self.gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MIN_FILTER,
+                glow::LINEAR as i32,
+            );
+            self.gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_MAG_FILTER,
+                glow::LINEAR as i32,
+            );
+            self.gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_WRAP_S,
+                glow::CLAMP_TO_EDGE as i32,
+            );
+            self.gl.tex_parameter_i32(
+                glow::TEXTURE_2D,
+                glow::TEXTURE_WRAP_T,
+                glow::CLAMP_TO_EDGE as i32,
+            );
+            self.gl.tex_image_2d(
+                glow::TEXTURE_2D,
+                0,
+                glow::RGBA as i32,
+                tw,
+                th,
+                0,
+                glow::RGBA,
+                glow::UNSIGNED_BYTE,
+                glow::PixelUnpackData::Slice(None),
+            );
+        }
+        self.burn_cache.insert(
+            burn_id,
+            CachedBurnTex {
+                owner,
+                tex,
+                width: tw,
+                height: th,
+                baked_static: false,
+            },
+        );
+        Some(tex)
+    }
+
+    fn bake_live_items_to_fbo(
+        &mut self,
+        egl: &EglDevice,
+        burn_id: u64,
+        owner: Weak<()>,
+        win_size: crate::types::Size<i32, Logical>,
+        live_items: &[RenderItem],
+    ) -> Option<glow::Texture> {
+        let fbo = self.ensure_burn_fbo()?;
+        let tex = self.ensure_burn_texture(burn_id, owner, win_size.w, win_size.h)?;
+        let (tw, th) = self.burn_cache.get(&burn_id).map(|c| (c.width, c.height))?;
+        let ww = win_size.w.max(1) as f32;
+        let wh = win_size.h.max(1) as f32;
+        let fbo_proj = [2.0 / ww, 0.0, 0.0, 0.0, 2.0 / wh, 0.0, -1.0, -1.0, 1.0];
+        unsafe {
+            self.gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+            self.gl.framebuffer_texture_2d(
+                glow::FRAMEBUFFER,
+                glow::COLOR_ATTACHMENT0,
+                glow::TEXTURE_2D,
+                Some(tex),
+                0,
+            );
+            if self.gl.check_framebuffer_status(glow::FRAMEBUFFER) != glow::FRAMEBUFFER_COMPLETE {
+                return None;
+            }
+            self.gl.viewport(0, 0, tw, th);
+            self.gl.disable(glow::DEPTH_TEST);
+            self.gl.disable(glow::CULL_FACE);
+            self.gl.enable(glow::BLEND);
+            self.gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
+            self.gl.clear_color(0.0, 0.0, 0.0, 0.0);
+            self.gl.clear(glow::COLOR_BUFFER_BIT);
+            self.gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
+        }
+        self.solid_batch.clear();
+        let mut active_program: Option<glow::Program> = None;
+        for item in live_items {
+            self.render_basic_item(egl, &fbo_proj, &mut active_program, item);
+        }
+        self.flush_solid_batch(&fbo_proj, &mut active_program);
+        Some(tex)
+    }
+
+    fn bake_snapshot_to_fbo(
+        &mut self,
+        _egl: &EglDevice,
+        burn_id: u64,
+        owner: Weak<()>,
+        snapshot: &BurnWindowSnapshot,
+    ) -> Option<glow::Texture> {
+        let fbo = self.ensure_burn_fbo()?;
+        let win_size = snapshot.outer_rect.size;
+        let tex = self.ensure_burn_texture(burn_id, owner, win_size.w, win_size.h)?;
+        let (tw, th) = self.burn_cache.get(&burn_id).map(|c| (c.width, c.height))?;
+        let ww = win_size.w.max(1) as f32;
+        let wh = win_size.h.max(1) as f32;
+        let fbo_proj = [2.0 / ww, 0.0, 0.0, 0.0, 2.0 / wh, 0.0, -1.0, -1.0, 1.0];
+        unsafe {
+            self.gl.bind_framebuffer(glow::FRAMEBUFFER, Some(fbo));
+            self.gl.framebuffer_texture_2d(
+                glow::FRAMEBUFFER,
+                glow::COLOR_ATTACHMENT0,
+                glow::TEXTURE_2D,
+                Some(tex),
+                0,
+            );
+            if self.gl.check_framebuffer_status(glow::FRAMEBUFFER) != glow::FRAMEBUFFER_COMPLETE {
+                return None;
+            }
+            self.gl.viewport(0, 0, tw, th);
+            self.gl.disable(glow::DEPTH_TEST);
+            self.gl.disable(glow::CULL_FACE);
+            self.gl.enable(glow::BLEND);
+            self.gl.blend_func(glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
+            self.gl.clear_color(0.0, 0.0, 0.0, 0.0);
+            self.gl.clear(glow::COLOR_BUFFER_BIT);
+            self.gl.bind_buffer(glow::ARRAY_BUFFER, Some(self.vbo));
+        }
+
+        self.solid_batch.clear();
+        let mut active_program: Option<glow::Program> = None;
+
+        if let Some((ref buf, pos, sz)) = snapshot.ssd_titlebar {
+            self.draw_pixel_buffer(
+                &fbo_proj,
+                &mut active_program,
+                buf,
+                pos.x as f32,
+                pos.y as f32,
+                sz.w as f32,
+                sz.h as f32,
+            );
+        }
+        for &(rect, color) in &snapshot.ssd_borders {
+            push_solid_quad(
+                &mut self.solid_batch,
+                rect.loc.x as f32,
+                rect.loc.y as f32,
+                rect.size.w as f32,
+                rect.size.h as f32,
+                color,
+            );
+        }
+        self.flush_solid_batch(&fbo_proj, &mut active_program);
+
+        for part in &snapshot.surfaces {
+            let (dx, dy, dw, dh, uv) = if let Some(clip_rect) = part.clip {
+                let Some(cropped) = clip_quad_uv(
+                    part.pos.x as f32,
+                    part.pos.y as f32,
+                    part.size.w as f32,
+                    part.size.h as f32,
+                    part.uv,
+                    clip_rect,
+                ) else {
+                    continue;
+                };
+                cropped
+            } else {
+                (
+                    part.pos.x as f32,
+                    part.pos.y as f32,
+                    part.size.w as f32,
+                    part.size.h as f32,
+                    part.uv,
+                )
+            };
+            if let Some(color) = part.single_pixel {
+                self.draw_solid_immediate(&fbo_proj, &mut active_program, dx, dy, dw, dh, color);
+                continue;
+            }
+            let cached_info = self.surface_cache.get_mut(&part.surface_id).and_then(|c| {
+                if c.commit_serial == part.commit_serial || part.shm_fallback.is_none() {
+                    c.last_used_gen = self.frame_gen;
+                    let e = &c.entry;
+                    Some((
+                        e.tex,
+                        if e.swizzle_rb {
+                            1.0
+                        } else {
+                            0.0
+                        },
+                        if e.force_opaque {
+                            1.0
+                        } else {
+                            0.0
+                        },
+                    ))
+                } else {
+                    None
+                }
+            });
+            if let Some((surf_tex, swizzle, opaque)) = cached_info {
+                self.draw_texture(
+                    &fbo_proj,
+                    &mut active_program,
+                    surf_tex,
+                    dx,
+                    dy,
+                    dw,
+                    dh,
+                    swizzle,
+                    opaque,
+                    part.alpha,
+                    uv,
+                );
+            } else if let Some(ref buf) = part.shm_fallback {
+                let swizzle_rb = matches!(buf.format, Fourcc::ARGB8888 | Fourcc::XRGB8888);
+                let force_opaque = matches!(buf.format, Fourcc::XRGB8888 | Fourcc::XBGR8888);
+                let pixels = buf.bytes.lock();
+                let uploaded = self.upload_rgba_texture(
+                    &pixels,
+                    buf.width,
+                    buf.height,
+                    swizzle_rb,
+                    force_opaque,
+                );
+                drop(pixels);
+                if let Ok(tmp) = uploaded {
+                    let swizzle = if tmp.swizzle_rb {
+                        1.0
+                    } else {
+                        0.0
+                    };
+                    let opaque = if tmp.force_opaque {
+                        1.0
+                    } else {
+                        0.0
+                    };
+                    self.draw_texture(
+                        &fbo_proj,
+                        &mut active_program,
+                        tmp.tex,
+                        dx,
+                        dy,
+                        dw,
+                        dh,
+                        swizzle,
+                        opaque,
+                        part.alpha,
+                        uv,
+                    );
+                    unsafe {
+                        self.gl.delete_texture(tmp.tex);
+                    }
+                }
+            }
+        }
+        self.flush_solid_batch(&fbo_proj, &mut active_program);
+
+        if let Some(entry) = self.burn_cache.get_mut(&burn_id) {
+            entry.baked_static = true;
+        }
+        Some(tex)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_doom_fire_quad(
+        &self,
+        proj: &[f32; 9],
+        active_program: &mut Option<glow::Program>,
+        tex: glow::Texture,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        progress: f32,
+        opening: f32,
+        seed: f32,
+        win_size: (f32, f32),
+        uv: [(f32, f32); 4],
+    ) {
+        let verts = quad_vertices(x, y, w, h, uv);
+        unsafe {
+            if *active_program != Some(self.doom_fire_program) {
+                self.gl.use_program(Some(self.doom_fire_program));
+                self.gl.active_texture(glow::TEXTURE0);
+                self.gl.uniform_1_i32(Some(&self.u_doom_tex), 0);
+                self.gl.uniform_matrix_3_f32_slice(Some(&self.u_doom_proj), false, proj);
+                *active_program = Some(self.doom_fire_program);
+            }
+            self.gl.bind_texture(glow::TEXTURE_2D, Some(tex));
+            self.gl.uniform_1_f32(Some(&self.u_doom_progress), progress);
+            self.gl.uniform_1_f32(Some(&self.u_doom_opening), opening);
+            self.gl.uniform_1_f32(Some(&self.u_doom_seed), seed);
+            self.gl.uniform_2_f32(Some(&self.u_doom_win_size), win_size.0, win_size.1);
+            self.upload_and_draw_tex_quad(&verts);
+        }
     }
 
     fn flush_solid_batch(&mut self, proj: &[f32; 9], active_program: &mut Option<glow::Program>) {
@@ -432,6 +949,20 @@ impl GlesRenderer {
         for k in dead_pixels {
             if let Some(entry) = self.pixel_cache.remove(&k) {
                 self.delete_cached_texture(egl, entry.entry);
+            }
+        }
+
+        let dead_burns: Vec<u64> = self
+            .burn_cache
+            .iter()
+            .filter(|(_, v)| v.owner.strong_count() == 0)
+            .map(|(k, _)| *k)
+            .collect();
+        for k in dead_burns {
+            if let Some(entry) = self.burn_cache.remove(&k) {
+                unsafe {
+                    self.gl.delete_texture(entry.tex);
+                }
             }
         }
 
@@ -568,6 +1099,11 @@ impl GlesRenderer {
             bgra,
         );
         (&self.readback_dst[..dst_bytes], lw as u32, lh as u32)
+    }
+
+    /// Number of offscreen burn-my-window textures currently retained.
+    pub fn cached_burn_count(&self) -> usize {
+        self.burn_cache.len()
     }
 
     /// Return whether `surface_id` already has a cached texture for `commit_serial`.
@@ -1176,6 +1712,11 @@ impl GlesRenderer {
             self.gl.draw_arrays(glow::TRIANGLES, 0, 6);
         }
     }
+}
+
+fn current_framebuffer(gl: &glow::Context) -> Option<glow::Framebuffer> {
+    let raw = unsafe { gl.get_parameter_i32(glow::FRAMEBUFFER_BINDING) };
+    std::num::NonZeroU32::new(raw as u32).map(glow::NativeFramebuffer)
 }
 
 fn grow_bytes(buf: &mut Vec<u8>, n: usize) {

@@ -931,3 +931,154 @@ fn opaque_fullscreen_shm_occludes_background_after_shm_buffer_taken() {
     );
     assert!(has_fg, "the fullscreen window itself is still painted from the cached texture");
 }
+
+#[test]
+fn doom_fire_gles_shader_burns_closing_window_and_reveals_opening_window() {
+    use gefach::render::burn::{BurnAnimation, BurnDirection, BurnMyWindowTheme};
+    use gefach::types::Rectangle;
+    use std::time::Instant;
+
+    let _gl_guard = gl_lock();
+    let (mut display, mut state, _tmp) = fresh("gles-doom-fire");
+    state.rc.burn_my_window_enabled = true;
+    state.rc.burn_my_window_duration_ms = 600;
+    add_output(&display, &mut state, "OUT", 120, 120, 0);
+    let mut link = connect(&mut display, &mut state);
+    let qh = link.eq.handle();
+    let win_s = link.app.compositor.as_ref().unwrap().create_surface(&qh, ());
+
+    // Two-tone 80x80 surface: top half blue, bottom half green.
+    let mut px = Vec::with_capacity(80 * 80 * 4);
+    for y in 0..80 {
+        for _ in 0..80 {
+            if y < 40 {
+                px.extend_from_slice(&xrgb(0, 0, 255));
+            } else {
+                px.extend_from_slice(&xrgb(0, 255, 0));
+            }
+        }
+    }
+    commit_shm(&mut link, &win_s, &px, 80, 80, wl_shm::Format::Xrgb8888);
+    pump(&mut display, &mut state, &mut link);
+    let srv_win = server_surface(&display, &link, &win_s);
+
+    let tl = gefach::wayland::xdg_shell::ToplevelHandle::default();
+    {
+        let mut inner = tl.inner.lock().unwrap();
+        inner.wl_surface = Some(srv_win.clone());
+        inner.geometry = Some(Rectangle::from_size(Size::new(80, 80)));
+    }
+    let vid = state.register_new_view(tl, false);
+    let idx = state.view_index_by_id(vid).unwrap();
+    state.views[idx].location = Point::new(20, 30);
+    state.views[idx].placed = true;
+    state.views[idx].burn_opened = true;
+    state.views[idx].ssd_enabled = false;
+    state.burn_animations.clear();
+
+    let mut gl = Gl::new(120, 120);
+    let clear = Color32F::new(0.0, 0.0, 0.0, 1.0);
+    gl.render(
+        Transform::Normal,
+        clear,
+        &[RenderItem::Surface {
+            surface: srv_win.clone(),
+            pos: Point::new(20, 30),
+            size: Size::new(80, 80),
+            clip: None,
+        }],
+    );
+    assert!(SurfaceData::of(&srv_win).unwrap().inner.lock().unwrap().shm_released);
+    assert!(SurfaceData::of(&srv_win).unwrap().inner.lock().unwrap().buffer.is_none());
+
+    // Capture closing snapshot, destroy the surface, bake into offscreen FBO before pruning.
+    let snap = state.capture_view_burn_snapshot(idx).expect("snapshot");
+    let close_anim = BurnAnimation::close(BurnMyWindowTheme::DoomFire, 600, snap, Instant::now());
+    let win_rect = close_anim.rect;
+    let eff_rect = close_anim.padded_rect();
+    let owner = close_anim.owner_token();
+    let burn_id = close_anim.id;
+    let seed = close_anim.seed;
+    let snap_arc = match close_anim.source {
+        gefach::render::burn::BurnSource::ClosedSnapshot(ref s) => s.clone(),
+        _ => unreachable!(),
+    };
+
+    win_s.destroy();
+    pump(&mut display, &mut state, &mut link);
+
+    gl.bind();
+    gl.renderer.bake_pending_burns(&gl.egl, std::slice::from_ref(&close_anim));
+    let bound_after_bake = unsafe { gl.gl.get_parameter_i32(glow::FRAMEBUFFER_BINDING) };
+    assert_eq!(bound_after_bake, gl.fbo.0.get() as i32, "bake must restore bound FBO");
+
+    let make_item = |dir: BurnDirection, prog: f32| RenderItem::BurnWindow {
+        burn_id,
+        owner: owner.clone(),
+        theme: BurnMyWindowTheme::DoomFire,
+        direction: dir,
+        progress: prog,
+        seed,
+        window_rect: win_rect,
+        effect_rect: eff_rect,
+        live_items: Vec::new(),
+        snapshot: Some(snap_arc.clone()),
+    };
+
+    // Close progress = 0.0: upright orientation (top blue, bottom green).
+    gl.render(Transform::Normal, clear, &[make_item(BurnDirection::Close, 0.0)]);
+    let bound_after_render = unsafe { gl.gl.get_parameter_i32(glow::FRAMEBUFFER_BINDING) };
+    assert_eq!(bound_after_render, gl.fbo.0.get() as i32, "render must restore bound FBO");
+    let (f0, w, _) = gl.pixels(Transform::Normal);
+    assert!(near(sample(&f0, w, 60, 45), [0, 0, 255]), "top half should be blue");
+    assert!(near(sample(&f0, w, 60, 95), [0, 255, 0]), "bottom half should be green");
+
+    // Close progress = 0.5: top still blue, bottom burned away, fire (r > b) in the middle.
+    gl.render(Transform::Normal, clear, &[make_item(BurnDirection::Close, 0.5)]);
+    let (f5, w, _) = gl.pixels(Transform::Normal);
+    assert!(near(sample(&f5, w, 60, 34), [0, 0, 255]), "top survives blue at p=0.5");
+    assert!(near(sample(&f5, w, 60, 105), [0, 0, 0]), "bottom burned to clear at p=0.5");
+    let mut saw_fire = false;
+    for y in 30..110 {
+        for x in 20..100 {
+            let p = sample(&f5, w, x, y);
+            if p[2] > 180 && p[2] > p[0].saturating_add(80) {
+                saw_fire = true;
+                break;
+            }
+        }
+        if saw_fire {
+            break;
+        }
+    }
+    assert!(saw_fire, "expected doom-fire pixels (r > b) at p=0.5");
+
+    // Close progress = 1.0: window fully gone.
+    gl.render(Transform::Normal, clear, &[make_item(BurnDirection::Close, 1.0)]);
+    let (f1, w, _) = gl.pixels(Transform::Normal);
+    assert!(near(sample(&f1, w, 60, 45), [0, 0, 0]));
+    assert!(near(sample(&f1, w, 60, 95), [0, 0, 0]));
+
+    // Open direction: 0.0 clear, 0.5 bottom revealed green, 1.0 full upright window.
+    gl.render(Transform::Normal, clear, &[make_item(BurnDirection::Open, 0.0)]);
+    let (o0, w, _) = gl.pixels(Transform::Normal);
+    assert!(near(sample(&o0, w, 60, 45), [0, 0, 0]));
+    assert!(near(sample(&o0, w, 60, 95), [0, 0, 0]));
+
+    gl.render(Transform::Normal, clear, &[make_item(BurnDirection::Open, 0.5)]);
+    let (o5, w, _) = gl.pixels(Transform::Normal);
+    assert!(near(sample(&o5, w, 60, 34), [0, 0, 0]), "open top hidden at p=0.5");
+    assert!(near(sample(&o5, w, 60, 105), [0, 255, 0]), "open bottom revealed green at p=0.5");
+
+    gl.render(Transform::Normal, clear, &[make_item(BurnDirection::Open, 1.0)]);
+    let (o1, w, _) = gl.pixels(Transform::Normal);
+    assert!(near(sample(&o1, w, 60, 45), [0, 0, 255]), "open top blue at p=1.0");
+    assert!(near(sample(&o1, w, 60, 95), [0, 255, 0]), "open bottom green at p=1.0");
+
+    // Dropping the BurnAnimation releases the cached burn texture on the next prune.
+    assert_eq!(gl.renderer.cached_burn_count(), 1);
+    drop(owner);
+    drop(close_anim);
+    gl.render(Transform::Normal, clear, &[]);
+    assert_eq!(gl.renderer.cached_burn_count(), 0);
+}

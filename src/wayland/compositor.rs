@@ -864,6 +864,16 @@ impl Dispatch<WlSurface, SurfaceData> for GefachState {
                     }
                     return;
                 }
+                let is_unmapping = {
+                    let st = data.inner.lock().unwrap();
+                    let pending_null = matches!(st.pending.buffer, Some(None));
+                    let cached_null = st.pending.buffer.is_none()
+                        && st.cached.as_ref().is_some_and(|c| matches!(c.buffer, Some(None)));
+                    st.buffer_px.0 > 0 && st.buffer_px.1 > 0 && (pending_null || cached_null)
+                };
+                if is_unmapping {
+                    state.capture_closing_burn_for_surface(resource);
+                }
                 let (superseded, old_buf, queued_frame) = {
                     let mut st = data.inner.lock().unwrap();
                     let pending = std::mem::take(&mut st.pending);
@@ -894,6 +904,7 @@ impl Dispatch<WlSurface, SurfaceData> for GefachState {
                 crate::protocols::drm_ext::wait_acquire(state, resource);
             }
             wl_surface::Request::Destroy => {
+                state.capture_closing_burn_for_surface(resource);
                 let parent = {
                     let mut st = data.inner.lock().unwrap();
                     st.buffer = None;
@@ -926,6 +937,7 @@ impl Dispatch<WlSurface, SurfaceData> for GefachState {
         // Client disconnect does not send `wl_surface.destroy`. Drop the
         // buffer here so its shm pool is unmapped with the client. A layer
         // role is also taken off the output.
+        state.capture_closing_burn_for_surface(resource);
         let is_layer = {
             let mut st = data.inner.lock().unwrap();
             st.buffer = None;

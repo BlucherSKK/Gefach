@@ -11,6 +11,12 @@
     <adaptiveSync value="no" notify="no"/>
   </core>
 
+  <burnMyWindow>
+    <enable>no</enable>
+    <theme>doom-fire</theme>
+    <duration>600</duration>
+  </burnMyWindow>
+
   <environment>
     <var name="XCURSOR_THEME" value="Adwaita" />
     <var name="XCURSOR_SIZE" value="24" />
