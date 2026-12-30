@@ -27,6 +27,13 @@
     <policy>cascade</policy>
   </placement>
 
+  <snapping>
+    <overlay enabled="yes">
+      <placement>above</placement>
+      <animation enabled="yes" duration="200" curve="cubic-bezier(0.5, 0.2, 0.8, 0.5)" />
+    </overlay>
+  </snapping>
+
   <theme>
     <cornerRadius>8</cornerRadius>
     <keepBorder>yes</keepBorder>

@@ -95,6 +95,8 @@ Gefach is inspired by **Openbox** — lightweight, fast, and configured with cle
   ```
 - **Xwayland.** Gefach starts the `Xwayland` process and is its window manager. `<core><xwayland>yes|lazy|no</xwayland>` chooses when it runs (`yes` by default, same as `always`). `lazy` binds the X socket and starts the server when the first X client connects. Managed X windows are ordinary views with server-side decorations. Keyboard focus, the clipboard, the primary selection, and override-redirect windows (menus, tooltips, docks) are handled with the rest of the desktop.
 - **Dragging.** `<core><disableFloatingRender>yes</disableFloatingRender>` (default `no`) paints only the frame of the window moved with the pointer. The client buffer stays hidden until the button is released. A window without server-side decorations gets a hollow outline in the border color. Resizing still draws the window contents.
+- **Snap preview.** Drawn above windows by default (`<placement>below</placement>` puts it underneath). It animates in from half the target size and zero opacity, anchored at the midpoint of the snapped edge (or corner for corner snaps), over `200` ms along `cubic-bezier(0.5, 0.2, 0.8, 0.5)`. Disable or customize it with `<snapping><animation>` or `<snapping><overlay><animation>` (`enabled`, `duration`, `curve`). Snapped and maximized windows stay clipped to the target monitor's usable area until the client commits the new buffer.
+- **Adaptive sync.** `<core><adaptiveSync value="yes" notify="yes"/>` (both default `no`) turns DRM `VRR_ENABLED` on only for an output covered by a visible, unshaded fullscreen window, and can post a D-Bus session notification when it switches on or off.
 - **Multi-monitor DRM/KMS, Winit & Headless backends**, server-side decorations, window snapping/rules, Openbox-compatible menus, `gefnag` notification/prompt tool, and `zwlr_output_manager_v1` / `zwlr_screencopy_manager_v1` / `zwlr_layer_shell_v1`.
 
 ## Running Gefach
@@ -223,6 +225,16 @@ Colors, gradients, and the Openbox name table are in [Theme](#theme-1). The wind
 | `animation` | enabled `yes`, duration `200`, curve `cubic-bezier(0.5, 0.2, 0.8, 0.5)` | Appear animation of the snap preview (starts at half size and zero opacity at the snapped edge midpoint, or corner for corner snaps). Allowed directly inside `<snapping>` or inside `<snapping><overlay>`. Accepts attributes `enabled`, `duration` (ms, capped at `10000`), and `curve`, plain text `<animation>no</animation>`, or child elements `<enabled>`, `<duration>`, and `<curve>` (CSS string or `x1`/`y1`/`x2`/`y2` attributes; `x1`/`x2` must be in `0..=1`). |
 | `topMaximize` | `yes` | Snapping to the top edge maximizes the window. `no` snaps it to the top half. |
 | `notifyClient` | `always` | `never`, `region`, `edge`, or `always`. **Not applied.** |
+
+```xml
+<snapping>
+  <overlay enabled="yes">
+    <placement>above</placement>
+    <!-- Set enabled="no" to disable the appear animation -->
+    <animation enabled="yes" duration="200" curve="cubic-bezier(0.5, 0.2, 0.8, 0.5)" />
+  </overlay>
+</snapping>
+```
 
 ### desktops
 

@@ -95,6 +95,8 @@ Gefach ist inspiriert von **Openbox** — schlank, schnell und über klares XML 
   ```
 - **Xwayland.** Gefach startet den Prozess `Xwayland` und ist dessen Fenstermanager. `<core><xwayland>yes|lazy|no</xwayland>` legt fest, wann er läuft (Vorgabe `yes`, gleichbedeutend mit `always`). `lazy` bindet den X-Socket und startet den Server beim ersten X-Client. Normale X-Fenster werden Views mit serverseitiger Dekoration. Tastaturfokus, Zwischenablage, Primary-Selection und Override-Redirect-Fenster (Menüs, Tooltips, Leisten) gehören zum restlichen Desktop.
 - **Ziehen.** `<core><disableFloatingRender>yes</disableFloatingRender>` (Vorgabe `no`) zeichnet vom Fenster, das mit der Maus verschoben wird, nur den Rahmen. Der Client-Puffer bleibt verborgen, bis die Taste losgelassen wird. Ein Fenster ohne serverseitige Dekoration bekommt eine hohle Kontur in der Rahmenfarbe. Eine Größenänderung zeichnet den Inhalt weiter.
+- **Einrast-Vorschau.** Wird standardmäßig über den Fenstern gezeichnet (`<placement>below</placement>` legt sie darunter). Sie blendet sich aus halber Zielgröße und Transparenz null an der Mitte der eingerasteten Kante (oder Ecke bei Eck-Snap) über `200` ms entlang `cubic-bezier(0.5, 0.2, 0.8, 0.5)` ein. Abschaltbar und anpassbar über `<snapping><animation>` oder `<snapping><overlay><animation>` (`enabled`, `duration`, `curve`). Eingerastete und maximierte Fenster bleiben auf den nutzbaren Bereich des Zielmonitors beschnitten, bis der Client seinen neuen Puffer überträgt.
+- **Adaptive Sync.** `<core><adaptiveSync value="yes" notify="yes"/>` (beide Vorgabe `no`) schaltet DRM `VRR_ENABLED` nur für einen Ausgang ein, den ein sichtbares, nicht eingerolltes Vollbildfenster bedeckt, und kann bei Statuswechsel eine D-Bus-Sitzungsmeldung senden.
 - **DRM/KMS-, Winit- und Headless-Backends**, serverseitige Fensterdekoration (SSD), Snapping und Fensterregeln, Openbox-kompatible Menüs, Benachrichtigungstool `gefnag` sowie `zwlr_output_manager_v1` / `zwlr_screencopy_manager_v1` / `zwlr_layer_shell_v1`.
 
 ## Gefach starten
@@ -223,6 +225,16 @@ Farben, Verläufe und die Openbox-Namentabelle stehen unter [Thema](#thema). Dor
 | `animation` | an `yes`, Dauer `200`, Kurve `cubic-bezier(0.5, 0.2, 0.8, 0.5)` | Einblend-Animation der Einrast-Vorschau (startet halb so groß und transparent an der Mitte der Kante oder an der Ecke). Erlaubt direkt in `<snapping>` oder in `<snapping><overlay>`. Akzeptiert Attribute `enabled`, `duration` (ms, max. `10000`) und `curve`, Text `<animation>no</animation>` oder Kindelemente `<enabled>`, `<duration>` und `<curve>` (CSS-String oder Attribute `x1`/`y1`/`x2`/`y2`; `x1`/`x2` in `0..=1`). |
 | `topMaximize` | `yes` | Einrasten an der Oberkante maximiert das Fenster. `no` rastet an der oberen Hälfte ein. |
 | `notifyClient` | `always` | `never`, `region`, `edge` oder `always`. **Nicht angewendet.** |
+
+```xml
+<snapping>
+  <overlay enabled="yes">
+    <placement>above</placement>
+    <!-- enabled="no" deaktiviert die Einblend-Animation -->
+    <animation enabled="yes" duration="200" curve="cubic-bezier(0.5, 0.2, 0.8, 0.5)" />
+  </overlay>
+</snapping>
+```
 
 ### desktops
 
