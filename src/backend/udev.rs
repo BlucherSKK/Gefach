@@ -974,6 +974,35 @@ fn sync_output_adaptive_sync(data: &mut UdevData, gpu_idx: usize, crtc_h: crtc::
     }
 }
 
+fn drain_drm_events(gpu: &mut GpuBackend) {
+    let mut pfd = libc::pollfd {
+        fd: gpu.card.as_fd().as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let ready = unsafe { libc::poll(&mut pfd, 1, 0) };
+    if ready <= 0 || (pfd.revents & libc::POLLIN) == 0 {
+        return;
+    }
+    match gpu.card.receive_events() {
+        Ok(events) => {
+            for ev in events {
+                if let DrmControlEvent::PageFlip(pf) = ev {
+                    if let Some(surf) = gpu.surfaces.get_mut(&pf.crtc) {
+                        surf.pending_vblank = false;
+                        surf.vblank_since = None;
+                        if let Some(new_front) = surf.pending_front.take() {
+                            let _old = surf.current_front.replace(new_front);
+                            drop(_old);
+                        }
+                    }
+                }
+            }
+        }
+        Err(err) => error!("DRM receive_events error on {}: {err:?}", gpu.path.display()),
+    }
+}
+
 fn render_output_surface(data: &mut UdevData, gpu_idx: usize, crtc_h: crtc::Handle) {
     if !data.active {
         return;
@@ -984,6 +1013,9 @@ fn render_output_surface(data: &mut UdevData, gpu_idx: usize, crtc_h: crtc::Hand
         let Some(gpu) = data.gpus.get_mut(gpu_idx) else {
             return;
         };
+        // Process completed page-flips before evaluating the timeout so a slow
+        // frame on another monitor cannot falsely reuse a live scanout buffer.
+        drain_drm_events(gpu);
         let Some(surf) = gpu.surfaces.get_mut(&crtc_h) else {
             return;
         };
@@ -1183,10 +1215,6 @@ fn render_output_surface(data: &mut UdevData, gpu_idx: usize, crtc_h: crtc::Hand
         .unwrap_or(16_666_667);
     let shown = crate::render::presented_surfaces(&items);
     crate::protocols::feedback::present_frame(&mut data.state, &shown, refresh_ns, &out_name);
-    if crate::protocols::drm_ext::export_pending(&data.state, &out_name) {
-        let (pixels, pw, ph) = gpu.renderer.read_pixels_xrgb(width, height, transform);
-        crate::protocols::drm_ext::finish_exports(&mut data.state, &out_name, Some(pixels), pw, ph);
-    }
 
     if let Err(err) = gpu.egl.swap_buffers(egl_surface) {
         warn!("DRM eglSwapBuffers failed for {}: {err:?}", out_name);
@@ -1250,6 +1278,15 @@ fn render_output_surface(data: &mut UdevData, gpu_idx: usize, crtc_h: crtc::Hand
                 });
                 surf.needs_modeset = false;
                 surf.next_frame_due = now + interval;
+                if crate::protocols::drm_ext::export_pending(&data.state, &out_name) {
+                    if let Some(front) = surf.current_front.as_ref() {
+                        crate::protocols::drm_ext::finish_exports_from_gbm(
+                            &mut data.state,
+                            &out_name,
+                            &front._bo,
+                        );
+                    }
+                }
             }
             Err(err) => {
                 warn!("set_crtc failed on {}: {err:?}", out_name);
@@ -1268,11 +1305,21 @@ fn render_output_surface(data: &mut UdevData, gpu_idx: usize, crtc_h: crtc::Hand
                 surf.pending_vblank = true;
                 surf.vblank_since = Some(now);
                 surf.next_frame_due = now + interval;
+                if crate::protocols::drm_ext::export_pending(&data.state, &out_name) {
+                    if let Some(front) = surf.pending_front.as_ref() {
+                        crate::protocols::drm_ext::finish_exports_from_gbm(
+                            &mut data.state,
+                            &out_name,
+                            &front._bo,
+                        );
+                    }
+                }
             }
             Err(err) => {
                 debug!("page_flip failed on {}: {err:?}", out_name);
                 drop(bo);
                 surf.next_frame_due = now + interval;
+                data.state.mark_output_dirty(out_idx);
             }
         }
     }
@@ -1812,26 +1859,7 @@ pub fn run_udev(
                 Generic::new(drm_poll_file, Interest::READ, PollMode::Level),
                 move |_, _, d: &mut UdevData| {
                     if let Some(gpu) = d.gpus.get_mut(gpu_idx) {
-                        match gpu.card.receive_events() {
-                            Ok(events) => {
-                                for ev in events {
-                                    if let DrmControlEvent::PageFlip(pf) = ev {
-                                        if let Some(surf) = gpu.surfaces.get_mut(&pf.crtc) {
-                                            surf.pending_vblank = false;
-                                            surf.vblank_since = None;
-                                            if let Some(new_front) = surf.pending_front.take() {
-                                                let _old = surf.current_front.replace(new_front);
-                                                drop(_old);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            Err(err) => error!(
-                                "DRM receive_events error on {}: {err:?}",
-                                gpu.path.display()
-                            ),
-                        }
+                        drain_drm_events(gpu);
                     }
                     Ok(PostAction::Continue)
                 },

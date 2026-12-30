@@ -19,7 +19,7 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -27,6 +27,7 @@ use drm::Device as DrmDevice;
 use drm::buffer::Buffer as DrmBuffer;
 use drm::control::{Device as ControlDevice, dumbbuffer::DumbBuffer, syncobj};
 use drm_fourcc::DrmFourcc;
+use gbm::BufferObject;
 use wayland_protocols::wp::color_management::v1::server::{
     wp_color_management_output_v1::{self, WpColorManagementOutputV1},
     wp_color_management_surface_feedback_v1::{self, WpColorManagementSurfaceFeedbackV1},
@@ -49,7 +50,9 @@ use wayland_protocols::wp::linux_drm_syncobj::v1::server::{
     wp_linux_drm_syncobj_timeline_v1::{self, WpLinuxDrmSyncobjTimelineV1},
 };
 use wayland_protocols_wlr::export_dmabuf::v1::server::{
-    zwlr_export_dmabuf_frame_v1::{self, CancelReason, ZwlrExportDmabufFrameV1},
+    zwlr_export_dmabuf_frame_v1::{
+        self, CancelReason, Flags as ExportFrameFlags, ZwlrExportDmabufFrameV1,
+    },
     zwlr_export_dmabuf_manager_v1::{self, ZwlrExportDmabufManagerV1},
 };
 use wayland_protocols_wlr::gamma_control::v1::server::{
@@ -208,6 +211,178 @@ pub fn signal_releases(state: &mut GefachState) {
     }
 }
 
+struct DumbGuard<'a> {
+    card: &'a DrmFd,
+    buf: Option<DumbBuffer>,
+}
+
+impl Drop for DumbGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(buf) = self.buf.take() {
+            let _ = self.card.destroy_dumb_buffer(buf);
+        }
+    }
+}
+
+pub struct ExportedDmabufPlane {
+    pub fd: OwnedFd,
+    pub size: u32,
+    pub offset: u32,
+    pub stride: u32,
+    pub plane_index: u32,
+}
+
+pub struct ExportedDmabuf {
+    pub width: u32,
+    pub height: u32,
+    pub format: u32,
+    pub modifier: u64,
+    pub transient: bool,
+    pub planes: Vec<ExportedDmabufPlane>,
+}
+
+fn dmabuf_fd_size(fd: BorrowedFd<'_>, fallback: u32) -> u32 {
+    unsafe {
+        let end = libc::lseek(fd.as_raw_fd(), 0, libc::SEEK_END);
+        if end > 0 {
+            let _ = libc::lseek(fd.as_raw_fd(), 0, libc::SEEK_SET);
+            u32::try_from(end).unwrap_or(fallback)
+        } else {
+            fallback
+        }
+    }
+}
+
+fn export_gbm_bo(bo: &BufferObject<()>) -> Option<ExportedDmabuf> {
+    let width = bo.width();
+    let height = bo.height();
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let format = bo.format() as u32;
+    let modifier = u64::from(bo.modifier());
+    let raw_planes = bo.plane_count();
+    let mut planes = Vec::new();
+    if raw_planes == 0 || raw_planes > 4 {
+        let stride = bo.stride();
+        if stride == 0 {
+            return None;
+        }
+        let fd = bo.fd().ok()?;
+        let size = dmabuf_fd_size(fd.as_fd(), stride.saturating_mul(height));
+        planes.push(ExportedDmabufPlane {
+            fd,
+            size,
+            offset: 0,
+            stride,
+            plane_index: 0,
+        });
+    } else {
+        for plane_idx in 0..raw_planes {
+            let fd = if raw_planes == 1 {
+                bo.fd_for_plane(0).or_else(|_| bo.fd()).ok()?
+            } else {
+                bo.fd_for_plane(plane_idx as i32).ok()?
+            };
+            let stride = {
+                let s = bo.stride_for_plane(plane_idx as i32);
+                if s == 0 && plane_idx == 0 {
+                    bo.stride()
+                } else {
+                    s
+                }
+            };
+            if stride == 0 {
+                return None;
+            }
+            let offset = bo.offset(plane_idx as i32);
+            let size = dmabuf_fd_size(fd.as_fd(), stride.saturating_mul(height));
+            planes.push(ExportedDmabufPlane {
+                fd,
+                size,
+                offset,
+                stride,
+                plane_index: plane_idx,
+            });
+        }
+    }
+    Some(ExportedDmabuf {
+        width,
+        height,
+        format,
+        modifier,
+        transient: true,
+        planes,
+    })
+}
+
+fn send_exported_dmabuf(frame: &ZwlrExportDmabufFrameV1, exported: &ExportedDmabuf) {
+    let flags = if exported.transient {
+        WEnum::Value(ExportFrameFlags::Transient)
+    } else {
+        WEnum::Unknown(0)
+    };
+    let _ = frame.send_event(zwlr_export_dmabuf_frame_v1::Event::Frame {
+        width: exported.width,
+        height: exported.height,
+        offset_x: 0,
+        offset_y: 0,
+        buffer_flags: 0,
+        flags,
+        format: exported.format,
+        mod_high: (exported.modifier >> 32) as u32,
+        mod_low: (exported.modifier & 0xffff_ffff) as u32,
+        num_objects: exported.planes.len() as u32,
+    });
+    for (idx, p) in exported.planes.iter().enumerate() {
+        frame.object(idx as u32, p.fd.as_fd(), p.size, p.offset, p.stride, p.plane_index);
+    }
+    let now =
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    frame.ready((now.as_secs() >> 32) as u32, now.as_secs() as u32, now.subsec_nanos());
+}
+
+pub fn finish_exports_with_dmabuf(
+    state: &mut GefachState,
+    output_name: &str,
+    exported: Option<&ExportedDmabuf>,
+) {
+    let mut keep = Vec::new();
+    let mut take = Vec::new();
+    for job in state.labwc.drm.exports.drain(..) {
+        if job.output_name == output_name {
+            take.push(job);
+        } else {
+            keep.push(job);
+        }
+    }
+    state.labwc.drm.exports = keep;
+    for job in take {
+        if !job.frame.is_alive() {
+            continue;
+        }
+        if let Some(exp) = exported {
+            send_exported_dmabuf(&job.frame, exp);
+        } else {
+            job.frame.cancel(CancelReason::Temporary);
+        }
+    }
+}
+
+pub fn finish_exports_from_gbm(
+    state: &mut GefachState,
+    output_name: &str,
+    bo: &BufferObject<()>,
+) -> bool {
+    if !export_pending(state, output_name) {
+        state.labwc.drm.exports.retain(|j| j.output_name != output_name || j.frame.is_alive());
+        return true;
+    }
+    let exported = export_gbm_bo(bo);
+    finish_exports_with_dmabuf(state, output_name, exported.as_ref());
+    exported.is_some()
+}
+
 pub fn finish_exports(
     state: &mut GefachState,
     output_name: &str,
@@ -244,12 +419,17 @@ fn send_dmabuf(
     height: u32,
 ) -> Option<()> {
     let card = state.labwc.drm.card.as_ref()?;
-    let mut dumb: DumbBuffer =
+    let dumb =
         card.create_dumb_buffer((width.max(1), height.max(1)), DrmFourcc::Xrgb8888, 32).ok()?;
-    let pitch = DrmBuffer::pitch(&dumb) as usize;
+    let mut guard = DumbGuard {
+        card,
+        buf: Some(dumb),
+    };
+    let dumb_ref = guard.buf.as_mut()?;
+    let pitch = DrmBuffer::pitch(dumb_ref) as usize;
     let row = (width as usize) * 4;
     {
-        let mut map = card.map_dumb_buffer(&mut dumb).ok()?;
+        let mut map = card.map_dumb_buffer(dumb_ref).ok()?;
         for y in 0..height as usize {
             let src = y * row;
             let dst = y * pitch;
@@ -258,8 +438,11 @@ fn send_dmabuf(
             }
         }
     }
-    let prime = card.buffer_to_prime_fd(DrmBuffer::handle(&dumb), 0x80002).ok()?;
-    let bytes = DrmBuffer::pitch(&dumb).saturating_mul(height);
+    let prime = card.buffer_to_prime_fd(DrmBuffer::handle(dumb_ref), 0x80002).ok()?;
+    let stride = DrmBuffer::pitch(dumb_ref);
+    let bytes = stride.saturating_mul(height);
+    // Immediately destroy the compositor's GEM handle; `prime` holds a dma-buf ref until closed.
+    drop(guard);
     // Zero is a valid flags value and is not one of the named entries.
     let _ = frame.send_event(zwlr_export_dmabuf_frame_v1::Event::Frame {
         width,
@@ -273,7 +456,7 @@ fn send_dmabuf(
         mod_low: 0,
         num_objects: 1,
     });
-    frame.object(0, prime.as_fd(), bytes, 0, DrmBuffer::pitch(&dumb), 0);
+    frame.object(0, prime.as_fd(), bytes, 0, stride, 0);
     let now =
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
     frame.ready((now.as_secs() >> 32) as u32, now.as_secs() as u32, now.subsec_nanos());
@@ -420,11 +603,11 @@ impl Dispatch<ZwlrExportDmabufManagerV1, ()> for GefachState {
             frame.cancel(CancelReason::Permanent);
             return;
         }
+        state.mark_output_named_dirty(&output_name);
         state.labwc.drm.exports.push(ExportJob {
             frame,
             output_name,
         });
-        state.mark_all_outputs_dirty();
     }
 }
 
@@ -437,6 +620,15 @@ impl Dispatch<ZwlrExportDmabufFrameV1, ()> for GefachState {
         _: &(),
         _: &DisplayHandle,
         _: &mut DataInit<'_, Self>,
+    ) {
+        state.labwc.drm.exports.retain(|j| j.frame != *resource);
+    }
+
+    fn destroyed(
+        state: &mut Self,
+        _client: wayland_server::backend::ClientId,
+        resource: &ZwlrExportDmabufFrameV1,
+        _: &(),
     ) {
         state.labwc.drm.exports.retain(|j| j.frame != *resource);
     }
@@ -939,5 +1131,292 @@ impl Dispatch<WpDrmLeaseV1, ()> for GefachState {
         _: &DisplayHandle,
         _: &mut DataInit<'_, Self>,
     ) {
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
+
+    use rustix::fs::{MemfdFlags, memfd_create};
+    use wayland_client::protocol::{wl_output, wl_registry};
+    use wayland_client::{Connection, Dispatch as ClientDispatch, QueueHandle};
+    use wayland_protocols_wlr::export_dmabuf::v1::client::{
+        zwlr_export_dmabuf_frame_v1::{
+            self as cli_frame, ZwlrExportDmabufFrameV1 as CliExportFrame,
+        },
+        zwlr_export_dmabuf_manager_v1::ZwlrExportDmabufManagerV1 as CliExportMgr,
+    };
+    use wayland_server::Display;
+
+    use crate::output::{OutputModeInfo, OutputState};
+    use crate::state::GefachClientState;
+    use crate::types::{Point, Subpixel, Transform};
+
+    #[test]
+    fn dmabuf_fd_size_reads_file_length_and_rewinds() {
+        let fd = memfd_create(c"gefach-dmabuf-size", MemfdFlags::CLOEXEC).unwrap();
+        let file = File::from(fd);
+        file.set_len(16384).unwrap();
+        assert_eq!(dmabuf_fd_size(file.as_fd(), 999), 16384);
+        let pos = unsafe { libc::lseek(file.as_raw_fd(), 0, libc::SEEK_CUR) };
+        assert_eq!(pos, 0);
+    }
+
+    #[derive(Default)]
+    struct ExportClient {
+        mgr: Option<CliExportMgr>,
+        outputs: Vec<wl_output::WlOutput>,
+        frames: Vec<(u32, u32, u32, u32, u32, WEnum<cli_frame::Flags>, u32)>,
+        objects: Vec<(u32, u32, u32, u32, u32)>,
+        ready_count: usize,
+        cancels: Vec<WEnum<cli_frame::CancelReason>>,
+    }
+
+    impl ClientDispatch<wl_registry::WlRegistry, ()> for ExportClient {
+        fn event(
+            state: &mut Self,
+            reg: &wl_registry::WlRegistry,
+            event: wl_registry::Event,
+            _: &(),
+            _: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            if let wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } = event
+            {
+                if interface == "zwlr_export_dmabuf_manager_v1" {
+                    state.mgr = Some(reg.bind(name, version.min(1), qh, ()));
+                } else if interface == "wl_output" {
+                    state.outputs.push(reg.bind(name, version.min(4), qh, ()));
+                }
+            }
+        }
+    }
+
+    impl ClientDispatch<CliExportMgr, ()> for ExportClient {
+        fn event(
+            _: &mut Self,
+            _: &CliExportMgr,
+            _: wayland_protocols_wlr::export_dmabuf::v1::client::zwlr_export_dmabuf_manager_v1::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl ClientDispatch<wl_output::WlOutput, ()> for ExportClient {
+        fn event(
+            _: &mut Self,
+            _: &wl_output::WlOutput,
+            _: wl_output::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    impl ClientDispatch<CliExportFrame, ()> for ExportClient {
+        fn event(
+            state: &mut Self,
+            _: &CliExportFrame,
+            event: cli_frame::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            match event {
+                cli_frame::Event::Frame {
+                    width,
+                    height,
+                    flags,
+                    format,
+                    mod_high,
+                    mod_low,
+                    num_objects,
+                    ..
+                } => state.frames.push((
+                    width,
+                    height,
+                    format,
+                    mod_high,
+                    mod_low,
+                    flags,
+                    num_objects,
+                )),
+                cli_frame::Event::Object {
+                    index,
+                    fd: _,
+                    size,
+                    offset,
+                    stride,
+                    plane_index,
+                } => state.objects.push((index, size, offset, stride, plane_index)),
+                cli_frame::Event::Ready {
+                    ..
+                } => state.ready_count += 1,
+                cli_frame::Event::Cancel {
+                    reason,
+                } => state.cancels.push(reason),
+                _ => {}
+            }
+        }
+    }
+
+    fn pump(
+        display: &mut Display<GefachState>,
+        state: &mut GefachState,
+        conn: &Connection,
+        queue: &mut wayland_client::EventQueue<ExportClient>,
+        cli: &mut ExportClient,
+    ) {
+        for _ in 0..4 {
+            let _ = conn.flush();
+            let _ = display.dispatch_clients(state);
+            let _ = display.flush_clients();
+            let _ = queue.dispatch_pending(cli);
+            if let Some(guard) = queue.prepare_read() {
+                let _ = guard.read();
+            }
+            let _ = queue.dispatch_pending(cli);
+        }
+    }
+
+    #[test]
+    fn export_dmabuf_capture_marks_only_target_output_dirty_and_emits_transient_planes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut display: Display<GefachState> = Display::new().unwrap();
+        let mut state = GefachState::new(
+            display.handle(),
+            "export-test".into(),
+            None,
+            Some(tmp.path().to_path_buf()),
+            false,
+        );
+        let mode = OutputModeInfo {
+            width: 800,
+            height: 600,
+            refresh_mhz: 60_000,
+            preferred: true,
+        };
+        for (name, x) in [("DP-2", 0), ("HDMI-A-1", 800)] {
+            state.outputs.push(OutputState::new(
+                &display.handle(),
+                name.into(),
+                name.into(),
+                (300, 200),
+                Subpixel::Unknown,
+                vec![mode],
+                mode,
+                Point::new(x, 0),
+                Transform::Normal,
+                1.0,
+                state.outputs.is_empty(),
+            ));
+        }
+        let (srv_sock, cli_sock) = UnixStream::pair().unwrap();
+        srv_sock.set_nonblocking(true).unwrap();
+        cli_sock.set_nonblocking(true).unwrap();
+        display.handle().insert_client(srv_sock, Arc::new(GefachClientState::default())).unwrap();
+
+        let conn = Connection::from_socket(cli_sock).unwrap();
+        let mut queue = conn.new_event_queue::<ExportClient>();
+        let qh = queue.handle();
+        let _reg = conn.display().get_registry(&qh, ());
+        let mut cli = ExportClient::default();
+        pump(&mut display, &mut state, &conn, &mut queue, &mut cli);
+
+        let mgr = cli.mgr.clone().expect("export dmabuf manager");
+        let dp2 = cli.outputs[0].clone();
+
+        state.clear_output_redraw(0);
+        state.clear_output_redraw(1);
+        let f1 = mgr.capture_output(0, &dp2, &qh, ());
+        pump(&mut display, &mut state, &conn, &mut queue, &mut cli);
+
+        assert!(state.output_needs_redraw(0));
+        assert!(!state.output_needs_redraw(1));
+        assert!(export_pending(&state, "DP-2"));
+        assert!(!export_pending(&state, "HDMI-A-1"));
+
+        let fd0 = memfd_create(c"p0", MemfdFlags::CLOEXEC).unwrap();
+        let fd1 = memfd_create(c"p1", MemfdFlags::CLOEXEC).unwrap();
+        File::from(fd0.try_clone().unwrap()).set_len(8192).unwrap();
+        File::from(fd1.try_clone().unwrap()).set_len(1024).unwrap();
+        let modifier = 0x0200_0000_0000_1861u64;
+        let exported = ExportedDmabuf {
+            width: 800,
+            height: 600,
+            format: DrmFourcc::Xrgb8888 as u32,
+            modifier,
+            transient: true,
+            planes: vec![
+                ExportedDmabufPlane {
+                    fd: fd0,
+                    size: 8192,
+                    offset: 0,
+                    stride: 3200,
+                    plane_index: 0,
+                },
+                ExportedDmabufPlane {
+                    fd: fd1,
+                    size: 1024,
+                    offset: 8192,
+                    stride: 256,
+                    plane_index: 1,
+                },
+            ],
+        };
+        finish_exports_with_dmabuf(&mut state, "DP-2", Some(&exported));
+        pump(&mut display, &mut state, &conn, &mut queue, &mut cli);
+
+        assert_eq!(
+            cli.frames,
+            vec![(
+                800,
+                600,
+                DrmFourcc::Xrgb8888 as u32,
+                (modifier >> 32) as u32,
+                (modifier & 0xffff_ffff) as u32,
+                WEnum::Value(cli_frame::Flags::Transient),
+                2,
+            )]
+        );
+        assert_eq!(cli.objects, vec![(0, 8192, 0, 3200, 0), (1, 1024, 8192, 256, 1)]);
+        assert_eq!(cli.ready_count, 1);
+        assert!(!export_pending(&state, "DP-2"));
+        f1.destroy();
+
+        // Cancel path emits CancelReason::Temporary.
+        let f2 = mgr.capture_output(0, &dp2, &qh, ());
+        pump(&mut display, &mut state, &conn, &mut queue, &mut cli);
+        finish_exports_with_dmabuf(&mut state, "DP-2", None);
+        pump(&mut display, &mut state, &conn, &mut queue, &mut cli);
+        assert_eq!(cli.cancels, vec![WEnum::Value(cli_frame::CancelReason::Temporary)]);
+        f2.destroy();
+
+        // Abrupt client disconnect removes pending export via Dispatch::destroyed.
+        let _f3 = mgr.capture_output(0, &dp2, &qh, ());
+        pump(&mut display, &mut state, &conn, &mut queue, &mut cli);
+        assert!(export_pending(&state, "DP-2"));
+        drop(_f3);
+        drop(mgr);
+        drop(dp2);
+        cli.mgr = None;
+        cli.outputs.clear();
+        drop(queue);
+        unsafe {
+            libc::shutdown(std::os::fd::AsFd::as_fd(&conn).as_raw_fd(), libc::SHUT_RDWR);
+        }
+        drop(conn);
+        let _ = display.dispatch_clients(&mut state);
+        assert!(!export_pending(&state, "DP-2"));
     }
 }
