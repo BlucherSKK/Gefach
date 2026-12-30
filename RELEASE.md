@@ -1,12 +1,20 @@
-# Gefach 1.0.7
+# Gefach 1.0.8
 
-1.0.7 removes `gcc-libs` from the Arch packages `gefach` and `gefach-bin`. The compositor is the same as 1.0.6. An `rc.xml` from 1.0.0 through 1.0.6 still loads.
+1.0.8 keeps snapped and maximized windows clipped inside the target monitor until the client commits its new buffer, draws the snap preview above windows by default, and adds a configurable appear animation to the snap preview. An `rc.xml` from 1.0.0 through 1.0.7 still loads. A compositor that is already running does not pick this up until it is replaced.
 
-## Arch packages
+## Snap maximize and clipping
 
-`gefach` and `gefach-bin` no longer depend on `gcc-libs`. That package ships no files of its own and pulls in `libstdc++`, `libgfortran`, `libobjc`, `libgomp`, and the sanitizer runtimes `libasan`, `libubsan`, `libtsan`, `libhwasan`, and `liblsan`. `gefach` and `gefnag` do not link those libraries.
+- Snapping a window to the top edge (`SnapEdge::Maximize`) now maximizes onto the monitor under the pointer rather than the monitor containing the window center.
+- Maximized, edge/region-snapped, and fullscreen windows clip their SSD frame, `outer_geometry`, hit-testing, and surface tree (including subsurfaces and CSD drop shadows) to their target bounds while the client renders the resized buffer, so an oversized buffer cannot spill onto neighboring monitors or panels.
+- `xdg_surface.set_window_geometry` is now double-buffered until `wl_surface.commit`, and shrinking a window marks both previous and current damage bounds dirty.
+- Unmaximizing by dragging a window without saved `natural_geometry` now sends an unmaximized configure and resets the drag anchor.
+- Stale Xwayland `ConfigureNotify` (`HostEvent::Geometry`) and `ConfigureRequest` (`HostEvent::ClientConfigure`) events no longer pull maximized, snapped, fullscreen, or dragged X11 windows back to earlier drag coordinates.
 
-The binaries do link `libgcc_s.so.1` from `libgcc`. An Arch system already has that library, because `base` depends on `gcc-libs` and `gcc-libs` depends on `libgcc`.
+## Snap preview overlay
+
+- `<snapping><overlay>` now draws above windows by default; `<placement>below</placement>` draws it underneath windows.
+- The snap preview animates in from half its target size and zero opacity, anchored at the midpoint of the snapped edge (or corner for corner snaps), growing to full size and restoring opacity over `200` ms along `cubic-bezier(0.5, 0.2, 0.8, 0.5)`.
+- `<animation>` inside `<snapping>` or `<snapping><overlay>` can disable the animation (`enabled="no"` or `<animation>no</animation>`), set `duration` in ms (capped at `10000`), and override `curve` (CSS `cubic-bezier(...)`, 4 numbers, or `<curve x1="..." y1="..." x2="..." y2="..."/>`).
 
 ## Install
 

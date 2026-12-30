@@ -519,6 +519,9 @@ pub fn run_winit(
         if data.state.boot_splash {
             data.state.mark_output_dirty(0);
         }
+        if data.state.snap_preview_animating_rect().is_some() {
+            data.state.mark_output_dirty(0);
+        }
 
         let _ = data.display.dispatch_clients(&mut data.state);
         data.state.after_dispatch();

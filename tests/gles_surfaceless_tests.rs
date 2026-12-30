@@ -336,6 +336,7 @@ fn shm_surface_remains_visible_after_150_idle_frames_on_other_workspace() {
         surface: server.clone(),
         pos: Point::new(0, 0),
         size: Size::new(64, 64),
+        clip: None,
     };
     let clear = Color32F::new(0.0, 0.0, 1.0, 1.0);
     gl.render(Transform::Normal, clear, &[item.clone()]);
@@ -444,6 +445,7 @@ fn all_eight_buffer_transforms_and_viewport_source_crop_pixel_exact() {
                 surface: server.clone(),
                 pos: Point::new(0, 0),
                 size: Size::new(64, 64),
+                clip: None,
             }],
         );
         let (frame, w, _) = gl.pixels(Transform::Normal);
@@ -791,6 +793,7 @@ fn opaque_fullscreen_shm_occludes_background_after_shm_buffer_taken() {
             surface: fg_s.clone(),
             pos: Point::new(0, 0),
             size: Size::new(64, 48),
+            clip: None,
         }],
     );
     assert!(SurfaceData::of(&fg_s).unwrap().inner.lock().unwrap().shm_released);

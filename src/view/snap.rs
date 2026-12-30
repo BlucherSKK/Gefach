@@ -14,10 +14,217 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 //! Edge snapping, region snapping, and magnetic edge resistance calculations.
 
+use std::time::{Duration, Instant};
+
 use crate::types::{Logical, Point, Rectangle, Size};
 
 use crate::config::rcxml::{RcXml, RegionConfig};
 use crate::view::ssd::SsdMetrics;
+
+pub const DEFAULT_SNAP_OVERLAY_ANIMATION_MS: u64 = 200;
+pub const MAX_SNAP_OVERLAY_ANIMATION_MS: u64 = 10_000;
+pub const DEFAULT_SNAP_OVERLAY_CURVE: CubicBezier = CubicBezier::new(0.5, 0.2, 0.8, 0.5);
+
+/// CSS `cubic-bezier(x1, y1, x2, y2)` easing curve.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CubicBezier {
+    pub x1: f64,
+    pub y1: f64,
+    pub x2: f64,
+    pub y2: f64,
+}
+
+impl Default for CubicBezier {
+    fn default() -> Self {
+        DEFAULT_SNAP_OVERLAY_CURVE
+    }
+}
+
+impl CubicBezier {
+    pub const fn new(x1: f64, y1: f64, x2: f64, y2: f64) -> Self {
+        Self {
+            x1,
+            y1,
+            x2,
+            y2,
+        }
+    }
+
+    /// Parse `cubic-bezier(x1, y1, x2, y2)` (case-insensitive) or bare `x1, y1, x2, y2`.
+    /// Requires 4 finite floats with `x1` and `x2` inside `[0.0, 1.0]`.
+    pub fn parse(raw: &str) -> Option<Self> {
+        let s = raw.trim();
+        let inner = if let Some((prefix, rest)) = s.split_once('(') {
+            if !prefix.trim().eq_ignore_ascii_case("cubic-bezier") {
+                return None;
+            }
+            rest.strip_suffix(')')?
+        } else {
+            s
+        };
+        let parts: Vec<&str> = inner
+            .split(|c: char| c == ',' || c.is_ascii_whitespace())
+            .filter(|p| !p.is_empty())
+            .collect();
+        if parts.len() != 4 {
+            return None;
+        }
+        let x1: f64 = parts[0].parse().ok()?;
+        let y1: f64 = parts[1].parse().ok()?;
+        let x2: f64 = parts[2].parse().ok()?;
+        let y2: f64 = parts[3].parse().ok()?;
+        if !x1.is_finite() || !y1.is_finite() || !x2.is_finite() || !y2.is_finite() {
+            return None;
+        }
+        if !(0.0..=1.0).contains(&x1) || !(0.0..=1.0).contains(&x2) {
+            return None;
+        }
+        Some(Self::new(x1, y1, x2, y2))
+    }
+
+    fn sample_x(self, u: f64) -> f64 {
+        let inv = 1.0 - u;
+        3.0 * inv * inv * u * self.x1 + 3.0 * inv * u * u * self.x2 + u * u * u
+    }
+
+    fn sample_x_deriv(self, u: f64) -> f64 {
+        let inv = 1.0 - u;
+        3.0 * inv * inv * self.x1
+            + 6.0 * inv * u * (self.x2 - self.x1)
+            + 3.0 * u * u * (1.0 - self.x2)
+    }
+
+    fn sample_y(self, u: f64) -> f64 {
+        let inv = 1.0 - u;
+        3.0 * inv * inv * u * self.y1 + 3.0 * inv * u * u * self.y2 + u * u * u
+    }
+
+    /// Evaluate the easing curve at normalized time `t`.
+    pub fn eval(self, t: f64) -> f64 {
+        if t <= 0.0 {
+            return 0.0;
+        }
+        if t >= 1.0 {
+            return 1.0;
+        }
+        let mut u = t;
+        for _ in 0..8 {
+            let err = self.sample_x(u) - t;
+            if err.abs() < 1e-7 {
+                return self.sample_y(u);
+            }
+            let d = self.sample_x_deriv(u);
+            if d.abs() < 1e-7 {
+                break;
+            }
+            let next = u - err / d;
+            if !(0.0..=1.0).contains(&next) {
+                break;
+            }
+            u = next;
+        }
+        let mut lo = 0.0;
+        let mut hi = 1.0;
+        u = t;
+        for _ in 0..24 {
+            let x = self.sample_x(u);
+            if (x - t).abs() < 1e-7 {
+                break;
+            }
+            if x < t {
+                lo = u;
+            } else {
+                hi = u;
+            }
+            u = 0.5 * (lo + hi);
+        }
+        self.sample_y(u)
+    }
+}
+
+/// Place a rectangle of `size` anchored to the midpoint of `edge` (or its corner) inside `target`.
+pub fn anchored_snap_rect(
+    edge: SnapEdge,
+    target: Rectangle<i32, Logical>,
+    size: Size<i32, Logical>,
+) -> Rectangle<i32, Logical> {
+    let tx = target.loc.x;
+    let ty = target.loc.y;
+    let tw = target.size.w;
+    let th = target.size.h;
+    let w = size.w;
+    let h = size.h;
+    let (x, y) = match edge {
+        SnapEdge::Left => (tx, ty + (th - h) / 2),
+        SnapEdge::Right => (tx + tw - w, ty + (th - h) / 2),
+        SnapEdge::Top | SnapEdge::Maximize => (tx + (tw - w) / 2, ty),
+        SnapEdge::Bottom => (tx + (tw - w) / 2, ty + th - h),
+        SnapEdge::TopLeft => (tx, ty),
+        SnapEdge::TopRight => (tx + tw - w, ty),
+        SnapEdge::BottomLeft => (tx, ty + th - h),
+        SnapEdge::BottomRight => (tx + tw - w, ty + th - h),
+    };
+    Rectangle::new(Point::from((x, y)), size)
+}
+
+/// Active snap preview overlay together with its appear-animation state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SnapPreview {
+    pub edge: SnapEdge,
+    pub target: Rectangle<i32, Logical>,
+    pub started_at: Instant,
+    pub animation_done: bool,
+}
+
+impl SnapPreview {
+    pub fn start(
+        edge: SnapEdge,
+        target: Rectangle<i32, Logical>,
+        now: Instant,
+        rc: &RcXml,
+    ) -> Self {
+        let animation_done =
+            !rc.snap_overlay_animation_enabled || rc.snap_overlay_animation_duration_ms == 0;
+        Self {
+            edge,
+            target,
+            started_at: now,
+            animation_done,
+        }
+    }
+
+    pub fn settled(edge: SnapEdge, target: Rectangle<i32, Logical>) -> Self {
+        Self {
+            edge,
+            target,
+            started_at: Instant::now(),
+            animation_done: true,
+        }
+    }
+
+    /// Return `(rect, opacity_scale, still_animating)` at `now`.
+    pub fn frame_at(&self, now: Instant, rc: &RcXml) -> (Rectangle<i32, Logical>, f32, bool) {
+        if self.animation_done
+            || !rc.snap_overlay_animation_enabled
+            || rc.snap_overlay_animation_duration_ms == 0
+        {
+            return (self.target, 1.0, false);
+        }
+        let elapsed = now.saturating_duration_since(self.started_at);
+        let dur = Duration::from_millis(rc.snap_overlay_animation_duration_ms);
+        if elapsed >= dur {
+            return (self.target, 1.0, false);
+        }
+        let t = (elapsed.as_secs_f64() / dur.as_secs_f64()).clamp(0.0, 1.0);
+        let p = rc.snap_overlay_animation_curve.eval(t);
+        let scale = (0.5 + 0.5 * p).max(0.01);
+        let w = ((self.target.size.w as f64) * scale).round().max(1.0) as i32;
+        let h = ((self.target.size.h as f64) * scale).round().max(1.0) as i32;
+        let rect = anchored_snap_rect(self.edge, self.target, Size::from((w, h)));
+        let alpha = (p as f32).clamp(0.0, 1.0);
+        (rect, alpha, true)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SnapEdge {
@@ -493,5 +700,106 @@ mod tests {
             apply_screen_edge_resistance(prop(300, 479), usable, 20),
             Point::from((300, 479))
         );
+    }
+
+    #[test]
+    fn cubic_bezier_parse_and_eval() {
+        assert_eq!(
+            CubicBezier::parse("cubic-bezier(0.5, 0.2, 0.8, 0.5)"),
+            Some(DEFAULT_SNAP_OVERLAY_CURVE)
+        );
+        assert_eq!(
+            CubicBezier::parse("  CUBIC-BEZIER( 0.5 , 0.2 , 0.8 , 0.5 ) "),
+            Some(DEFAULT_SNAP_OVERLAY_CURVE)
+        );
+        assert_eq!(CubicBezier::parse("0.5, 0.2, 0.8, 0.5"), Some(DEFAULT_SNAP_OVERLAY_CURVE));
+        assert_eq!(CubicBezier::parse("0.5 0.2 0.8 0.5"), Some(DEFAULT_SNAP_OVERLAY_CURVE));
+        assert_eq!(
+            CubicBezier::parse("cubic-bezier(0.2, -0.3, 0.8, 1.4)"),
+            Some(CubicBezier::new(0.2, -0.3, 0.8, 1.4))
+        );
+
+        for bad in [
+            "",
+            "ease(0.5, 0.2, 0.8, 0.5)",
+            "cubic-bezier(0.5, 0.2, 0.8)",
+            "cubic-bezier(0.5, 0.2, 0.8, 0.5, 1.0)",
+            "cubic-bezier(-0.1, 0.2, 0.8, 0.5)",
+            "cubic-bezier(0.5, 0.2, 1.1, 0.5)",
+            "cubic-bezier(NaN, 0.2, 0.8, 0.5)",
+            "cubic-bezier(0.5, inf, 0.8, 0.5)",
+        ] {
+            assert_eq!(CubicBezier::parse(bad), None, "{bad:?}");
+        }
+
+        // Default curve at u = 0.5: x(0.5) = 0.6125, y(0.5) = 0.3875.
+        let c = DEFAULT_SNAP_OVERLAY_CURVE;
+        assert_eq!(c.eval(0.0), 0.0);
+        assert_eq!(c.eval(-0.5), 0.0);
+        assert_eq!(c.eval(1.0), 1.0);
+        assert_eq!(c.eval(1.5), 1.0);
+        assert!((c.eval(0.6125) - 0.3875).abs() < 1e-5);
+
+        let linear = CubicBezier::new(0.0, 0.0, 1.0, 1.0);
+        for t in [0.1, 0.25, 0.5, 0.75, 0.9] {
+            assert!((linear.eval(t) - t).abs() < 1e-5, "linear({t})");
+        }
+    }
+
+    #[test]
+    fn snap_preview_animation_anchors_size_and_opacity() {
+        let rc = RcXml::default();
+        let target = rect(100, 50, 400, 200);
+        let start = Instant::now();
+
+        let expected_t0 = [
+            (SnapEdge::Left, rect(100, 100, 200, 100)),
+            (SnapEdge::Right, rect(300, 100, 200, 100)),
+            (SnapEdge::Top, rect(200, 50, 200, 100)),
+            (SnapEdge::Maximize, rect(200, 50, 200, 100)),
+            (SnapEdge::Bottom, rect(200, 150, 200, 100)),
+            (SnapEdge::TopLeft, rect(100, 50, 200, 100)),
+            (SnapEdge::TopRight, rect(300, 50, 200, 100)),
+            (SnapEdge::BottomLeft, rect(100, 150, 200, 100)),
+            (SnapEdge::BottomRight, rect(300, 150, 200, 100)),
+        ];
+        for (edge, expected) in expected_t0 {
+            let preview = SnapPreview::start(edge, target, start, &rc);
+            let (r, alpha, animating) = preview.frame_at(start, &rc);
+            assert_eq!(r, expected, "{edge:?} at t=0");
+            assert_eq!(alpha, 0.0, "{edge:?} alpha at t=0");
+            assert!(animating, "{edge:?} animating at t=0");
+        }
+
+        // At t = 0.6125 on default (200ms) curve: p = 0.3875, scale = 0.69375 -> ~277.5x138.75.
+        let preview = SnapPreview::start(SnapEdge::Maximize, target, start, &rc);
+        let mid = start + Duration::from_secs_f64(0.2 * 0.6125);
+        let (mid_rect, mid_alpha, mid_anim) = preview.frame_at(mid, &rc);
+        assert_eq!(mid_rect.loc.y, target.loc.y);
+        assert_eq!(mid_rect.loc.x, target.loc.x + (target.size.w - mid_rect.size.w) / 2);
+        assert!((mid_rect.size.w - 278).abs() <= 1);
+        assert_eq!(mid_rect.size.h, 139);
+        assert!((mid_alpha - 0.3875).abs() < 1e-3);
+        assert!(mid_anim);
+
+        // At elapsed >= duration: full target, alpha 1.0, no longer animating.
+        let (done_rect, done_alpha, done_anim) =
+            preview.frame_at(start + Duration::from_millis(200), &rc);
+        assert_eq!(done_rect, target);
+        assert_eq!(done_alpha, 1.0);
+        assert!(!done_anim);
+
+        // Disabled animation or zero duration settles immediately.
+        let mut disabled = RcXml::default();
+        disabled.snap_overlay_animation_enabled = false;
+        let p_dis = SnapPreview::start(SnapEdge::Left, target, start, &disabled);
+        assert!(p_dis.animation_done);
+        assert_eq!(p_dis.frame_at(start, &disabled), (target, 1.0, false));
+
+        let mut zero_dur = RcXml::default();
+        zero_dur.snap_overlay_animation_duration_ms = 0;
+        let p_zero = SnapPreview::start(SnapEdge::Left, target, start, &zero_dur);
+        assert!(p_zero.animation_done);
+        assert_eq!(p_zero.frame_at(start, &zero_dur), (target, 1.0, false));
     }
 }

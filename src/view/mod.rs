@@ -76,6 +76,13 @@ pub struct View {
     pub ssd_enabled: bool,
     pub natural_geometry: Option<Rectangle<i32, Logical>>,
     pub tiled: Option<SnapEdge>,
+    /// Outer frame bounds imposed by maximize, tile, region snap, or fullscreen.
+    /// Until the client commits a buffer matching this size, rendering and SSD
+    /// stay clipped inside these bounds so the window cannot spill off-screen.
+    pub constrained_outer: Option<Rectangle<i32, Logical>>,
+    /// Bounding box dirtied on the previous surface commit, so shrinking a view
+    /// also clears any overhanging pixels left on neighboring outputs.
+    pub last_damage_bounds: Option<Rectangle<i32, Logical>>,
     pub hovered_button: Option<TitlebarButton>,
     pub skip_taskbar: bool,
     pub fixed_position: bool,
@@ -112,6 +119,8 @@ impl View {
             ssd_enabled,
             natural_geometry: None,
             tiled: None,
+            constrained_outer: None,
+            last_damage_bounds: None,
             hovered_button: None,
             skip_taskbar: false,
             fixed_position: false,
@@ -184,12 +193,72 @@ impl View {
         SsdMetrics::compute(effective_ssd, show_titlebar, theme, rc)
     }
 
+    /// Client-content size clamped to [`Self::constrained_outer`] when present.
+    pub fn display_client_size(&self, theme: &Theme, rc: &RcXml) -> Size<i32, Logical> {
+        let size = self.client_geometry().size;
+        let Some(bounds) = self.constrained_outer else {
+            return size;
+        };
+        let max_client =
+            crate::view::snap::outer_to_client_rect(bounds, self.ssd_metrics(theme, rc)).size;
+        Size::from((size.w.min(max_client.w.max(1)), size.h.min(max_client.h.max(1))))
+    }
+
+    /// Client-content geometry clamped to [`Self::constrained_outer`] when present.
+    pub fn display_client_geometry(&self, theme: &Theme, rc: &RcXml) -> Rectangle<i32, Logical> {
+        Rectangle::new(self.location, self.display_client_size(theme, rc))
+    }
+
     pub fn outer_geometry(&self, theme: &Theme, rc: &RcXml) -> Rectangle<i32, Logical> {
-        let mut client = self.client_geometry();
+        let mut client = self.display_client_geometry(theme, rc);
         if self.shaded {
             client.size.h = 0;
         }
         self.ssd_metrics(theme, rc).outer_rect(client)
+    }
+
+    /// Bounding box covering both the SSD outer frame and the committed client surface
+    /// (including CSD shadow margins). When constrained, the surface rect is intersected
+    /// with `constrained_outer` so unrelated monitors are not dirtied.
+    pub fn damage_bounds(&self, theme: &Theme, rc: &RcXml) -> Rectangle<i32, Logical> {
+        let outer = self.outer_geometry(theme, rc);
+        if self.shaded {
+            return outer;
+        }
+        let surf_size = self
+            .toplevel
+            .try_wl_surface()
+            .map(|s| crate::wayland::compositor::SurfaceData::logical_size(&s))
+            .unwrap_or_default();
+        if surf_size.w <= 0 || surf_size.h <= 0 {
+            return outer;
+        }
+        let win_geo = self.toplevel.geometry();
+        let surf_rect = Rectangle::new(
+            Point::new(self.location.x - win_geo.loc.x, self.location.y - win_geo.loc.y),
+            surf_size,
+        );
+        let surf_visible = if let Some(bounds) = self.constrained_outer {
+            match surf_rect.intersection(bounds) {
+                Some(inter) => inter,
+                None => return outer,
+            }
+        } else {
+            surf_rect
+        };
+        let min_x = outer.loc.x.min(surf_visible.loc.x);
+        let min_y = outer.loc.y.min(surf_visible.loc.y);
+        let max_x = outer
+            .loc
+            .x
+            .saturating_add(outer.size.w)
+            .max(surf_visible.loc.x.saturating_add(surf_visible.size.w));
+        let max_y = outer
+            .loc
+            .y
+            .saturating_add(outer.size.h)
+            .max(surf_visible.loc.y.saturating_add(surf_visible.size.h));
+        Rectangle::new(Point::new(min_x, min_y), Size::new(max_x - min_x, max_y - min_y))
     }
 
     pub fn mark_ssd_dirty(&mut self) {
@@ -209,7 +278,7 @@ impl View {
             self.last_ssd_key = None;
             return None;
         }
-        let client_size = self.client_geometry().size;
+        let client_size = self.display_client_size(theme, rc);
         let key = SsdCacheKey {
             width: client_size.w,
             title_serial: self.toplevel.title_serial(),

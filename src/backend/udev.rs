@@ -1875,6 +1875,9 @@ pub fn run_udev(
         if data.state.boot_splash {
             data.state.mark_all_outputs_dirty();
         }
+        if let Some(rect) = data.state.snap_preview_animating_rect() {
+            data.state.mark_rect_dirty(rect);
+        }
 
         let _ = data.display.flush_clients();
 

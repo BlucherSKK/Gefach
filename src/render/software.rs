@@ -18,7 +18,7 @@ use wayland_server::Resource;
 use wayland_server::protocol::wl_shm::Format as ShmFormat;
 
 use crate::render::RenderItem;
-use crate::types::{Color32F, Fourcc};
+use crate::types::{Color32F, Fourcc, Logical, Point, Rectangle};
 use crate::wayland::compositor::SurfaceData;
 use crate::wayland::shm::{BufferData, with_shm_buffer_contents};
 
@@ -82,12 +82,14 @@ impl SoftwareRenderer {
                         swizzle_rb,
                         force_opaque,
                         1.0,
+                        None,
                     );
                 }
                 RenderItem::Surface {
                     surface,
                     pos,
                     size,
+                    clip,
                 } => {
                     let Some(sd) = SurfaceData::of(surface) else {
                         continue;
@@ -120,6 +122,7 @@ impl SoftwareRenderer {
                                     swizzle_rb,
                                     opaque,
                                     alpha,
+                                    *clip,
                                 );
                             });
                         }
@@ -129,13 +132,18 @@ impl SoftwareRenderer {
                             b,
                             a,
                         }) => {
+                            let target = Rectangle::new(Point::new(pos.x, pos.y), *size);
+                            let Some(draw) = clip.map_or(Some(target), |c| target.intersection(c))
+                            else {
+                                continue;
+                            };
                             let inv = 1.0 / (u32::MAX as f32);
                             let af = *a as f32 * inv * alpha.clamp(0.0, 1.0);
                             self.blend_solid(
-                                pos.x,
-                                pos.y,
-                                size.w,
-                                size.h,
+                                draw.loc.x,
+                                draw.loc.y,
+                                draw.size.w,
+                                draw.size.h,
                                 Color32F::new(
                                     *r as f32 * inv * af,
                                     *g as f32 * inv * af,
@@ -199,11 +207,18 @@ impl SoftwareRenderer {
         swizzle_rb: bool,
         force_opaque: bool,
         alpha: f32,
+        clip: Option<Rectangle<i32, Logical>>,
     ) {
-        let x0 = dx.max(0);
-        let y0 = dy.max(0);
-        let x1 = (dx + sw).min(self.width);
-        let y1 = (dy + sh).min(self.height);
+        let mut x0 = dx.max(0);
+        let mut y0 = dy.max(0);
+        let mut x1 = (dx + sw).min(self.width);
+        let mut y1 = (dy + sh).min(self.height);
+        if let Some(c) = clip {
+            x0 = x0.max(c.loc.x);
+            y0 = y0.max(c.loc.y);
+            x1 = x1.min(c.loc.x.saturating_add(c.size.w));
+            y1 = y1.min(c.loc.y.saturating_add(c.size.h));
+        }
         if x1 <= x0 || y1 <= y0 {
             return;
         }

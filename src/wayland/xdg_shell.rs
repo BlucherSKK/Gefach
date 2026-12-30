@@ -267,6 +267,7 @@ impl RectEdges for Rectangle<i32, Logical> {
 pub struct XdgSurfaceData {
     pub wl_surface: Option<WlSurface>,
     pub geometry: Option<Rectangle<i32, Logical>>,
+    pub pending_geometry: Option<Rectangle<i32, Logical>>,
     pub xdg_surface: Option<Weak<XdgSurface>>,
 }
 
@@ -289,6 +290,7 @@ pub struct ToplevelInner {
     pub resizing: bool,
     pub decoration_mode: Option<XdgDecoMode>,
     pub geometry: Option<Rectangle<i32, Logical>>,
+    pub pending_geometry: Option<Rectangle<i32, Logical>>,
     pub parent: Option<WlSurface>,
 }
 
@@ -355,6 +357,19 @@ impl ToplevelHandle {
 
     pub fn mark_pending_size_applied(&self) {
         self.inner.lock().unwrap().pending_size_unapplied = false;
+    }
+
+    /// Apply any double-buffered `xdg_surface.set_window_geometry` on `wl_surface.commit`.
+    pub fn commit_pending_geometry(&self) -> bool {
+        let mut st = self.inner.lock().unwrap();
+        let Some(rect) = st.pending_geometry.take() else {
+            return false;
+        };
+        st.geometry = Some(rect);
+        // The client picked a size. It may not be the one we configured
+        // (mpv keeps the video aspect), so a following center can correct.
+        st.pending_size_unapplied = false;
+        true
     }
 
     pub fn set_activated(&self, activated: bool) {
@@ -444,6 +459,15 @@ pub struct PopupHandle {
 impl PopupHandle {
     pub fn window_geometry(&self) -> Option<Rectangle<i32, Logical>> {
         self.xdg_surface.data::<Arc<Mutex<XdgSurfaceData>>>()?.lock().unwrap().geometry
+    }
+
+    pub fn commit_pending_geometry(&self) {
+        if let Some(data) = self.xdg_surface.data::<Arc<Mutex<XdgSurfaceData>>>() {
+            let mut st = data.lock().unwrap();
+            if let Some(rect) = st.pending_geometry.take() {
+                st.geometry = Some(rect);
+            }
+        }
     }
 
     pub fn send_configure(&self) {
@@ -543,6 +567,7 @@ impl Dispatch<XdgWmBase, ()> for GefachState {
                 let sd = Arc::new(Mutex::new(XdgSurfaceData {
                     wl_surface: Some(surface),
                     geometry: None,
+                    pending_geometry: None,
                     xdg_surface: None,
                 }));
                 let xs = data_init.init(id, sd.clone());
@@ -665,7 +690,10 @@ impl Dispatch<XdgSurface, Arc<Mutex<XdgSurfaceData>>> for GefachState {
             xdg_surface::Request::GetToplevel {
                 id,
             } => {
-                let wl = data.lock().unwrap().wl_surface.clone();
+                let (wl, geometry, pending_geometry) = {
+                    let guard = data.lock().unwrap();
+                    (guard.wl_surface.clone(), guard.geometry, guard.pending_geometry)
+                };
                 if let Some(ref s) = wl {
                     if let Some(sd) = SurfaceData::of(s) {
                         sd.inner.lock().unwrap().role = SurfaceRole::XdgToplevel;
@@ -688,7 +716,8 @@ impl Dispatch<XdgSurface, Arc<Mutex<XdgSurfaceData>>> for GefachState {
                         activated: false,
                         resizing: false,
                         decoration_mode: Some(protocol_deco_mode(state.rc.decoration)),
-                        geometry: data.lock().unwrap().geometry,
+                        geometry,
+                        pending_geometry,
                         parent: None,
                     })),
                 };
@@ -732,17 +761,16 @@ impl Dispatch<XdgSurface, Arc<Mutex<XdgSurfaceData>>> for GefachState {
                 height,
             } => {
                 let rect = Rectangle::new(Point::new(x, y), Size::new(width.max(0), height.max(0)));
-                data.lock().unwrap().geometry = Some(rect);
-                let view_id = data.lock().unwrap().wl_surface.as_ref().and_then(|wl| {
-                    let idx = state.view_index_by_surface(wl)?;
-                    state.views[idx].toplevel.inner.lock().unwrap().geometry = Some(rect);
-                    // The client picked a size. It may not be the one we configured
-                    // (mpv keeps the video aspect), so a following center can correct.
-                    state.views[idx].toplevel.mark_pending_size_applied();
-                    Some(state.views[idx].id)
-                });
-                if let Some(id) = view_id {
-                    state.note_view_size_changed(id);
+                let wl = {
+                    let mut guard = data.lock().unwrap();
+                    guard.pending_geometry = Some(rect);
+                    guard.wl_surface.clone()
+                };
+                if let Some(wl) = wl {
+                    if let Some(idx) = state.view_index_by_surface(&wl) {
+                        state.views[idx].toplevel.inner.lock().unwrap().pending_geometry =
+                            Some(rect);
+                    }
                 }
             }
             xdg_surface::Request::AckConfigure {

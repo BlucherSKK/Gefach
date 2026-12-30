@@ -19,6 +19,8 @@ pub mod gles;
 pub mod software;
 mod splash;
 
+use std::time::Instant;
+
 use wayland_protocols_wlr::layer_shell::v1::server::zwlr_layer_shell_v1::Layer;
 use wayland_server::Resource;
 use wayland_server::protocol::wl_shm::Format as ShmFormat;
@@ -46,6 +48,7 @@ pub enum RenderItem {
         surface: WlSurface,
         pos: Point<i32, Logical>,
         size: Size<i32, Logical>,
+        clip: Option<Rectangle<i32, Logical>>,
     },
 }
 
@@ -137,7 +140,7 @@ pub(crate) fn push_surface_tree(
     surface: &WlSurface,
     origin: Point<i32, Logical>,
 ) {
-    push_surface_tree_culled(items, surface, origin, None);
+    push_surface_tree_culled(items, surface, origin, None, None);
 }
 
 fn push_surface_tree_culled(
@@ -145,6 +148,7 @@ fn push_surface_tree_culled(
     surface: &WlSurface,
     origin: Point<i32, Logical>,
     viewport: Option<Rectangle<i32, Logical>>,
+    clip: Option<Rectangle<i32, Logical>>,
 ) {
     let Some(sd) = SurfaceData::of(surface) else {
         return;
@@ -168,12 +172,15 @@ fn push_surface_tree_culled(
         }
     };
     if size.w > 0 && size.h > 0 {
-        let visible = viewport.is_none_or(|vp| intersects(Rectangle::new(origin, size), vp));
+        let rect = Rectangle::new(origin, size);
+        let visible = viewport.is_none_or(|vp| intersects(rect, vp))
+            && clip.is_none_or(|c| intersects(rect, c));
         if visible {
             items.push(RenderItem::Surface {
                 surface: surface.clone(),
                 pos: origin,
                 size,
+                clip,
             });
         }
     }
@@ -183,6 +190,7 @@ fn push_surface_tree_culled(
             &sub,
             Point::new(origin.x + offset.x, origin.y + offset.y),
             viewport,
+            clip,
         );
     }
 }
@@ -292,6 +300,7 @@ pub fn collect_output_render_items(
                 lock_surface.wl_surface(),
                 Point::new(0, 0),
                 Some(viewport),
+                None,
             );
         }
         push_boot_splash(&mut items, state, viewport, out_geo.size);
@@ -335,7 +344,7 @@ pub fn collect_output_render_items(
     let push_layers = |items: &mut Vec<RenderItem>, target: Layer| {
         let layers = state.outputs[out_idx].layer_map.layers_on(target);
         for (ls, geo) in layers {
-            push_surface_tree_culled(items, &ls.wl_surface(), geo.loc, Some(viewport));
+            push_surface_tree_culled(items, &ls.wl_surface(), geo.loc, Some(viewport), None);
         }
     };
 
@@ -347,7 +356,14 @@ pub fn collect_output_render_items(
 
     // 3. Snap preview overlay (below windows if configured)
     if !state.rc.snap_overlay_on_top {
-        push_snap_preview(&mut items, state, out_loc, viewport);
+        push_snap_preview(
+            &mut items,
+            &mut state.snap_preview,
+            &state.rc,
+            &state.theme,
+            out_loc,
+            viewport,
+        );
     }
 
     // 4. Views (back-to-front: Bottom -> Normal -> Top) using split borrows (zero config clones!)
@@ -391,7 +407,19 @@ pub fn collect_output_render_items(
                 let view_loc = view.location;
                 let shaded = view.shaded;
                 let metrics = view.ssd_metrics(theme, rc);
-                let client_size = view.client_geometry().size;
+                let mut client_clip_local: Option<Rectangle<i32, Logical>> = None;
+                if let Some(bounds) = view.constrained_outer {
+                    let bounds_local = Rectangle::new(to_local(bounds.loc), bounds.size);
+                    if bounds_local.intersection(viewport).is_none() {
+                        continue;
+                    }
+                    let client_clip_global =
+                        crate::view::snap::outer_to_client_rect(bounds, metrics);
+                    client_clip_local =
+                        Rectangle::new(to_local(client_clip_global.loc), client_clip_global.size)
+                            .intersection(viewport);
+                }
+                let client_size = view.display_client_size(theme, rc);
                 let hide_content =
                     hides_dragged_content(hide_floating, moving_id, drag_id, view.id);
                 let mut drew_frame = false;
@@ -475,7 +503,25 @@ pub fn collect_output_render_items(
                             view_loc.x - win_geo.loc.x,
                             view_loc.y - win_geo.loc.y,
                         ));
-                        push_surface_tree_culled(&mut items, &surface, origin, Some(viewport));
+                        if view.constrained_outer.is_some() {
+                            if let Some(clip_rect) = client_clip_local {
+                                push_surface_tree_culled(
+                                    &mut items,
+                                    &surface,
+                                    origin,
+                                    Some(viewport),
+                                    Some(clip_rect),
+                                );
+                            }
+                        } else {
+                            push_surface_tree_culled(
+                                &mut items,
+                                &surface,
+                                origin,
+                                Some(viewport),
+                                None,
+                            );
+                        }
                     }
                 }
             }
@@ -493,6 +539,7 @@ pub fn collect_output_render_items(
                 &popup.wl_surface,
                 to_local(surf_origin),
                 Some(viewport),
+                None,
             );
         }
     }
@@ -505,7 +552,14 @@ pub fn collect_output_render_items(
 
     // 7. Snap preview overlay (above windows if configured)
     if state.rc.snap_overlay_on_top {
-        push_snap_preview(&mut items, state, out_loc, viewport);
+        push_snap_preview(
+            &mut items,
+            &mut state.snap_preview,
+            &state.rc,
+            &state.theme,
+            out_loc,
+            viewport,
+        );
     }
 
     // 8. Overlay layer-shell surfaces
@@ -559,7 +613,7 @@ pub fn collect_output_render_items(
             state.cursor_pos.x.round() as i32 + ox - out_loc.x,
             state.cursor_pos.y.round() as i32 + oy - out_loc.y,
         );
-        push_surface_tree_culled(&mut items, &icon, pos, Some(viewport));
+        push_surface_tree_culled(&mut items, &icon, pos, Some(viewport), None);
     }
     if show_cursor && !state.cursor_hidden {
         push_cursor(&mut items, state, out_loc, viewport);
@@ -593,6 +647,7 @@ fn push_switcher_thumbnail(
         surface,
         pos: fitted.loc,
         size: fitted.size,
+        clip: None,
     });
 }
 
@@ -705,7 +760,7 @@ fn push_cursor(
                         (cursor_pos.x - hotspot_x as f64).round() as i32 - out_loc.x,
                         (cursor_pos.y - hotspot_y as f64).round() as i32 - out_loc.y,
                     );
-                    push_surface_tree_culled(items, &surface, pos, Some(viewport));
+                    push_surface_tree_culled(items, &surface, pos, Some(viewport), None);
                 }
                 return;
             }
@@ -740,21 +795,39 @@ fn push_theme_cursor(
 
 fn push_snap_preview(
     items: &mut Vec<RenderItem>,
-    state: &GefachState,
+    snap_preview: &mut Option<crate::view::snap::SnapPreview>,
+    rc: &crate::config::rcxml::RcXml,
+    theme: &crate::theme::Theme,
     out_loc: Point<i32, Logical>,
     viewport: Rectangle<i32, Logical>,
 ) {
-    let Some(rect) = state.snap_preview else {
+    let Some(preview) = *snap_preview else {
         return;
     };
-    let bw = state.theme.snap_overlay_region_border_width.max(1);
-    let border_col = state.theme.snap_overlay_region_border_color.to_color32f();
-    let fill_col = Rgba::new(0x5e, 0x81, 0xac, 0x55).to_color32f();
+    let (rect, alpha, animating) = preview.frame_at(Instant::now(), rc);
+    let local_rect =
+        Rectangle::new(Point::new(rect.loc.x - out_loc.x, rect.loc.y - out_loc.y), rect.size);
+    if !intersects(local_rect, viewport) {
+        return;
+    }
+    if !animating {
+        if let Some(p) = snap_preview.as_mut() {
+            p.animation_done = true;
+        }
+    }
+    if alpha <= 0.001 {
+        return;
+    }
+    let scale_color =
+        |c: Color32F| Color32F::new(c.r * alpha, c.g * alpha, c.b * alpha, c.a * alpha);
+    let border_col = scale_color(theme.snap_overlay_region_border_color.to_color32f());
+    let fill_col = scale_color(Rgba::new(0x5e, 0x81, 0xac, 0x55).to_color32f());
 
-    let rx = rect.loc.x - out_loc.x;
-    let ry = rect.loc.y - out_loc.y;
-    let rw = rect.size.w.max(1);
-    let rh = rect.size.h.max(1);
+    let rx = local_rect.loc.x;
+    let ry = local_rect.loc.y;
+    let rw = local_rect.size.w.max(1);
+    let rh = local_rect.size.h.max(1);
+    let bw = theme.snap_overlay_region_border_width.max(1).min(rw).min(rh);
 
     push_solid_culled(
         items,
@@ -762,13 +835,36 @@ fn push_snap_preview(
         Rectangle::new(Point::new(rx, ry), Size::new(rw, rh)),
         fill_col,
     );
-    for b in [
+    push_solid_culled(
+        items,
+        viewport,
         Rectangle::new(Point::new(rx, ry), Size::new(rw, bw)),
-        Rectangle::new(Point::new(rx, ry + rh - bw), Size::new(rw, bw)),
-        Rectangle::new(Point::new(rx, ry), Size::new(bw, rh)),
-        Rectangle::new(Point::new(rx + rw - bw, ry), Size::new(bw, rh)),
-    ] {
-        push_solid_culled(items, viewport, b, border_col);
+        border_col,
+    );
+    if rh > bw {
+        push_solid_culled(
+            items,
+            viewport,
+            Rectangle::new(Point::new(rx, ry + rh - bw), Size::new(rw, bw)),
+            border_col,
+        );
+    }
+    let inner_h = (rh - bw * 2).max(0);
+    if inner_h > 0 {
+        push_solid_culled(
+            items,
+            viewport,
+            Rectangle::new(Point::new(rx, ry + bw), Size::new(bw, inner_h)),
+            border_col,
+        );
+        if rw > bw {
+            push_solid_culled(
+                items,
+                viewport,
+                Rectangle::new(Point::new(rx + rw - bw, ry + bw), Size::new(bw, inner_h)),
+                border_col,
+            );
+        }
     }
 }
 

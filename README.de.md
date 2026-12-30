@@ -219,7 +219,8 @@ Farben, Verläufe und die Openbox-Namentabelle stehen unter [Thema](#thema). Dor
 | --- | --- | --- |
 | `range` | innen `10`, außen `10` | Abstand in Pixeln, bei dem ein gezogenes Fenster einrastet. Die Attribute `inner` und `outer` setzen jede Seite. Text ohne diese Attribute setzt beide. |
 | `cornerRange` | `50` | Abstand von einer Bildschirmecke, der ein Eck-Einrasten wählt. |
-| `overlay` | an, unter den Fenstern | `enabled` ist ein Attribut. `<placement>above</placement>` zeichnet die Vorschau über den Fenstern. Jeder andere Text zeichnet sie darunter. |
+| `overlay` | an, über den Fenstern | `enabled` ist ein Attribut. `<placement>below</placement>` zeichnet die Vorschau unter den Fenstern. `<placement>above</placement>` (oder jeder andere Text) zeichnet sie darüber. |
+| `animation` | an `yes`, Dauer `200`, Kurve `cubic-bezier(0.5, 0.2, 0.8, 0.5)` | Einblend-Animation der Einrast-Vorschau (startet halb so groß und transparent an der Mitte der Kante oder an der Ecke). Erlaubt direkt in `<snapping>` oder in `<snapping><overlay>`. Akzeptiert Attribute `enabled`, `duration` (ms, max. `10000`) und `curve`, Text `<animation>no</animation>` oder Kindelemente `<enabled>`, `<duration>` und `<curve>` (CSS-String oder Attribute `x1`/`y1`/`x2`/`y2`; `x1`/`x2` in `0..=1`). |
 | `topMaximize` | `yes` | Einrasten an der Oberkante maximiert das Fenster. `no` rastet an der oberen Hälfte ein. |
 | `notifyClient` | `always` | `never`, `region`, `edge` oder `always`. **Nicht angewendet.** |
 

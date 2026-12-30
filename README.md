@@ -219,7 +219,8 @@ Colors, gradients, and the Openbox name table are in [Theme](#theme-1). The wind
 | --- | --- | --- |
 | `range` | inner `10`, outer `10` | Distance, in pixels, at which a dragged window snaps. Attributes `inner` and `outer` set each side. Text with neither attribute sets both. |
 | `cornerRange` | `50` | Distance from a screen corner that selects a corner snap. |
-| `overlay` | enabled `yes`, placement below windows | `enabled` is an attribute. `<placement>above</placement>` draws the preview above windows. Any other text draws it below. |
+| `overlay` | enabled `yes`, placement above windows | `enabled` is an attribute. `<placement>below</placement>` draws the preview below windows. `<placement>above</placement>` (or any other text) draws it above. |
+| `animation` | enabled `yes`, duration `200`, curve `cubic-bezier(0.5, 0.2, 0.8, 0.5)` | Appear animation of the snap preview (starts at half size and zero opacity at the snapped edge midpoint, or corner for corner snaps). Allowed directly inside `<snapping>` or inside `<snapping><overlay>`. Accepts attributes `enabled`, `duration` (ms, capped at `10000`), and `curve`, plain text `<animation>no</animation>`, or child elements `<enabled>`, `<duration>`, and `<curve>` (CSS string or `x1`/`y1`/`x2`/`y2` attributes; `x1`/`x2` must be in `0..=1`). |
 | `topMaximize` | `yes` | Snapping to the top edge maximizes the window. `no` snaps it to the top half. |
 | `notifyClient` | `always` | `never`, `region`, `edge`, or `always`. **Not applied.** |
 

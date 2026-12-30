@@ -573,10 +573,18 @@ pub fn dispatch(state: &mut GefachState, event: HostEvent) {
                 un.h = h.max(1) as i32;
             }
             let last = state.xwayland.windows.get(&id).and_then(|win| win.last_sent);
-            if last != Some((x, y, w, h)) {
+            if last.is_none() {
+                let moving_id = state.interactive_move.as_ref().map(|mv| mv.view_id);
+                let resizing_id = state.interactive_resize.as_ref().map(|rz| rz.view_id);
                 if let Some(view) = state.views.iter_mut().find(|view| view.x11_window == Some(id))
                 {
-                    if !view.fullscreen {
+                    if !view.fullscreen
+                        && !view.maximized.is_any()
+                        && view.tiled.is_none()
+                        && view.constrained_outer.is_none()
+                        && moving_id != Some(view.id)
+                        && resizing_id != Some(view.id)
+                    {
                         view.location = Point::new(x, y);
                     }
                 }
@@ -605,7 +613,7 @@ pub fn dispatch(state: &mut GefachState, event: HostEvent) {
                     win.info.h = h;
                 }
             }
-            apply_client_size(state, id);
+            apply_client_size(state, id, mask);
             sync_views(state);
         }
         HostEvent::Serial {
@@ -725,22 +733,56 @@ fn apply_info(state: &mut GefachState, id: u32, info: WindowInfo) {
     try_show(state, id);
 }
 
-fn apply_client_size(state: &mut GefachState, id: u32) {
+fn apply_client_size(state: &mut GefachState, id: u32, mask: u16) {
     let Some(info) =
         state.xwayland.windows.get(&id).map(|win| (win.info.x, win.info.y, win.info.w, win.info.h))
     else {
         return;
     };
     let (x, y, w, h) = info;
-    let view_id = state.views.iter().find(|view| view.x11_window == Some(id)).map(|view| view.id);
-    if let Some(view) = state.views.iter_mut().find(|view| view.x11_window == Some(id)) {
-        view.location = Point::new(x, y);
-        view.toplevel.inner.lock().unwrap().geometry =
-            Some(Rectangle::new(Point::new(0, 0), Size::new(w.max(1) as i32, h.max(1) as i32)));
-        view.toplevel.mark_pending_size_applied();
-        view.mark_ssd_dirty();
+    let moving_id = state.interactive_move.as_ref().map(|mv| mv.view_id);
+    let resizing_id = state.interactive_resize.as_ref().map(|rz| rz.view_id);
+    let Some(idx) = state.views.iter().position(|view| view.x11_window == Some(id)) else {
+        return;
+    };
+    let view_id = state.views[idx].id;
+    let wm_owned = state.views[idx].fullscreen
+        || state.views[idx].maximized.is_any()
+        || state.views[idx].tiled.is_some()
+        || state.views[idx].constrained_outer.is_some()
+        || moving_id == Some(view_id)
+        || resizing_id == Some(view_id);
+    if wm_owned {
+        if let Some(win) = state.xwayland.windows.get_mut(&id) {
+            win.last_sent = None;
+        }
+        return;
     }
-    if let Some(view_id) = view_id {
+    let view = &mut state.views[idx];
+    if mask & 1 != 0 {
+        view.location.x = x;
+    }
+    if mask & 2 != 0 {
+        view.location.y = y;
+    }
+    if mask & (4 | 8) != 0 {
+        let mut inner = view.toplevel.inner.lock().unwrap();
+        let cur = inner.geometry.map(|g| (g.size.w, g.size.h)).unwrap_or((1, 1));
+        let nw = if mask & 4 != 0 {
+            w.max(1) as i32
+        } else {
+            cur.0.max(1)
+        };
+        let nh = if mask & 8 != 0 {
+            h.max(1) as i32
+        } else {
+            cur.1.max(1)
+        };
+        inner.geometry = Some(Rectangle::new(Point::new(0, 0), Size::new(nw, nh)));
+        inner.pending_size = Some((nw, nh));
+        inner.pending_size_unapplied = false;
+        drop(inner);
+        view.mark_ssd_dirty();
         state.note_view_size_changed(view_id);
     }
 }

@@ -6040,3 +6040,1043 @@ fn disable_floating_render_paints_only_the_dragged_frame() {
         "a window without SSD gets a hollow outline ({resting} -> {outlined})"
     );
 }
+
+#[test]
+fn snap_maximize_uses_cursor_output_and_clips_oversized_csd_until_commit() {
+    use std::os::unix::io::AsFd;
+    use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
+
+    use gefach::output::{OutputModeInfo, OutputState};
+    use gefach::render::software::SoftwareRenderer;
+    use gefach::render::{RenderItem, collect_output_render_items};
+    use gefach::state::{GefachClientState, GefachState, InteractiveMove};
+    use gefach::types::Color32F;
+    use wayland_client::protocol::{
+        wl_buffer, wl_compositor, wl_registry, wl_shm, wl_shm_pool, wl_surface,
+    };
+    use wayland_client::{Connection, Dispatch, QueueHandle};
+    use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+    use wayland_server::Display;
+
+    #[derive(Default)]
+    struct Cli {
+        comp: Option<wl_compositor::WlCompositor>,
+        shm: Option<wl_shm::WlShm>,
+        wm: Option<xdg_wm_base::XdgWmBase>,
+    }
+    impl Dispatch<wl_registry::WlRegistry, ()> for Cli {
+        fn event(
+            c: &mut Self,
+            reg: &wl_registry::WlRegistry,
+            ev: wl_registry::Event,
+            _: &(),
+            _: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            if let wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } = ev
+            {
+                match interface.as_str() {
+                    "wl_compositor" => c.comp = Some(reg.bind(name, version.min(4), qh, ())),
+                    "wl_shm" => c.shm = Some(reg.bind(name, 1, qh, ())),
+                    "xdg_wm_base" => c.wm = Some(reg.bind(name, version.min(5), qh, ())),
+                    _ => {}
+                }
+            }
+        }
+    }
+    impl Dispatch<wl_compositor::WlCompositor, ()> for Cli {
+        fn event(
+            _: &mut Self,
+            _: &wl_compositor::WlCompositor,
+            _: wl_compositor::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<wl_surface::WlSurface, ()> for Cli {
+        fn event(
+            _: &mut Self,
+            _: &wl_surface::WlSurface,
+            _: wl_surface::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<wl_shm::WlShm, ()> for Cli {
+        fn event(
+            _: &mut Self,
+            _: &wl_shm::WlShm,
+            _: wl_shm::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<wl_shm_pool::WlShmPool, ()> for Cli {
+        fn event(
+            _: &mut Self,
+            _: &wl_shm_pool::WlShmPool,
+            _: wl_shm_pool::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<wl_buffer::WlBuffer, ()> for Cli {
+        fn event(
+            _: &mut Self,
+            _: &wl_buffer::WlBuffer,
+            _: wl_buffer::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<xdg_wm_base::XdgWmBase, ()> for Cli {
+        fn event(
+            _: &mut Self,
+            wm: &xdg_wm_base::XdgWmBase,
+            ev: xdg_wm_base::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let xdg_wm_base::Event::Ping {
+                serial,
+            } = ev
+            {
+                wm.pong(serial);
+            }
+        }
+    }
+    impl Dispatch<xdg_surface::XdgSurface, ()> for Cli {
+        fn event(
+            _: &mut Self,
+            xs: &xdg_surface::XdgSurface,
+            ev: xdg_surface::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let xdg_surface::Event::Configure {
+                serial,
+            } = ev
+            {
+                xs.ack_configure(serial);
+            }
+        }
+    }
+    impl Dispatch<xdg_toplevel::XdgToplevel, ()> for Cli {
+        fn event(
+            _: &mut Self,
+            _: &xdg_toplevel::XdgToplevel,
+            _: xdg_toplevel::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut display: Display<GefachState> = Display::new().unwrap();
+    let mut dh = display.handle();
+    let mut state = GefachState::new(
+        dh.clone(),
+        "test-snap-clip".to_string(),
+        None,
+        Some(tmp.path().to_path_buf()),
+        false,
+    );
+    state.rc.margins.push(gefach::config::rcxml::MarginOverride {
+        output: Some("SMALL".to_string()),
+        top: 40,
+        bottom: 0,
+        left: 0,
+        right: 0,
+    });
+    let big_mode = OutputModeInfo {
+        width: 1000,
+        height: 600,
+        refresh_mhz: 60_000,
+        preferred: true,
+    };
+    let small_mode = OutputModeInfo {
+        width: 400,
+        height: 300,
+        refresh_mhz: 60_000,
+        preferred: true,
+    };
+    state.outputs.push(OutputState::new(
+        &dh,
+        "BIG".to_string(),
+        "big".to_string(),
+        (300, 180),
+        gefach::types::Subpixel::None,
+        vec![big_mode],
+        big_mode,
+        Point::new(0, 0),
+        Transform::Normal,
+        1.0,
+        true,
+    ));
+    state.outputs.push(OutputState::new(
+        &dh,
+        "SMALL".to_string(),
+        "small".to_string(),
+        (200, 150),
+        gefach::types::Subpixel::None,
+        vec![small_mode],
+        small_mode,
+        Point::new(1000, 0),
+        Transform::Normal,
+        1.0,
+        false,
+    ));
+    state.refresh_outputs_and_notify();
+
+    let (srv_sock, cli_sock) = UnixStream::pair().unwrap();
+    dh.insert_client(srv_sock, Arc::new(GefachClientState::default())).unwrap();
+    let conn = Connection::from_socket(cli_sock).unwrap();
+    let mut eq = conn.new_event_queue::<Cli>();
+    let qh = eq.handle();
+    let mut cli = Cli::default();
+    let _reg = conn.display().get_registry(&qh, ());
+    let pump = |conn: &Connection,
+                display: &mut Display<GefachState>,
+                state: &mut GefachState,
+                eq: &mut wayland_client::EventQueue<Cli>,
+                cli: &mut Cli| {
+        for _ in 0..3 {
+            let _ = conn.flush();
+            let _ = display.dispatch_clients(state);
+            let _ = display.flush_clients();
+            let _ = eq.dispatch_pending(cli);
+            let _ = conn.prepare_read().and_then(|g| g.read().ok());
+            let _ = eq.dispatch_pending(cli);
+        }
+    };
+    pump(&conn, &mut display, &mut state, &mut eq, &mut cli);
+
+    // Oversized red surface (700x500) with a 20px CSD shadow margin on left/top.
+    let (bw, bh) = (700i32, 500i32);
+    let len = (bw * bh * 4) as usize;
+    let file = tempfile::tempfile().unwrap();
+    file.set_len(len as u64).unwrap();
+    {
+        use std::io::Write;
+        let mut f = file.try_clone().unwrap();
+        let row: Vec<u8> = [0u8, 0, 255, 255].repeat(bw as usize); // BGRA red
+        for _ in 0..bh {
+            f.write_all(&row).unwrap();
+        }
+    }
+    let pool = cli.shm.as_ref().unwrap().create_pool(file.as_fd(), len as i32, &qh, ());
+    let buf = pool.create_buffer(0, bw, bh, bw * 4, wl_shm::Format::Argb8888, &qh, ());
+    let surf = cli.comp.as_ref().unwrap().create_surface(&qh, ());
+    let xs = cli.wm.as_ref().unwrap().get_xdg_surface(&surf, &qh, ());
+    let _tl = xs.get_toplevel(&qh, ());
+    xs.set_window_geometry(20, 20, 660, 460);
+    surf.attach(Some(&buf), 0, 0);
+    surf.commit();
+    pump(&conn, &mut display, &mut state, &mut eq, &mut cli);
+
+    let vid = state.views[0].id;
+    let srv_surf = state.views[0].toplevel.wl_surface();
+    // Place window so its center stays on BIG (x < 1000) while the pointer snaps on SMALL (x >= 1000).
+    state.views[0].location = Point::new(500, 100);
+    state.cursor_pos = Point::from((1200.0, 42.0));
+    state.interactive_move = Some(InteractiveMove {
+        view_id: vid,
+        start_cursor: Point::from((600.0, 120.0)),
+        start_location: Point::new(500, 100),
+        pending_snap: Some(SnapEdge::Maximize),
+    });
+    state.finish_interactive_grab();
+
+    let small_usable = state.outputs[1].usable_area;
+    assert_eq!(small_usable, Rectangle::new(Point::new(1000, 40), Size::new(400, 260)));
+    assert_eq!(state.views[0].constrained_outer, Some(small_usable));
+    assert!(state.views[0].maximized.is_both());
+    let metrics = state.views[0].ssd_metrics(&state.theme, &state.rc);
+    let expected_client = gefach::view::snap::outer_to_client_rect(small_usable, metrics);
+    assert_eq!(state.views[0].location, expected_client.loc);
+    assert_eq!(
+        state.views[0].toplevel.inner.lock().unwrap().pending_size,
+        Some((expected_client.size.w, expected_client.size.h))
+    );
+
+    // Neighbor BIG must receive zero render items for this constrained view.
+    let big_items = collect_output_render_items(&mut state, "BIG", false);
+    assert!(
+        !big_items.iter().any(
+            |item| matches!(item, RenderItem::Surface { surface, .. } if surface == &srv_surf)
+        ),
+        "constrained snap-maximize window must not spill onto BIG"
+    );
+
+    // Target SMALL must clamp SSD and pass clip matching client area inside usable_area.
+    let small_items = collect_output_render_items(&mut state, "SMALL", false);
+    let expected_clip_local = Rectangle::new(
+        Point::new(expected_client.loc.x - 1000, expected_client.loc.y),
+        expected_client.size,
+    );
+    let mut saw_surface = false;
+    for item in &small_items {
+        match item {
+            RenderItem::Solid {
+                rect,
+                ..
+            } => {
+                assert!(rect.loc.y >= 40, "SSD border spilled into top margin: {rect:?}");
+                assert!(rect.loc.x >= 0 && rect.loc.x + rect.size.w <= 400);
+                assert!(rect.loc.y + rect.size.h <= 300);
+            }
+            RenderItem::Pixel {
+                pos,
+                size,
+                ..
+            } => {
+                assert!(pos.y >= 40, "SSD titlebar spilled into top margin: {pos:?} {size:?}");
+                assert!(pos.x >= 0 && pos.x + size.w <= 400);
+                assert!(pos.y + size.h <= 300);
+            }
+            RenderItem::Surface {
+                surface,
+                clip,
+                ..
+            } if surface == &srv_surf => {
+                saw_surface = true;
+                assert_eq!(*clip, Some(expected_clip_local));
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_surface, "client surface should render on SMALL");
+
+    // SoftwareRenderer must leave the top margin band (y < 40) pure backdrop blue.
+    let mut sw = SoftwareRenderer::new();
+    sw.render_items(400, 300, Color32F::new(0.0, 0.0, 1.0, 1.0), &small_items);
+    for y in 0..40usize {
+        for x in 0..400usize {
+            let i = (y * 400 + x) * 4;
+            assert_eq!(
+                &sw.pixels[i..i + 3],
+                &[255, 0, 0],
+                "top margin pixel ({x},{y}) polluted by snapped window"
+            );
+        }
+    }
+
+    // Check SSD hit-testing matches clamped outer frame.
+    let clamped_outer = state.views[0].outer_geometry(&state.theme, &state.rc);
+    assert_eq!(clamped_outer, small_usable);
+}
+
+#[test]
+fn xdg_window_geometry_is_double_buffered_and_shrink_dirties_old_bounds() {
+    use std::os::unix::io::AsFd;
+    use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
+
+    use gefach::output::{OutputModeInfo, OutputState};
+    use gefach::state::{GefachClientState, GefachState};
+    use wayland_client::protocol::{
+        wl_buffer, wl_compositor, wl_registry, wl_shm, wl_shm_pool, wl_surface,
+    };
+    use wayland_client::{Connection, Dispatch, QueueHandle};
+    use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+    use wayland_server::Display;
+
+    #[derive(Default)]
+    struct Cli {
+        comp: Option<wl_compositor::WlCompositor>,
+        shm: Option<wl_shm::WlShm>,
+        wm: Option<xdg_wm_base::XdgWmBase>,
+    }
+    impl Dispatch<wl_registry::WlRegistry, ()> for Cli {
+        fn event(
+            c: &mut Self,
+            reg: &wl_registry::WlRegistry,
+            ev: wl_registry::Event,
+            _: &(),
+            _: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            if let wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } = ev
+            {
+                match interface.as_str() {
+                    "wl_compositor" => c.comp = Some(reg.bind(name, version.min(4), qh, ())),
+                    "wl_shm" => c.shm = Some(reg.bind(name, 1, qh, ())),
+                    "xdg_wm_base" => c.wm = Some(reg.bind(name, version.min(5), qh, ())),
+                    _ => {}
+                }
+            }
+        }
+    }
+    impl Dispatch<wl_compositor::WlCompositor, ()> for Cli {
+        fn event(
+            _: &mut Self,
+            _: &wl_compositor::WlCompositor,
+            _: wl_compositor::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<wl_surface::WlSurface, ()> for Cli {
+        fn event(
+            _: &mut Self,
+            _: &wl_surface::WlSurface,
+            _: wl_surface::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<wl_shm::WlShm, ()> for Cli {
+        fn event(
+            _: &mut Self,
+            _: &wl_shm::WlShm,
+            _: wl_shm::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<wl_shm_pool::WlShmPool, ()> for Cli {
+        fn event(
+            _: &mut Self,
+            _: &wl_shm_pool::WlShmPool,
+            _: wl_shm_pool::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<wl_buffer::WlBuffer, ()> for Cli {
+        fn event(
+            _: &mut Self,
+            _: &wl_buffer::WlBuffer,
+            _: wl_buffer::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<xdg_wm_base::XdgWmBase, ()> for Cli {
+        fn event(
+            _: &mut Self,
+            wm: &xdg_wm_base::XdgWmBase,
+            ev: xdg_wm_base::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let xdg_wm_base::Event::Ping {
+                serial,
+            } = ev
+            {
+                wm.pong(serial);
+            }
+        }
+    }
+    impl Dispatch<xdg_surface::XdgSurface, ()> for Cli {
+        fn event(
+            _: &mut Self,
+            xs: &xdg_surface::XdgSurface,
+            ev: xdg_surface::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let xdg_surface::Event::Configure {
+                serial,
+            } = ev
+            {
+                xs.ack_configure(serial);
+            }
+        }
+    }
+    impl Dispatch<xdg_toplevel::XdgToplevel, ()> for Cli {
+        fn event(
+            _: &mut Self,
+            _: &xdg_toplevel::XdgToplevel,
+            _: xdg_toplevel::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut display: Display<GefachState> = Display::new().unwrap();
+    let mut dh = display.handle();
+    let mut state = GefachState::new(
+        dh.clone(),
+        "test-double-buf".to_string(),
+        None,
+        Some(tmp.path().to_path_buf()),
+        false,
+    );
+    let mode = OutputModeInfo {
+        width: 500,
+        height: 400,
+        refresh_mhz: 60_000,
+        preferred: true,
+    };
+    state.outputs.push(OutputState::new(
+        &dh,
+        "LEFT".to_string(),
+        "left".to_string(),
+        (200, 160),
+        gefach::types::Subpixel::None,
+        vec![mode],
+        mode,
+        Point::new(0, 0),
+        Transform::Normal,
+        1.0,
+        true,
+    ));
+    state.outputs.push(OutputState::new(
+        &dh,
+        "RIGHT".to_string(),
+        "right".to_string(),
+        (200, 160),
+        gefach::types::Subpixel::None,
+        vec![mode],
+        mode,
+        Point::new(500, 0),
+        Transform::Normal,
+        1.0,
+        false,
+    ));
+    state.refresh_outputs_and_notify();
+
+    let (srv_sock, cli_sock) = UnixStream::pair().unwrap();
+    dh.insert_client(srv_sock, Arc::new(GefachClientState::default())).unwrap();
+    let conn = Connection::from_socket(cli_sock).unwrap();
+    let mut eq = conn.new_event_queue::<Cli>();
+    let qh = eq.handle();
+    let mut cli = Cli::default();
+    let _reg = conn.display().get_registry(&qh, ());
+    let pump = |conn: &Connection,
+                display: &mut Display<GefachState>,
+                state: &mut GefachState,
+                eq: &mut wayland_client::EventQueue<Cli>,
+                cli: &mut Cli| {
+        for _ in 0..3 {
+            let _ = conn.flush();
+            let _ = display.dispatch_clients(state);
+            let _ = display.flush_clients();
+            let _ = eq.dispatch_pending(cli);
+            let _ = conn.prepare_read().and_then(|g| g.read().ok());
+            let _ = eq.dispatch_pending(cli);
+        }
+    };
+    pump(&conn, &mut display, &mut state, &mut eq, &mut cli);
+
+    let file = tempfile::tempfile().unwrap();
+    file.set_len((700 * 300 * 4) as u64).unwrap();
+    let pool = cli.shm.as_ref().unwrap().create_pool(file.as_fd(), 700 * 300 * 4, &qh, ());
+    let big_buf = pool.create_buffer(0, 700, 300, 700 * 4, wl_shm::Format::Argb8888, &qh, ());
+    let small_buf = pool.create_buffer(0, 200, 150, 200 * 4, wl_shm::Format::Argb8888, &qh, ());
+    let surf = cli.comp.as_ref().unwrap().create_surface(&qh, ());
+    let xs = cli.wm.as_ref().unwrap().get_xdg_surface(&surf, &qh, ());
+    let _tl = xs.get_toplevel(&qh, ());
+    xs.set_window_geometry(0, 0, 700, 300);
+    surf.attach(Some(&big_buf), 0, 0);
+    surf.commit();
+    pump(&conn, &mut display, &mut state, &mut eq, &mut cli);
+
+    state.views[0].location = Point::new(50, 50);
+    // Commit once at the spanning location so last_damage_bounds covers both LEFT and RIGHT.
+    surf.attach(Some(&big_buf), 0, 0);
+    surf.commit();
+    pump(&conn, &mut display, &mut state, &mut eq, &mut cli);
+
+    assert_eq!(state.views[0].toplevel.geometry().size, Size::new(700, 300));
+
+    // Sending set_window_geometry WITHOUT commit must NOT update committed geometry.
+    xs.set_window_geometry(0, 0, 200, 150);
+    pump(&conn, &mut display, &mut state, &mut eq, &mut cli);
+    assert_eq!(
+        state.views[0].toplevel.geometry().size,
+        Size::new(700, 300),
+        "set_window_geometry must wait for wl_surface.commit"
+    );
+
+    // Clear dirty bits, then commit the smaller geometry.
+    state.needs_redraw = 0;
+    surf.attach(Some(&small_buf), 0, 0);
+    surf.commit();
+    pump(&conn, &mut display, &mut state, &mut eq, &mut cli);
+
+    assert_eq!(state.views[0].toplevel.geometry().size, Size::new(200, 150));
+    assert!(state.output_needs_redraw(0), "new output LEFT must be dirtied");
+    assert!(
+        state.output_needs_redraw(1),
+        "old overhanging output RIGHT must also be dirtied on shrink"
+    );
+}
+
+#[test]
+fn drag_unmaximize_without_natural_geometry_sends_unmaximized_configure() {
+    let (_display, mut state, _tmp, ids) = make_headless_state_with_views(&[("app", "win", 0)]);
+    let id = ids[0];
+    state.views[0].maximized = gefach::view::MaximizeState {
+        horizontal: true,
+        vertical: true,
+    };
+    state.views[0].natural_geometry = None;
+    state.views[0].constrained_outer = Some(Rectangle::new(Point::new(0, 0), Size::new(1280, 720)));
+    state.views[0].toplevel.set_maximized(true);
+    state.views[0].location = Point::new(0, 30);
+    state.interactive_move = Some(gefach::state::InteractiveMove {
+        view_id: id,
+        start_cursor: Point::from((400.0, 10.0)),
+        start_location: Point::new(0, 30),
+        pending_snap: None,
+    });
+
+    state.update_interactive_grab(Point::from((400.0, 300.0)));
+    assert!(!state.views[0].maximized.is_any());
+    assert!(state.views[0].constrained_outer.is_none());
+    assert!(!state.views[0].toplevel.inner.lock().unwrap().maximized);
+    let mv = state.interactive_move.as_ref().unwrap();
+    assert_eq!(mv.start_cursor, Point::from((400.0, 300.0)));
+    assert_eq!(mv.start_location, state.views[0].location);
+}
+
+#[test]
+fn xwayland_stale_geometry_and_client_configure_do_not_move_maximized_view() {
+    use gefach::xwayland::{self, HostEvent};
+
+    let (_display, mut state, _tmp, ids) = make_headless_state_with_views(&[("xapp", "xwin", 0)]);
+    let id = ids[0];
+    let xid = 42u32;
+    state.views[0].x11_window = Some(xid);
+    state.views[0].location = Point::new(100, 100);
+    state.views[0].toplevel.inner.lock().unwrap().geometry =
+        Some(Rectangle::new(Point::new(0, 0), Size::new(600, 400)));
+    state.cursor_pos = Point::from((640.0, 5.0));
+
+    // Seed Xwayland window entry & initial sent geometry.
+    xwayland::dispatch(
+        &mut state,
+        HostEvent::Created {
+            id: xid,
+        },
+    );
+    xwayland::sync_views(&mut state);
+
+    // Snap-maximize the X11 view.
+    state.snap_view_to_edge(id, SnapEdge::Maximize);
+    let max_loc = state.views[0].location;
+    let max_size = state.views[0].toplevel.inner.lock().unwrap().pending_size.unwrap();
+    xwayland::sync_views(&mut state);
+
+    // Stale ConfigureNotify from earlier drag position must not pull the window off-screen.
+    xwayland::dispatch(
+        &mut state,
+        HostEvent::Geometry {
+            id: xid,
+            x: 900,
+            y: 500,
+            w: 600,
+            h: 400,
+            override_redirect: false,
+        },
+    );
+    assert_eq!(state.views[0].location, max_loc);
+
+    // Client ConfigureRequest while maximized must not override location or size.
+    xwayland::dispatch(
+        &mut state,
+        HostEvent::ClientConfigure {
+            id: xid,
+            x: 850,
+            y: 450,
+            w: 600,
+            h: 400,
+            mask: 1 | 2 | 4 | 8,
+        },
+    );
+    assert_eq!(state.views[0].location, max_loc);
+    assert_eq!(
+        state.views[0].toplevel.inner.lock().unwrap().geometry.unwrap().size,
+        Size::new(max_size.0, max_size.1)
+    );
+}
+
+#[test]
+fn snap_preview_renders_above_other_windows_by_default() {
+    use std::os::unix::io::AsFd;
+    use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
+
+    use gefach::output::{OutputModeInfo, OutputState};
+    use gefach::render::{RenderItem, collect_output_render_items};
+    use gefach::state::{GefachClientState, GefachState};
+    use wayland_client::protocol::{
+        wl_buffer, wl_compositor, wl_registry, wl_shm, wl_shm_pool, wl_surface,
+    };
+    use wayland_client::{Connection, Dispatch, QueueHandle};
+    use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+    use wayland_server::Display;
+
+    #[derive(Default)]
+    struct Cli {
+        comp: Option<wl_compositor::WlCompositor>,
+        shm: Option<wl_shm::WlShm>,
+        wm: Option<xdg_wm_base::XdgWmBase>,
+    }
+    impl Dispatch<wl_registry::WlRegistry, ()> for Cli {
+        fn event(
+            c: &mut Self,
+            reg: &wl_registry::WlRegistry,
+            ev: wl_registry::Event,
+            _: &(),
+            _: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            if let wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } = ev
+            {
+                match interface.as_str() {
+                    "wl_compositor" => c.comp = Some(reg.bind(name, version.min(4), qh, ())),
+                    "wl_shm" => c.shm = Some(reg.bind(name, 1, qh, ())),
+                    "xdg_wm_base" => c.wm = Some(reg.bind(name, version.min(5), qh, ())),
+                    _ => {}
+                }
+            }
+        }
+    }
+    impl Dispatch<wl_compositor::WlCompositor, ()> for Cli {
+        fn event(
+            _: &mut Self,
+            _: &wl_compositor::WlCompositor,
+            _: wl_compositor::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<wl_surface::WlSurface, ()> for Cli {
+        fn event(
+            _: &mut Self,
+            _: &wl_surface::WlSurface,
+            _: wl_surface::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<wl_shm::WlShm, ()> for Cli {
+        fn event(
+            _: &mut Self,
+            _: &wl_shm::WlShm,
+            _: wl_shm::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<wl_shm_pool::WlShmPool, ()> for Cli {
+        fn event(
+            _: &mut Self,
+            _: &wl_shm_pool::WlShmPool,
+            _: wl_shm_pool::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<wl_buffer::WlBuffer, ()> for Cli {
+        fn event(
+            _: &mut Self,
+            _: &wl_buffer::WlBuffer,
+            _: wl_buffer::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<xdg_wm_base::XdgWmBase, ()> for Cli {
+        fn event(
+            _: &mut Self,
+            wm: &xdg_wm_base::XdgWmBase,
+            ev: xdg_wm_base::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let xdg_wm_base::Event::Ping {
+                serial,
+            } = ev
+            {
+                wm.pong(serial);
+            }
+        }
+    }
+    impl Dispatch<xdg_surface::XdgSurface, ()> for Cli {
+        fn event(
+            _: &mut Self,
+            xs: &xdg_surface::XdgSurface,
+            ev: xdg_surface::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let xdg_surface::Event::Configure {
+                serial,
+            } = ev
+            {
+                xs.ack_configure(serial);
+            }
+        }
+    }
+    impl Dispatch<xdg_toplevel::XdgToplevel, ()> for Cli {
+        fn event(
+            _: &mut Self,
+            _: &xdg_toplevel::XdgToplevel,
+            _: xdg_toplevel::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let mut display: Display<GefachState> = Display::new().unwrap();
+    let mut dh = display.handle();
+    let mut state = GefachState::new(
+        dh.clone(),
+        "test-snap-layer".to_string(),
+        None,
+        Some(tmp.path().to_path_buf()),
+        false,
+    );
+    let mode = OutputModeInfo {
+        width: 800,
+        height: 600,
+        refresh_mhz: 60_000,
+        preferred: true,
+    };
+    state.outputs.push(OutputState::new(
+        &dh,
+        "OUT".to_string(),
+        "out".to_string(),
+        (300, 200),
+        gefach::types::Subpixel::None,
+        vec![mode],
+        mode,
+        Point::new(0, 0),
+        Transform::Normal,
+        1.0,
+        true,
+    ));
+    state.refresh_outputs_and_notify();
+
+    let (srv_sock, cli_sock) = UnixStream::pair().unwrap();
+    dh.insert_client(srv_sock, Arc::new(GefachClientState::default())).unwrap();
+    let conn = Connection::from_socket(cli_sock).unwrap();
+    let mut eq = conn.new_event_queue::<Cli>();
+    let qh = eq.handle();
+    let mut cli = Cli::default();
+    let _reg = conn.display().get_registry(&qh, ());
+    let pump = |conn: &Connection,
+                display: &mut Display<GefachState>,
+                state: &mut GefachState,
+                eq: &mut wayland_client::EventQueue<Cli>,
+                cli: &mut Cli| {
+        for _ in 0..3 {
+            let _ = conn.flush();
+            let _ = display.dispatch_clients(state);
+            let _ = display.flush_clients();
+            let _ = eq.dispatch_pending(cli);
+            let _ = conn.prepare_read().and_then(|g| g.read().ok());
+            let _ = eq.dispatch_pending(cli);
+        }
+    };
+    pump(&conn, &mut display, &mut state, &mut eq, &mut cli);
+
+    let file = tempfile::tempfile().unwrap();
+    file.set_len((200 * 150 * 4) as u64).unwrap();
+    let pool = cli.shm.as_ref().unwrap().create_pool(file.as_fd(), 200 * 150 * 4, &qh, ());
+    let buf = pool.create_buffer(0, 200, 150, 200 * 4, wl_shm::Format::Argb8888, &qh, ());
+    let surf = cli.comp.as_ref().unwrap().create_surface(&qh, ());
+    let xs = cli.wm.as_ref().unwrap().get_xdg_surface(&surf, &qh, ());
+    let _tl = xs.get_toplevel(&qh, ());
+    xs.set_window_geometry(0, 0, 200, 150);
+    surf.attach(Some(&buf), 0, 0);
+    surf.commit();
+    pump(&conn, &mut display, &mut state, &mut eq, &mut cli);
+
+    let preview = Rectangle::new(Point::new(0, 0), Size::new(400, 600));
+    state.snap_preview = Some(gefach::view::snap::SnapPreview::settled(SnapEdge::Left, preview));
+    let srv_surf = state.views[0].toplevel.wl_surface();
+
+    // Default: snap preview renders after (above) the window surface.
+    assert!(state.rc.snap_overlay_on_top);
+    let items_above = collect_output_render_items(&mut state, "OUT", false);
+    let surf_idx = items_above
+        .iter()
+        .position(|i| matches!(i, RenderItem::Surface { surface, .. } if surface == &srv_surf))
+        .expect("window surface painted");
+    let preview_idx = items_above
+        .iter()
+        .position(|i| matches!(i, RenderItem::Solid { rect, .. } if *rect == preview))
+        .expect("snap preview painted");
+    assert!(preview_idx > surf_idx, "snap preview must render above windows by default");
+
+    // Explicit opt-out: <placement>below</placement> renders snap preview below windows.
+    state.rc.snap_overlay_on_top = false;
+    let items_below = collect_output_render_items(&mut state, "OUT", false);
+    let surf_idx_b = items_below
+        .iter()
+        .position(|i| matches!(i, RenderItem::Surface { surface, .. } if surface == &srv_surf))
+        .expect("window surface painted");
+    let preview_idx_b = items_below
+        .iter()
+        .position(|i| matches!(i, RenderItem::Solid { rect, .. } if *rect == preview))
+        .expect("snap preview painted");
+    assert!(preview_idx_b < surf_idx_b, "below placement must render snap preview under windows");
+}
+
+#[test]
+fn snap_preview_animation_lifecycle_and_edge_switch() {
+    use std::time::{Duration, Instant};
+
+    use gefach::output::{OutputModeInfo, OutputState};
+    use gefach::render::{RenderItem, collect_output_render_items};
+    use gefach::state::InteractiveMove;
+
+    let (_display, mut state, _tmp, ids) = make_headless_state_with_views(&[("app", "win", 0)]);
+    let dh = state.display_handle.clone();
+    let mode = OutputModeInfo {
+        width: 800,
+        height: 600,
+        refresh_mhz: 60_000,
+        preferred: true,
+    };
+    state.outputs.push(OutputState::new(
+        &dh,
+        "OUT".to_string(),
+        "out".to_string(),
+        (300, 200),
+        gefach::types::Subpixel::None,
+        vec![mode],
+        mode,
+        Point::new(0, 0),
+        Transform::Normal,
+        1.0,
+        true,
+    ));
+    state.refresh_outputs_and_notify();
+    state.views[0].ssd_enabled = false;
+    state.rc.snap_overlay_animation_enabled = true;
+    state.rc.snap_overlay_animation_duration_ms = 200;
+
+    state.interactive_move = Some(InteractiveMove {
+        view_id: ids[0],
+        start_cursor: Point::from((400.0, 300.0)),
+        start_location: Point::new(100, 100),
+        pending_snap: None,
+    });
+
+    // Entering top edge starts animation.
+    state.update_interactive_grab(Point::from((400.0, 2.0)));
+    let first = state.snap_preview.expect("top preview started");
+    assert_eq!(first.edge, SnapEdge::Maximize);
+    assert!(!first.animation_done);
+    assert_eq!(state.snap_preview_animating_rect(), Some(first.target));
+
+    // Moving along the same edge preserves started_at.
+    std::thread::sleep(Duration::from_millis(5));
+    state.update_interactive_grab(Point::from((450.0, 2.0)));
+    let same = state.snap_preview.expect("top preview still active");
+    assert_eq!(same.started_at, first.started_at);
+
+    // Switching to a corner restarts the animation.
+    state.update_interactive_grab(Point::from((2.0, 2.0)));
+    let corner = state.snap_preview.expect("corner preview started");
+    assert_eq!(corner.edge, SnapEdge::TopLeft);
+    assert!(corner.started_at > first.started_at);
+
+    // Right at t = 0, preview is fully transparent (no solid quads emitted) and stays animating.
+    let now = Instant::now();
+    state.snap_preview.as_mut().unwrap().started_at = now;
+    let items_t0 = collect_output_render_items(&mut state, "OUT", false);
+    assert!(!items_t0.iter().any(|i| matches!(i, RenderItem::Solid { .. })));
+    assert!(state.snap_preview_animating_rect().is_some());
+
+    // Mid-animation: preview is smaller than target, anchored at TopLeft (0, 0), with alpha < full.
+    let target = corner.target;
+    state.snap_preview.as_mut().unwrap().started_at = now - Duration::from_secs_f64(0.2 * 0.6125);
+    let items_mid = collect_output_render_items(&mut state, "OUT", false);
+    let (mid_rect, mid_color) = items_mid
+        .iter()
+        .find_map(|i| match i {
+            RenderItem::Solid {
+                rect,
+                color,
+            } => Some((*rect, *color)),
+            _ => None,
+        })
+        .expect("mid-animation fill rendered");
+    assert_eq!(mid_rect.loc, target.loc);
+    assert!(mid_rect.size.w < target.size.w && mid_rect.size.w > target.size.w / 2);
+    assert!(mid_rect.size.h < target.size.h && mid_rect.size.h > target.size.h / 2);
+    let full_fill_a = (0x55 as f32) / 255.0;
+    assert!(mid_color.a > 0.0 && mid_color.a < full_fill_a);
+    assert!(state.snap_preview_animating_rect().is_some());
+
+    // After duration: exact target rect, full fill alpha, animation marked done.
+    state.snap_preview.as_mut().unwrap().started_at = now - Duration::from_millis(250);
+    let items_done = collect_output_render_items(&mut state, "OUT", false);
+    let (done_rect, done_color) = items_done
+        .iter()
+        .find_map(|i| match i {
+            RenderItem::Solid {
+                rect,
+                color,
+            } => Some((*rect, *color)),
+            _ => None,
+        })
+        .expect("settled fill rendered");
+    assert_eq!(done_rect, target);
+    assert!((done_color.a - full_fill_a).abs() < 1e-4);
+    assert!(state.snap_preview_animating_rect().is_none());
+}

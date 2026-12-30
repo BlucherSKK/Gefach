@@ -30,7 +30,7 @@ use wayland_server::protocol::wl_surface::WlSurface;
 
 use crate::render::RenderItem;
 use crate::render::egl::{EGLImageKHR, EglDevice, create_glow_context};
-use crate::types::{Color32F, Fourcc, PixelBuffer, Transform};
+use crate::types::{Color32F, Fourcc, Logical, PixelBuffer, Rectangle, Transform};
 use crate::wayland::compositor::SurfaceData;
 use crate::wayland::dmabuf::DmabufData;
 use crate::wayland::shm::{BufferData, with_shm_buffer_contents};
@@ -314,6 +314,7 @@ impl GlesRenderer {
                     surface,
                     pos,
                     size,
+                    clip,
                 } => {
                     self.flush_solid_batch(&proj, &mut active_program);
                     let Some(sd) = SurfaceData::of(surface) else {
@@ -331,6 +332,21 @@ impl GlesRenderer {
                         )
                     };
                     let uv = surface_sample_uvs(viewport, buffer_px, buffer_tf);
+                    let (dx, dy, dw, dh, uv) = if let Some(clip_rect) = clip {
+                        let Some(cropped) = clip_quad_uv(
+                            pos.x as f32,
+                            pos.y as f32,
+                            size.w as f32,
+                            size.h as f32,
+                            uv,
+                            *clip_rect,
+                        ) else {
+                            continue;
+                        };
+                        cropped
+                    } else {
+                        (pos.x as f32, pos.y as f32, size.w as f32, size.h as f32, uv)
+                    };
                     if let Some(buf) = maybe_buf {
                         self.draw_wl_buffer(
                             egl,
@@ -339,10 +355,10 @@ impl GlesRenderer {
                             &buf,
                             &proj,
                             &mut active_program,
-                            pos.x as f32,
-                            pos.y as f32,
-                            size.w as f32,
-                            size.h as f32,
+                            dx,
+                            dy,
+                            dw,
+                            dh,
                             alpha,
                             uv,
                         );
@@ -355,10 +371,10 @@ impl GlesRenderer {
                             &proj,
                             &mut active_program,
                             surface,
-                            pos.x as f32,
-                            pos.y as f32,
-                            size.w as f32,
-                            size.h as f32,
+                            dx,
+                            dy,
+                            dw,
+                            dh,
                             alpha,
                             uv,
                         );
@@ -1286,6 +1302,53 @@ fn pack_rows<'a>(src: &'a [u8], width: i32, height: i32, stride: i32) -> Cow<'a,
 
 const FULL_UV: [(f32, f32); 4] = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)];
 
+/// Intersect a textured quad `(x, y, w, h)` with `clip` and bilinearly interpolate
+/// its `[tl, tr, br, bl]` UVs so cropping never stretches or shifts the visible pixels.
+pub fn clip_quad_uv(
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    uv: [(f32, f32); 4],
+    clip: Rectangle<i32, Logical>,
+) -> Option<(f32, f32, f32, f32, [(f32, f32); 4])> {
+    if w <= 0.0 || h <= 0.0 || clip.size.w <= 0 || clip.size.h <= 0 {
+        return None;
+    }
+    let cx0 = x.max(clip.loc.x as f32);
+    let cy0 = y.max(clip.loc.y as f32);
+    let cx1 = (x + w).min((clip.loc.x.saturating_add(clip.size.w)) as f32);
+    let cy1 = (y + h).min((clip.loc.y.saturating_add(clip.size.h)) as f32);
+    if cx1 <= cx0 || cy1 <= cy0 {
+        return None;
+    }
+    if cx0 == x && cy0 == y && cx1 == x + w && cy1 == y + h {
+        return Some((x, y, w, h, uv));
+    }
+    let tx0 = (cx0 - x) / w;
+    let tx1 = (cx1 - x) / w;
+    let ty0 = (cy0 - y) / h;
+    let ty1 = (cy1 - y) / h;
+    let [tl, tr, br, bl] = uv;
+    let bilerp = |tx: f32, ty: f32| -> (f32, f32) {
+        let w_tl = (1.0 - tx) * (1.0 - ty);
+        let w_tr = tx * (1.0 - ty);
+        let w_br = tx * ty;
+        let w_bl = (1.0 - tx) * ty;
+        (
+            w_tl * tl.0 + w_tr * tr.0 + w_br * br.0 + w_bl * bl.0,
+            w_tl * tl.1 + w_tr * tr.1 + w_br * br.1 + w_bl * bl.1,
+        )
+    };
+    Some((
+        cx0,
+        cy0,
+        cx1 - cx0,
+        cy1 - cy0,
+        [bilerp(tx0, ty0), bilerp(tx1, ty0), bilerp(tx1, ty1), bilerp(tx0, ty1)],
+    ))
+}
+
 fn quad_vertices(x: f32, y: f32, w: f32, h: f32, uv: [(f32, f32); 4]) -> [f32; 24] {
     let x2 = x + w;
     let y2 = y + h;
@@ -1451,5 +1514,45 @@ mod tests {
         super::flip_rows_inplace(&mut inplace, 1, 2, true);
         assert_eq!(&inplace[0..4], &[255, 0, 0, 255]);
         assert_eq!(&inplace[4..8], &[0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn clip_quad_uv_crops_shadow_and_overhang_without_stretching() {
+        use crate::types::{Logical, Point, Rectangle, Size};
+        let uv = surface_sample_uvs(None, (120, 120), WlTransform::Normal);
+        let clip = Rectangle::<i32, Logical>::new(Point::new(0, 20), Size::new(80, 60));
+        // Quad starts at (-20, 10) with size 120x120 (CSD shadow past left/top + overhang right/bottom).
+        let (dx, dy, dw, dh, out) =
+            super::clip_quad_uv(-20.0, 10.0, 120.0, 120.0, uv, clip).unwrap();
+        assert_eq!((dx, dy, dw, dh), (0.0, 20.0, 80.0, 60.0));
+        assert!((out[0].0 - 20.0 / 120.0).abs() < 1e-5);
+        assert!((out[0].1 - 10.0 / 120.0).abs() < 1e-5);
+        assert!((out[2].0 - 100.0 / 120.0).abs() < 1e-5);
+        assert!((out[2].1 - 70.0 / 120.0).abs() < 1e-5);
+
+        // Fully inside returns identical quad and UVs.
+        let inner_clip = Rectangle::<i32, Logical>::new(Point::new(0, 0), Size::new(200, 200));
+        let same = super::clip_quad_uv(10.0, 15.0, 50.0, 40.0, uv, inner_clip).unwrap();
+        assert_eq!(same, (10.0, 15.0, 50.0, 40.0, uv));
+
+        // Disjoint clip drops the quad.
+        let disjoint = Rectangle::<i32, Logical>::new(Point::new(200, 200), Size::new(50, 50));
+        assert!(super::clip_quad_uv(0.0, 0.0, 100.0, 100.0, uv, disjoint).is_none());
+
+        // Rotated 90 deg UV interpolates along the rotated axes.
+        let uv90 = surface_sample_uvs(None, (100, 100), WlTransform::_90);
+        let right_half = Rectangle::<i32, Logical>::new(Point::new(50, 0), Size::new(50, 100));
+        let (rx, ry, rw, rh, out90) =
+            super::clip_quad_uv(0.0, 0.0, 100.0, 100.0, uv90, right_half).unwrap();
+        assert_eq!((rx, ry, rw, rh), (50.0, 0.0, 50.0, 100.0));
+        // For _90: tl=(1,0), tr=(1,1), br=(0,1), bl=(0,0) -> at tx=0.5, ty=0: (1, 0.5).
+        assert!((out90[0].0 - 1.0).abs() < 1e-5);
+        assert!((out90[0].1 - 0.5).abs() < 1e-5);
+        assert!((out90[1].0 - 1.0).abs() < 1e-5);
+        assert!((out90[1].1 - 1.0).abs() < 1e-5);
+        assert!((out90[2].0 - 0.0).abs() < 1e-5);
+        assert!((out90[2].1 - 1.0).abs() < 1e-5);
+        assert!((out90[3].0 - 0.0).abs() < 1e-5);
+        assert!((out90[3].1 - 0.5).abs() < 1e-5);
     }
 }

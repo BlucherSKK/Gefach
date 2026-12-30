@@ -25,6 +25,10 @@ use crate::actions::Action;
 use crate::config::keybind::{Keybind, KeybindTrigger, default_keybinds};
 use crate::config::mousebind::{MouseAction, MouseBind, MouseContext, default_mousebinds};
 use crate::config::window_rules::WindowRule;
+use crate::view::snap::{
+    CubicBezier, DEFAULT_SNAP_OVERLAY_ANIMATION_MS, DEFAULT_SNAP_OVERLAY_CURVE,
+    MAX_SNAP_OVERLAY_ANIMATION_MS,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TearingMode {
@@ -464,6 +468,9 @@ pub struct RcXml {
     pub snap_corner_range: i32,
     pub snap_overlay_enabled: bool,
     pub snap_overlay_on_top: bool,
+    pub snap_overlay_animation_enabled: bool,
+    pub snap_overlay_animation_duration_ms: u64,
+    pub snap_overlay_animation_curve: CubicBezier,
     pub snap_top_maximize: bool,
     pub snap_tiling_events_mode: TilingEventsMode,
 
@@ -573,7 +580,10 @@ impl Default for RcXml {
             snap_range_outer: 10,
             snap_corner_range: 50,
             snap_overlay_enabled: true,
-            snap_overlay_on_top: false,
+            snap_overlay_on_top: true,
+            snap_overlay_animation_enabled: true,
+            snap_overlay_animation_duration_ms: DEFAULT_SNAP_OVERLAY_ANIMATION_MS,
+            snap_overlay_animation_curve: DEFAULT_SNAP_OVERLAY_CURVE,
             snap_top_maximize: true,
             snap_tiling_events_mode: TilingEventsMode::Always,
 
@@ -921,12 +931,17 @@ impl RcXml {
                         self.snap_overlay_enabled = parse_bool(en, true);
                     }
                     for oc in c.children().filter(|n| n.is_element()) {
-                        if oc.tag_name().name() == "placement" {
-                            self.snap_overlay_on_top =
-                                oc.text().unwrap_or("").trim().eq_ignore_ascii_case("above");
+                        match oc.tag_name().name() {
+                            "placement" => {
+                                self.snap_overlay_on_top =
+                                    !oc.text().unwrap_or("").trim().eq_ignore_ascii_case("below");
+                            }
+                            "animation" => self.parse_snap_animation(oc),
+                            _ => {}
                         }
                     }
                 }
+                "animation" => self.parse_snap_animation(c),
                 "topMaximize" => self.snap_top_maximize = parse_bool(text, true),
                 "notifyClient" => {
                     self.snap_tiling_events_mode = match text.to_ascii_lowercase().as_str() {
@@ -935,6 +950,70 @@ impl RcXml {
                         "edge" => TilingEventsMode::Edge,
                         _ => TilingEventsMode::Always,
                     };
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn parse_snap_animation(&mut self, node: Node) {
+        let mut saw_attr = false;
+        if let Some(en) = node.attribute("enabled") {
+            self.snap_overlay_animation_enabled = parse_bool(en, true);
+            saw_attr = true;
+        }
+        if let Some(dur) = node.attribute("duration") {
+            if let Ok(ms) = dur.trim().parse::<u64>() {
+                self.snap_overlay_animation_duration_ms = ms.min(MAX_SNAP_OVERLAY_ANIMATION_MS);
+            }
+            saw_attr = true;
+        }
+        if let Some(curve) = node.attribute("curve") {
+            if let Some(parsed) = CubicBezier::parse(curve) {
+                self.snap_overlay_animation_curve = parsed;
+            }
+            saw_attr = true;
+        }
+        let has_children = node.children().any(|n| n.is_element());
+        if !has_children && !saw_attr {
+            let text = node.text().unwrap_or("").trim();
+            if !text.is_empty() {
+                self.snap_overlay_animation_enabled = parse_bool(text, true);
+            }
+            return;
+        }
+        for ac in node.children().filter(|n| n.is_element()) {
+            let ctext = ac.text().unwrap_or("").trim();
+            match ac.tag_name().name() {
+                "enabled" => {
+                    self.snap_overlay_animation_enabled = parse_bool(ctext, true);
+                }
+                "duration" => {
+                    if let Ok(ms) = ctext.parse::<u64>() {
+                        self.snap_overlay_animation_duration_ms =
+                            ms.min(MAX_SNAP_OVERLAY_ANIMATION_MS);
+                    }
+                }
+                "curve" => {
+                    let from_attrs = (
+                        ac.attribute("x1").and_then(|s| s.trim().parse::<f64>().ok()),
+                        ac.attribute("y1").and_then(|s| s.trim().parse::<f64>().ok()),
+                        ac.attribute("x2").and_then(|s| s.trim().parse::<f64>().ok()),
+                        ac.attribute("y2").and_then(|s| s.trim().parse::<f64>().ok()),
+                    );
+                    if let (Some(x1), Some(y1), Some(x2), Some(y2)) = from_attrs {
+                        if x1.is_finite()
+                            && y1.is_finite()
+                            && x2.is_finite()
+                            && y2.is_finite()
+                            && (0.0..=1.0).contains(&x1)
+                            && (0.0..=1.0).contains(&x2)
+                        {
+                            self.snap_overlay_animation_curve = CubicBezier::new(x1, y1, x2, y2);
+                        }
+                    } else if let Some(parsed) = CubicBezier::parse(ctext) {
+                        self.snap_overlay_animation_curve = parsed;
+                    }
                 }
                 _ => {}
             }
@@ -1649,5 +1728,61 @@ mod tests {
             "window.titlebar.padding.height: 2147483647\nwindow.button.height: 2147483647\n",
         );
         assert!(theme.titlebar_height >= 18);
+    }
+
+    #[test]
+    fn snap_overlay_draws_above_windows_by_default() {
+        let rc = RcXml::default();
+        assert!(rc.snap_overlay_on_top);
+
+        let below = merge(
+            r#"<openbox_config><snapping><overlay><placement>below</placement></overlay></snapping></openbox_config>"#,
+        );
+        assert!(!below.snap_overlay_on_top);
+
+        let below_upper = merge(
+            r#"<openbox_config><snapping><overlay><placement>BELOW</placement></overlay></snapping></openbox_config>"#,
+        );
+        assert!(!below_upper.snap_overlay_on_top);
+
+        let above = merge(
+            r#"<openbox_config><snapping><overlay><placement>above</placement></overlay></snapping></openbox_config>"#,
+        );
+        assert!(above.snap_overlay_on_top);
+    }
+
+    #[test]
+    fn snap_overlay_animation_defaults_and_overrides() {
+        let rc = RcXml::default();
+        assert!(rc.snap_overlay_animation_enabled);
+        assert_eq!(rc.snap_overlay_animation_duration_ms, DEFAULT_SNAP_OVERLAY_ANIMATION_MS);
+        assert_eq!(rc.snap_overlay_animation_curve, DEFAULT_SNAP_OVERLAY_CURVE);
+
+        let disabled_text = merge(
+            r#"<openbox_config><snapping><animation>no</animation></snapping></openbox_config>"#,
+        );
+        assert!(!disabled_text.snap_overlay_animation_enabled);
+
+        let disabled_attr = merge(
+            r#"<openbox_config><snapping><overlay><animation enabled="false" duration="350" curve="cubic-bezier(0.2, 0.4, 0.6, 0.8)"/></overlay></snapping></openbox_config>"#,
+        );
+        assert!(!disabled_attr.snap_overlay_animation_enabled);
+        assert_eq!(disabled_attr.snap_overlay_animation_duration_ms, 350);
+        assert_eq!(
+            disabled_attr.snap_overlay_animation_curve,
+            CubicBezier::new(0.2, 0.4, 0.6, 0.8)
+        );
+
+        let children = merge(
+            r#"<openbox_config><snapping><animation><enabled>yes</enabled><duration>999999</duration><curve x1="0.1" y1="-0.2" x2="0.9" y2="1.2"/></animation></snapping></openbox_config>"#,
+        );
+        assert!(children.snap_overlay_animation_enabled);
+        assert_eq!(children.snap_overlay_animation_duration_ms, MAX_SNAP_OVERLAY_ANIMATION_MS);
+        assert_eq!(children.snap_overlay_animation_curve, CubicBezier::new(0.1, -0.2, 0.9, 1.2));
+
+        let invalid_curve = merge(
+            r#"<openbox_config><snapping><animation curve="cubic-bezier(2.0, 0.0, 0.5, 1.0)"><curve>bogus</curve></animation></snapping></openbox_config>"#,
+        );
+        assert_eq!(invalid_curve.snap_overlay_animation_curve, DEFAULT_SNAP_OVERLAY_CURVE);
     }
 }

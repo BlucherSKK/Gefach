@@ -62,7 +62,7 @@ use crate::theme::Theme;
 use crate::theme::font::FontRenderer;
 use crate::view::placement::place_window;
 use crate::view::snap::{
-    SnapEdge, apply_screen_edge_resistance, detect_snap_edge, outer_to_client_rect,
+    SnapEdge, SnapPreview, apply_screen_edge_resistance, detect_snap_edge, outer_to_client_rect,
     region_outer_geometry, snap_outer_geometry,
 };
 use crate::view::ssd::{ResizeEdge, SsdPart, hit_test_ssd};
@@ -228,7 +228,7 @@ pub struct GefachState {
     /// View currently moved by `xdg_toplevel_drag_v1`, if the drag is still positioning it.
     pub toplevel_drag_view: Option<u64>,
     pub interactive_resize: Option<InteractiveResize>,
-    pub snap_preview: Option<Rectangle<i32, Logical>>,
+    pub snap_preview: Option<SnapPreview>,
     pub pending_press: Option<PendingButtonPress>,
     pub last_click: Option<(
         crate::config::mousebind::MouseButton,
@@ -521,6 +521,10 @@ impl GefachState {
         self.mark_all_outputs_dirty();
     }
 
+    pub fn snap_preview_animating_rect(&self) -> Option<Rectangle<i32, Logical>> {
+        self.snap_preview.filter(|p| !p.animation_done).map(|p| p.target)
+    }
+
     pub fn next_timer_wait(&self) -> Option<Duration> {
         let now = Instant::now();
         let mut wait: Option<Duration> = None;
@@ -550,6 +554,9 @@ impl GefachState {
 
         if let Some(idx) = self.view_index_by_surface(surface) {
             let vid = self.views[idx].id;
+            if self.views[idx].toplevel.commit_pending_geometry() {
+                self.views[idx].mark_ssd_dirty();
+            }
             let unmapped = SurfaceData::of(surface).is_some_and(|data| {
                 let size = data.inner.lock().unwrap().logical_size();
                 size.w <= 0 || size.h <= 0
@@ -560,11 +567,22 @@ impl GefachState {
             self.place_view_if_needed(vid);
             self.note_view_size_changed(vid);
             if let Some(idx) = self.view_index_by_id(vid) {
-                let outer = self.views[idx].outer_geometry(&self.theme, &self.rc);
-                self.mark_rect_dirty(outer);
+                let prev = self.views[idx].last_damage_bounds;
+                let now = self.views[idx].damage_bounds(&self.theme, &self.rc);
+                self.views[idx].last_damage_bounds = Some(now);
+                if let Some(old) = prev {
+                    self.mark_rect_dirty(old);
+                }
+                self.mark_rect_dirty(now);
             } else {
                 self.mark_all_outputs_dirty();
             }
+            return;
+        }
+
+        if let Some(popup) = self.xdg_shell_state.popups.iter().find(|p| p.wl_surface == *surface) {
+            popup.commit_pending_geometry();
+            self.mark_all_outputs_dirty();
             return;
         }
 
@@ -794,6 +812,8 @@ impl GefachState {
 
     /// Recompute layout bounds & usable area for all outputs, and notify `zwlr_output_manager_v1`.
     pub fn refresh_outputs_and_notify(&mut self) {
+        let mut changed_outputs: Vec<(usize, Rectangle<i32, Logical>, Rectangle<i32, Logical>)> =
+            Vec::new();
         {
             let GefachState {
                 outputs,
@@ -801,9 +821,10 @@ impl GefachState {
                 ..
             } = self;
             let margins = &rc.margins;
-            for out in outputs {
+            for (oi, out) in outputs.iter_mut().enumerate() {
                 out.apply_state_to_wayland();
-                let out_sz = out.logical_geometry().size;
+                let out_geo = out.logical_geometry();
+                let out_sz = out_geo.size;
                 out.layer_map.arrange(out_sz);
                 let non_excl = out.layer_map.non_exclusive_zone();
 
@@ -816,7 +837,7 @@ impl GefachState {
                         non_excl.size,
                     )
                 } else {
-                    out.logical_geometry()
+                    out_geo
                 };
                 for m in margins {
                     let applies = match &m.output {
@@ -830,7 +851,60 @@ impl GefachState {
                         usable.size.h = (usable.size.h - m.top - m.bottom).max(1);
                     }
                 }
+                if out.usable_area != usable {
+                    changed_outputs.push((oi, usable, out_geo));
+                }
                 out.usable_area = usable;
+            }
+        }
+        if !changed_outputs.is_empty() {
+            let active_id = self.active_view_id;
+            for view_idx in 0..self.views.len() {
+                let Some(old_bounds) = self.views[view_idx].constrained_outer else {
+                    continue;
+                };
+                let center = Point::from((
+                    old_bounds.loc.x as f64 + old_bounds.size.w as f64 * 0.5,
+                    old_bounds.loc.y as f64 + old_bounds.size.h as f64 * 0.5,
+                ));
+                let Some(oi) = self.output_index_at_point(center) else {
+                    continue;
+                };
+                let Some(&(_, new_usable, out_geo)) =
+                    changed_outputs.iter().find(|(changed_oi, _, _)| *changed_oi == oi)
+                else {
+                    continue;
+                };
+                let view = &mut self.views[view_idx];
+                if view.fullscreen {
+                    view.constrained_outer = Some(out_geo);
+                    if view.location != out_geo.loc {
+                        view.location = out_geo.loc;
+                        view.send_configure(Some(view.id) == active_id, Some(out_geo.size));
+                        view.mark_ssd_dirty();
+                    }
+                } else if view.maximized.is_both() {
+                    let metrics = view.ssd_metrics(&self.theme, &self.rc);
+                    let client = outer_to_client_rect(new_usable, metrics);
+                    view.constrained_outer = Some(new_usable);
+                    if old_bounds != new_usable {
+                        view.location = client.loc;
+                        view.send_configure(Some(view.id) == active_id, Some(client.size));
+                        view.mark_ssd_dirty();
+                    }
+                } else if let Some(edge) = view.tiled {
+                    let metrics = view.ssd_metrics(&self.theme, &self.rc);
+                    let outer = snap_outer_geometry(edge, new_usable, self.rc.gap);
+                    let client = outer_to_client_rect(outer, metrics);
+                    view.constrained_outer = Some(outer);
+                    if old_bounds != outer {
+                        view.location = client.loc;
+                        view.send_configure(Some(view.id) == active_id, Some(client.size));
+                        view.mark_ssd_dirty();
+                    }
+                } else {
+                    view.constrained_outer = None;
+                }
             }
         }
         let cur = self.cursor_pos;
@@ -1614,7 +1688,7 @@ impl GefachState {
                     continue;
                 }
                 let metrics = view.ssd_metrics(&self.theme, &self.rc);
-                let client = view.client_geometry();
+                let client = view.display_client_geometry(&self.theme, &self.rc);
                 if let Some(part) =
                     hit_test_ssd(pt, client, view.shaded, metrics, &self.theme, &self.rc)
                 {
@@ -1845,6 +1919,7 @@ impl GefachState {
                     let saved = self.views[idx].natural_geometry;
                     self.views[idx].maximized = MaximizeState::default();
                     self.views[idx].tiled = None;
+                    self.views[idx].constrained_outer = None;
                     if let Some(nat) = saved {
                         self.views[idx].send_configure(true, Some(nat.size));
                         mv.start_location = Point::from((
@@ -1853,9 +1928,14 @@ impl GefachState {
                         ));
                         mv.start_cursor = cursor;
                         self.views[idx].location = mv.start_location;
+                    } else {
+                        self.views[idx].send_configure(true, None);
+                        mv.start_cursor = cursor;
+                        mv.start_location = self.views[idx].location;
                     }
                     self.views[idx].mark_ssd_dirty();
                 } else if !is_max {
+                    self.views[idx].constrained_outer = None;
                     let proposed_client =
                         Point::from((mv.start_location.x + dx, mv.start_location.y + dy));
                     let metrics = self.views[idx].ssd_metrics(&self.theme, &self.rc);
@@ -1878,7 +1958,16 @@ impl GefachState {
                     None
                 };
                 mv.pending_snap = snap_edge;
-                self.snap_preview = snap_edge.map(|e| snap_outer_geometry(e, usable, self.rc.gap));
+                self.snap_preview = match snap_edge {
+                    Some(edge) => {
+                        let target = snap_outer_geometry(edge, usable, self.rc.gap);
+                        match self.snap_preview {
+                            Some(prev) if prev.edge == edge && prev.target == target => Some(prev),
+                            _ => Some(SnapPreview::start(edge, target, Instant::now(), &self.rc)),
+                        }
+                    }
+                    None => None,
+                };
                 self.cursor_from_client = false;
                 self.cursor_icon = CursorIcon::Grabbing;
                 self.mark_desktop_dirty();
@@ -1918,6 +2007,7 @@ impl GefachState {
                 let loc_changed = self.views[idx].location != new_loc;
                 let size_changed = rz.last_configured_size != new_size;
                 if loc_changed || size_changed {
+                    self.views[idx].constrained_outer = None;
                     self.views[idx].location = new_loc;
                     if size_changed {
                         self.views[idx].send_configure(true, Some(new_size));
@@ -2088,6 +2178,7 @@ impl GefachState {
             return;
         }
         let cursor = self.cursor_pos;
+        self.views[idx].constrained_outer = None;
         self.views[idx].location =
             Point::from((cursor.x.round() as i32 - x_offset, cursor.y.round() as i32 - y_offset));
         self.views[idx].placed = true;
@@ -2145,6 +2236,7 @@ impl GefachState {
     pub fn start_resize(&mut self, view_id: u64, edges: ResizeEdge) {
         self.drop_center_hold(view_id);
         if let Some(idx) = self.view_index_by_id(view_id) {
+            self.views[idx].constrained_outer = None;
             let client = self.views[idx].client_geometry();
             self.interactive_resize = Some(InteractiveResize {
                 view_id,
@@ -2176,7 +2268,7 @@ impl GefachState {
         };
         let usable = self.usable_area_at(self.cursor_pos);
         if edge == SnapEdge::Maximize {
-            self.set_view_maximized(view_id, true, true);
+            self.set_view_maximized_in(view_id, true, true, Some(usable));
             return;
         }
         self.views[idx].save_natural_geometry();
@@ -2185,12 +2277,24 @@ impl GefachState {
         let metrics = self.views[idx].ssd_metrics(&self.theme, &self.rc);
         let outer = snap_outer_geometry(edge, usable, self.rc.gap);
         let client = outer_to_client_rect(outer, metrics);
+        self.views[idx].constrained_outer = Some(outer);
         self.views[idx].location = client.loc;
         self.views[idx].send_configure(Some(view_id) == self.active_view_id, Some(client.size));
         self.views[idx].mark_ssd_dirty();
+        self.mark_desktop_dirty();
     }
 
     pub fn set_view_maximized(&mut self, view_id: u64, horiz: bool, vert: bool) {
+        self.set_view_maximized_in(view_id, horiz, vert, None);
+    }
+
+    fn set_view_maximized_in(
+        &mut self,
+        view_id: u64,
+        horiz: bool,
+        vert: bool,
+        usable_override: Option<Rectangle<i32, Logical>>,
+    ) {
         let Some(idx) = self.view_index_by_id(view_id) else {
             return;
         };
@@ -2202,6 +2306,7 @@ impl GefachState {
             // Unmaximize
             self.views[idx].maximized = MaximizeState::default();
             self.views[idx].tiled = None;
+            self.views[idx].constrained_outer = None;
             if let Some(nat) = self.views[idx].natural_geometry.take() {
                 self.views[idx].location = nat.loc;
                 self.views[idx]
@@ -2210,17 +2315,18 @@ impl GefachState {
                 self.views[idx].send_configure(Some(view_id) == self.active_view_id, None);
             }
             self.views[idx].mark_ssd_dirty();
+            self.mark_desktop_dirty();
             return;
         }
 
-        let center = {
+        let usable = usable_override.unwrap_or_else(|| {
             let g = self.views[idx].client_geometry();
-            Point::from((
+            let center = Point::from((
                 g.loc.x as f64 + g.size.w as f64 * 0.5,
                 g.loc.y as f64 + g.size.h as f64 * 0.5,
-            ))
-        };
-        let usable = self.usable_area_at(center);
+            ));
+            self.usable_area_at(center)
+        });
         self.views[idx].save_natural_geometry();
         self.views[idx].maximized = target_state;
         self.views[idx].tiled = None;
@@ -2253,6 +2359,11 @@ impl GefachState {
             )),
         );
         let client = outer_to_client_rect(target_outer, metrics);
+        self.views[idx].constrained_outer = if horiz && vert {
+            Some(target_outer)
+        } else {
+            None
+        };
         self.views[idx].location = client.loc;
         self.views[idx].send_configure(Some(view_id) == self.active_view_id, Some(client.size));
         self.views[idx].mark_ssd_dirty();
@@ -2280,11 +2391,13 @@ impl GefachState {
                 .unwrap_or_else(|| Rectangle::new((0, 0).into(), (1280, 720).into()));
             self.views[idx].save_natural_geometry();
             self.views[idx].fullscreen = true;
+            self.views[idx].constrained_outer = Some(out_geo);
             self.views[idx].location = out_geo.loc;
             self.views[idx]
                 .send_configure(Some(view_id) == self.active_view_id, Some(out_geo.size));
         } else {
             self.views[idx].fullscreen = false;
+            self.views[idx].constrained_outer = None;
             if let Some(nat) = self.views[idx].natural_geometry.take() {
                 self.views[idx].location = nat.loc;
                 self.views[idx]
@@ -2520,6 +2633,7 @@ impl GefachState {
             } => {
                 if let Some(id) = vid {
                     if let Some(idx) = self.view_index_by_id(id) {
+                        self.views[idx].constrained_outer = None;
                         self.views[idx].location = Point::from((*x, *y));
                     }
                 }
@@ -2530,6 +2644,7 @@ impl GefachState {
             } => {
                 if let Some(id) = vid {
                     if let Some(idx) = self.view_index_by_id(id) {
+                        self.views[idx].constrained_outer = None;
                         self.views[idx].location.x += *x;
                         self.views[idx].location.y += *y;
                     }
@@ -2565,6 +2680,7 @@ impl GefachState {
                             let nw = width.unwrap_or(base_w).max(100);
                             let nh = height.unwrap_or(base_h).max(60);
                             let size = Size::from((nw, nh));
+                            self.views[idx].constrained_outer = None;
                             self.views[idx]
                                 .send_configure(Some(id) == self.active_view_id, Some(size));
                             self.views[idx].natural_geometry =
@@ -2584,6 +2700,7 @@ impl GefachState {
                 if let Some(id) = vid {
                     if let Some(idx) = self.view_index_by_id(id) {
                         let g = self.views[idx].client_geometry();
+                        self.views[idx].constrained_outer = None;
                         self.views[idx].location.x -= *left;
                         self.views[idx].location.y -= *top;
                         let nw = (g.size.w + *left + *right).max(100);
@@ -2775,13 +2892,17 @@ impl GefachState {
                         let usable = self.usable_area_at(self.cursor_pos);
                         if let Some(idx) = self.view_index_by_id(id) {
                             self.views[idx].save_natural_geometry();
+                            self.views[idx].maximized = MaximizeState::default();
+                            self.views[idx].tiled = None;
                             let metrics = self.views[idx].ssd_metrics(&self.theme, &self.rc);
                             let outer = region_outer_geometry(&reg, usable);
                             let client = outer_to_client_rect(outer, metrics);
+                            self.views[idx].constrained_outer = Some(outer);
                             self.views[idx].location = client.loc;
                             self.views[idx]
                                 .send_configure(Some(id) == self.active_view_id, Some(client.size));
                             self.views[idx].mark_ssd_dirty();
+                            self.mark_desktop_dirty();
                         }
                     }
                 }
@@ -2962,6 +3083,7 @@ impl GefachState {
                         let usable = self.outputs[oi].usable_area;
                         if let Some(idx) = self.view_index_by_id(id) {
                             let sz = self.views[idx].client_geometry().size;
+                            self.views[idx].constrained_outer = None;
                             self.views[idx].location = Point::from((
                                 usable.loc.x + (usable.size.w - sz.w).max(0) / 2,
                                 usable.loc.y + (usable.size.h - sz.h).max(0) / 2,
@@ -3021,6 +3143,7 @@ impl GefachState {
                             .max(min_y);
                         client.loc.x = client.loc.x.clamp(min_x, max_x);
                         client.loc.y = client.loc.y.clamp(min_y, max_y);
+                        self.views[idx].constrained_outer = None;
                         self.views[idx].location = client.loc;
                         self.views[idx]
                             .send_configure(Some(id) == self.active_view_id, Some(client.size));
@@ -3042,6 +3165,7 @@ impl GefachState {
                                 _ => PlacementPolicy::Cascade,
                             };
                         }
+                        self.views[idx].constrained_outer = None;
                         self.views[idx].placed = false;
                         self.place_view_if_needed(id);
                         self.rc.placement_policy = old;
@@ -3067,6 +3191,7 @@ impl GefachState {
                 if let Some(id) = vid {
                     let usable = self.usable_area_at(self.cursor_pos);
                     if let Some(idx) = self.view_index_by_id(id) {
+                        self.views[idx].constrained_outer = None;
                         let metrics = self.views[idx].ssd_metrics(&self.theme, &self.rc);
                         let sz = self.views[idx].client_geometry().size;
                         match direction.to_ascii_lowercase().as_str() {
@@ -3093,6 +3218,7 @@ impl GefachState {
             Action::MoveToCursor => {
                 if let Some(id) = vid {
                     if let Some(idx) = self.view_index_by_id(id) {
+                        self.views[idx].constrained_outer = None;
                         let sz = self.views[idx].client_geometry().size;
                         self.views[idx].location = Point::from((
                             self.cursor_pos.x.round() as i32 - sz.w / 2,
@@ -3176,6 +3302,7 @@ impl GefachState {
         }
         self.views[idx].maximized = MaximizeState::default();
         self.views[idx].tiled = None;
+        self.views[idx].constrained_outer = None;
         if let Some(nat) = self.views[idx].natural_geometry.take() {
             self.views[idx].location = nat.loc;
             let active = Some(id) == self.active_view_id;
@@ -3244,6 +3371,7 @@ impl GefachState {
         let outer_h = client_size.h + metrics.border_width * 2 + metrics.titlebar_height;
         let outer_x = usable.loc.x + (usable.size.w - outer_w) / 2;
         let outer_y = usable.loc.y + (usable.size.h - outer_h) / 2;
+        self.views[idx].constrained_outer = None;
         self.views[idx].location = Point::from((
             outer_x + metrics.border_width,
             outer_y + metrics.border_width + metrics.titlebar_height,
