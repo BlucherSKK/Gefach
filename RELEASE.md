@@ -1,19 +1,29 @@
-# Gefach 1.0.11
+# Gefach 1.0.12
 
-1.0.11 splits `<burnMyWindow>` activation into independent open and close toggles (`enable-on-open` and `enable-on-close`, both `no` by default), renames the smooth fire animation to `fire` (the new default theme), and turns `doom-fire` into a pixelated version of the same effect in both GLES2 and software renderers. An `rc.xml` from 1.0.0 through 1.0.10 still loads; if you enabled `<burnMyWindow>` in 1.0.10 with `<enable>yes</enable>`, switch to `<enable-on-open>yes</enable-on-open>` and/or `<enable-on-close>yes</enable-on-close>`. A compositor that is already running does not pick this up until it is replaced.
+1.0.12 trims the Arch Linux AUR package dependencies down to the libraries `gefach` actually links at runtime, fixes glibc-only allocator calls so Gefach builds cleanly against musl, and adds Alpine-based `x86_64-unknown-linux-musl` and `aarch64-unknown-linux-musl` release targets to the Linux release workflow. An `rc.xml` from 1.0.0 through 1.0.11 still loads. A compositor that is already running does not pick this up until it is replaced.
 
-## Burn-my-window
+## AUR packaging
 
-- Removed the single `enable` (`enabled`) option and text-only `<burnMyWindow>yes</burnMyWindow>` shorthand in favor of independent `enable-on-open` and `enable-on-close` toggles (both `no` by default, aliases `enableOnOpen`/`enable_on_open` and `enableOnClose`/`enable_on_close`), accepted as attributes or child elements. `Reconfigure` now clears only animations of the disabled direction and drops pending close snapshots when `enable-on-close` is off.
-- Renamed the previous smooth `doom-fire` animation to `fire` (`BurnMyWindowTheme::Fire`, now the default `<theme>`).
-- Reworked `doom-fire` (aliases `doom_fire`, `doomfire`) into a pixelated version of `fire` with chunky `4–12` px blocks, crisp `step` burn/scorch edges, binary fire opacity, and a 7-band retro palette, sharing `FIRE_FRAG_SRC` (`u_pixelated`) in `GlesRenderer` and `eval_fire_pixel` in `SoftwareRenderer` (with `+0.5` pixel-center sampling).
+- Trimmed `depends` in `gefach`, `gefach-bin`, and `gefach-update-wizard` to the direct runtime libraries (`glibc`, `libglvnd`, `libinput`, `mesa`, `seatd`, `systemd-libs`), dropping `foot`, `libdrm`, `wayland`, `ttf-dejavu`, and leftover `gcc-libs`.
+- Moved `python`, `wlr-randr`, and `ttf-font` to `optdepends` (alongside `xorg-xwayland`, `waybar`, `socat`, and `xdg-desktop-portal-wlr`): the compositor runs without Python or `wlr-randr` and falls back to its built-in bitmap font when no system TTF/OTF font is installed.
+- Reduced `gefach` `makedepends` to `rust`, removing unused `clang`, `base-devel` member `pkgconf`, and duplicate `cargo`.
+
+## Linux musl builds
+
+- Guarded glibc-only `mallopt` and `malloc_trim` calls in `src/runtime.rs` with `#[cfg(target_env = "gnu")]` while keeping `PR_SET_THP_DISABLE` active across all Linux builds.
+- Added `build-linux-x86_64-musl` and `build-linux-aarch64-musl` jobs (`rust:1-alpine`, `RUSTFLAGS="-C target-feature=-crt-static"`) to `.github/workflows/build-linux-x86_64.yml`, running unit, GLES surfaceless (`llvmpipe`), and protocol FSM tests before packaging and uploading release archives.
+- Updated `install.sh` to also detect binaries built under `target/{x86_64,aarch64}-unknown-linux-{gnu,musl}/release/`.
 
 ## Install
 
 Download one of these archives from the release and run `./install.sh`:
 
 - `gefach-<tag>-linux-x86_64.tar.gz` — glibc, x86_64. This is the archive `gefach-bin` on the AUR installs.
+- `gefach-<tag>-linux-x86_64-musl.tar.gz` — musl, x86_64.
 - `gefach-<tag>-linux-aarch64.tar.gz` — glibc, aarch64. This is the architecture of an IdeaPad Slim 5 on Snapdragon X1.
+- `gefach-<tag>-linux-aarch64-musl.tar.gz` — musl, aarch64.
+
+The musl binaries are dynamically linked against musl and the usual seat, input, and EGL libraries. They are not a static executable.
 
 ## Not in this release
 

@@ -24,17 +24,12 @@ URL = "https://github.com/BlucherSKK/Gefach"
 LICENSE = "GPL-3.0-only"
 ARCH = ["x86_64"]
 DEPENDS = [
-    "foot",
     "glibc",
-    "libdrm",
+    "libglvnd",
     "libinput",
     "mesa",
-    "python",
     "seatd",
     "systemd-libs",
-    "ttf-dejavu",
-    "wayland",
-    "wlr-randr",
 ]
 BACKUP = [
     "etc/xdg/gefach/rc.xml",
@@ -42,15 +37,16 @@ BACKUP = [
     "etc/xdg/gefach/themerc-override",
 ]
 MAKEDEPENDS = [
-    "cargo",
-    "clang",
-    "pkgconf",
     "rust",
 ]
 OPTDEPENDS = [
+    "python: for gefach-config-wizard and gefach-update-wizard",
+    "wlr-randr: live monitor probing and applying in gefach-config-wizard",
+    "ttf-font: antialiased system font for window titles, menus, and OSD (falls back to built-in bitmap font)",
     "waybar: status bar with keyboard layout widget",
     "socat: stream $GEFACH_LAYOUT_SOCKET to waybar",
     "xdg-desktop-portal-wlr: screen sharing and desktop portals",
+    "xorg-xwayland: X11 application support",
 ]
 OPTIONS = ["!lto"]
 OPTIONS_BIN = ["!strip"]

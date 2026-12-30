@@ -102,7 +102,10 @@ pick_first() {
 BIN_GEFACH="$(pick_first \
   "${SCRIPT_DIR}/bin/gefach" \
   "${SCRIPT_DIR}/target/release/gefach" \
-  "${SCRIPT_DIR}/target/x86_64-unknown-linux-gnu/release/gefach")" || {
+  "${SCRIPT_DIR}/target/x86_64-unknown-linux-gnu/release/gefach" \
+  "${SCRIPT_DIR}/target/x86_64-unknown-linux-musl/release/gefach" \
+  "${SCRIPT_DIR}/target/aarch64-unknown-linux-gnu/release/gefach" \
+  "${SCRIPT_DIR}/target/aarch64-unknown-linux-musl/release/gefach")" || {
   echo "ERROR: Built gefach binary not found. Run 'cargo build --release --bins' first or run from an extracted release archive." >&2
   exit 1
 }
@@ -110,7 +113,10 @@ BIN_GEFACH="$(pick_first \
 BIN_GEFNAG="$(pick_first \
   "${SCRIPT_DIR}/bin/gefnag" \
   "${SCRIPT_DIR}/target/release/gefnag" \
-  "${SCRIPT_DIR}/target/x86_64-unknown-linux-gnu/release/gefnag")" || {
+  "${SCRIPT_DIR}/target/x86_64-unknown-linux-gnu/release/gefnag" \
+  "${SCRIPT_DIR}/target/x86_64-unknown-linux-musl/release/gefnag" \
+  "${SCRIPT_DIR}/target/aarch64-unknown-linux-gnu/release/gefnag" \
+  "${SCRIPT_DIR}/target/aarch64-unknown-linux-musl/release/gefnag")" || {
   echo "ERROR: Built gefnag binary not found." >&2
   exit 1
 }

@@ -372,6 +372,184 @@ jobs:
           publish_aur_pkg "gefach" "source" "${SRC_SHA256}"
           publish_aur_pkg "gefach-bin" "bin" "${BIN_SHA256}"
 
+  build-linux-x86_64-musl:
+    name: Build (x86_64-unknown-linux-musl)
+    runs-on: ubuntu-latest
+    container: rust:1-alpine
+    defaults:
+      run:
+        shell: bash
+    env:
+      RUSTFLAGS: "-C target-feature=-crt-static"
+    steps:
+      - name: Install Alpine build dependencies
+        shell: sh
+        run: |
+          set -eu
+          if ! grep -q '/community' /etc/apk/repositories; then
+            ver="$(cut -d. -f1,2 /etc/alpine-release)"
+            echo "https://dl-cdn.alpinelinux.org/alpine/v${ver}/community" >> /etc/apk/repositories
+          fi
+          apk add --no-cache \
+            bash \
+            curl \
+            git \
+            python3 \
+            build-base \
+            pkgconf \
+            eudev-dev \
+            libinput-dev \
+            libseat-dev \
+            mesa-dev \
+            mesa-dri-gallium \
+            github-cli
+      - uses: actions/checkout@v4
+      - name: Prepare version from release notes
+        env:
+          OVERWRITE_RELEASE_MESSAGE: ${{ inputs.overwrite_release_message }}
+          NOTES_URL: ${{ inputs.url }}
+        run: |
+          set -euo pipefail
+          NOTES_FILE="RELEASE.md"
+          if [[ "${OVERWRITE_RELEASE_MESSAGE}" == "true" ]]; then
+            if [[ -z "${NOTES_URL}" ]]; then
+              echo "ERROR: Overwrite release message is checked, but url is empty" >&2
+              exit 1
+            fi
+            case "${NOTES_URL}" in
+              https://github.com/*/blob/*)
+                FETCH_URL="https://raw.githubusercontent.com/${NOTES_URL#https://github.com/}"
+                FETCH_URL="${FETCH_URL/\/blob\//\/}"
+                ;;
+              https://*|http://*) FETCH_URL="${NOTES_URL}" ;;
+              *)
+                echo "ERROR: url must be an http(s) address of a Markdown file, got '${NOTES_URL}'" >&2
+                exit 1
+                ;;
+            esac
+            NOTES_FILE="/tmp/gefach-release-notes.md"
+            curl -fsSL --retry 3 -o "${NOTES_FILE}" "${FETCH_URL}"
+          fi
+          TAG="$(python3 packaging/release_tag.py "${NOTES_FILE}")"
+          VERSION="${TAG#v}"
+          {
+            echo "TAG=${TAG}"
+            echo "VERSION=${VERSION}"
+            echo "GEFACH_VERSION=${VERSION}"
+          } >> "${GITHUB_ENV}"
+          if [[ "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.+][0-9A-Za-z.-]+)?$ ]]; then
+            python3 - "${VERSION}" <<'PY'
+          import re, sys
+          ver = sys.argv[1]
+          with open("Cargo.toml", "r", encoding="utf-8") as f:
+              toml = f.read()
+          toml_new, n = re.subn(
+              r'(?m)^(\s*name\s*=\s*"gefach"\s*\nversion\s*=\s*")[^"]+(")',
+              rf'\g<1>{ver}\g<2>',
+              toml,
+              count=1,
+          )
+          assert n == 1, "Failed to update gefach version in Cargo.toml"
+          with open("Cargo.toml", "w", encoding="utf-8") as f:
+              f.write(toml_new)
+          with open("Cargo.lock", "r", encoding="utf-8") as f:
+              lock = f.read()
+          lock_new, n = re.subn(
+              r'(?m)^(\[\[package\]\]\nname\s*=\s*"gefach"\nversion\s*=\s*")[^"]+(")',
+              rf'\g<1>{ver}\g<2>',
+              lock,
+              count=1,
+          )
+          assert n == 1, "Failed to update gefach version in Cargo.lock"
+          with open("Cargo.lock", "w", encoding="utf-8") as f:
+              f.write(lock_new)
+          PY
+          fi
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux-x86_64-musl
+      - name: Unit tests
+        run: cargo test --locked --no-default-features --lib --bins --test core_tests --test lifecycle_leak_tests --test proptest_invariants
+      - name: GLES surfaceless
+        env:
+          EGL_PLATFORM: surfaceless
+          LIBGL_ALWAYS_SOFTWARE: "1"
+          GALLIUM_DRIVER: llvmpipe
+        run: cargo test --locked --no-default-features --test gles_surfaceless_tests -- --test-threads=1
+      - name: Protocol FSM
+        run: cargo test --locked --no-default-features --test protocol_fsm_tests
+      - name: Build release binaries
+        run: cargo build --release --locked --bins --no-default-features
+      - name: Package release archive
+        run: |
+          set -euo pipefail
+          BIN="target/release/gefach"
+          OUT_VER="$("${BIN}" --version)"
+          echo "Binary version: ${OUT_VER}"
+          echo "${OUT_VER}" | grep -Fq "${VERSION}"
+          echo "=== ldd gefach ==="
+          ldd "${BIN}"
+          echo "=== ldd gefnag ==="
+          ldd target/release/gefnag
+          ! ldd "${BIN}" | grep -iE 'xkb|pixman'
+          ! ldd target/release/gefnag | grep -iE 'xkb|pixman'
+          ldd "${BIN}" | grep -qi 'musl'
+          PKG="gefach-${TAG}-linux-x86_64-musl"
+          STAGE="dist/${PKG}"
+          mkdir -p "${STAGE}/bin" "${STAGE}/etc/xdg/gefach" "${STAGE}/docs" \
+            "${STAGE}/share/wayland-sessions" "${STAGE}/share/xdg-desktop-portal" \
+            "${STAGE}/lib/systemd/user" "${STAGE}/share/icons/hicolor/scalable/apps" \
+            "${STAGE}/share/pixmaps"
+          install -m 0755 install.sh "${STAGE}/install.sh"
+          install -m 0755 "${BIN}" "${STAGE}/bin/gefach"
+          install -m 0755 target/release/gefnag "${STAGE}/bin/gefnag"
+          install -m 0755 clients/gefach-sensible-terminal "${STAGE}/bin/gefach-sensible-terminal"
+          install -m 0755 clients/gefach-config-wizard "${STAGE}/bin/gefach-config-wizard"
+          install -m 0755 clients/gefach-update-wizard "${STAGE}/bin/gefach-update-wizard"
+          install -m 0644 docs/rc.xml "${STAGE}/etc/xdg/gefach/rc.xml"
+          install -m 0644 docs/menu.xml "${STAGE}/etc/xdg/gefach/menu.xml"
+          install -m 0644 docs/themerc "${STAGE}/etc/xdg/gefach/themerc-override"
+          install -m 0644 docs/rc.xml "${STAGE}/docs/rc.xml"
+          install -m 0644 docs/menu.xml "${STAGE}/docs/menu.xml"
+          install -m 0644 docs/themerc "${STAGE}/docs/themerc"
+          install -m 0644 data/gefach.desktop "${STAGE}/share/wayland-sessions/gefach.desktop"
+          install -m 0644 data/gefach-portals.conf "${STAGE}/share/xdg-desktop-portal/gefach-portals.conf"
+          install -m 0644 data/gefach-session.target "${STAGE}/lib/systemd/user/gefach-session.target"
+          install -m 0644 data/gefach.svg "${STAGE}/share/icons/hicolor/scalable/apps/gefach.svg"
+          install -m 0644 data/gefach-symbolic.svg "${STAGE}/share/icons/hicolor/scalable/apps/gefach-symbolic.svg"
+          install -m 0644 data/gefach-logo.png "${STAGE}/share/pixmaps/gefach-logo.png"
+          install -m 0644 README.md "${STAGE}/README.md"
+          install -m 0644 README.ru.md "${STAGE}/README.ru.md"
+          install -m 0644 README.de.md "${STAGE}/README.de.md"
+          install -m 0644 LICENSE "${STAGE}/LICENSE"
+          tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
+          (cd dist && sha256sum "${PKG}.tar.gz" > "${PKG}.tar.gz.sha256")
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: gefach-${{ env.TAG }}-linux-x86_64-musl
+          path: |
+            dist/gefach-${{ env.TAG }}-linux-x86_64-musl.tar.gz
+            dist/gefach-${{ env.TAG }}-linux-x86_64-musl.tar.gz.sha256
+          if-no-files-found: error
+      - name: Upload to the GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          for attempt in $(seq 1 20); do
+            if gh release upload "${TAG}" \
+              "dist/gefach-${TAG}-linux-x86_64-musl.tar.gz" \
+              "dist/gefach-${TAG}-linux-x86_64-musl.tar.gz.sha256" \
+              --clobber; then
+              exit 0
+            fi
+            echo "Release ${TAG} is not ready yet (attempt ${attempt})."
+            sleep 15
+          done
+          echo "ERROR: could not upload the x86_64 musl archive to ${TAG}" >&2
+          exit 1
+
 
   build-linux-aarch64:
     name: Build (aarch64-unknown-linux-gnu)
@@ -524,5 +702,183 @@ jobs:
             sleep 15
           done
           echo "ERROR: could not upload the aarch64 archive to ${TAG}" >&2
+          exit 1
+
+  build-linux-aarch64-musl:
+    name: Build (aarch64-unknown-linux-musl)
+    runs-on: ubuntu-24.04-arm
+    container: rust:1-alpine
+    defaults:
+      run:
+        shell: bash
+    env:
+      RUSTFLAGS: "-C target-feature=-crt-static"
+    steps:
+      - name: Install Alpine build dependencies
+        shell: sh
+        run: |
+          set -eu
+          if ! grep -q '/community' /etc/apk/repositories; then
+            ver="$(cut -d. -f1,2 /etc/alpine-release)"
+            echo "https://dl-cdn.alpinelinux.org/alpine/v${ver}/community" >> /etc/apk/repositories
+          fi
+          apk add --no-cache \
+            bash \
+            curl \
+            git \
+            python3 \
+            build-base \
+            pkgconf \
+            eudev-dev \
+            libinput-dev \
+            libseat-dev \
+            mesa-dev \
+            mesa-dri-gallium \
+            github-cli
+      - uses: actions/checkout@v4
+      - name: Prepare version from release notes
+        env:
+          OVERWRITE_RELEASE_MESSAGE: ${{ inputs.overwrite_release_message }}
+          NOTES_URL: ${{ inputs.url }}
+        run: |
+          set -euo pipefail
+          NOTES_FILE="RELEASE.md"
+          if [[ "${OVERWRITE_RELEASE_MESSAGE}" == "true" ]]; then
+            if [[ -z "${NOTES_URL}" ]]; then
+              echo "ERROR: Overwrite release message is checked, but url is empty" >&2
+              exit 1
+            fi
+            case "${NOTES_URL}" in
+              https://github.com/*/blob/*)
+                FETCH_URL="https://raw.githubusercontent.com/${NOTES_URL#https://github.com/}"
+                FETCH_URL="${FETCH_URL/\/blob\//\/}"
+                ;;
+              https://*|http://*) FETCH_URL="${NOTES_URL}" ;;
+              *)
+                echo "ERROR: url must be an http(s) address of a Markdown file, got '${NOTES_URL}'" >&2
+                exit 1
+                ;;
+            esac
+            NOTES_FILE="/tmp/gefach-release-notes.md"
+            curl -fsSL --retry 3 -o "${NOTES_FILE}" "${FETCH_URL}"
+          fi
+          TAG="$(python3 packaging/release_tag.py "${NOTES_FILE}")"
+          VERSION="${TAG#v}"
+          {
+            echo "TAG=${TAG}"
+            echo "VERSION=${VERSION}"
+            echo "GEFACH_VERSION=${VERSION}"
+          } >> "${GITHUB_ENV}"
+          if [[ "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.+][0-9A-Za-z.-]+)?$ ]]; then
+            python3 - "${VERSION}" <<'PY'
+          import re, sys
+          ver = sys.argv[1]
+          with open("Cargo.toml", "r", encoding="utf-8") as f:
+              toml = f.read()
+          toml_new, n = re.subn(
+              r'(?m)^(\s*name\s*=\s*"gefach"\s*\nversion\s*=\s*")[^"]+(")',
+              rf'\g<1>{ver}\g<2>',
+              toml,
+              count=1,
+          )
+          assert n == 1, "Failed to update gefach version in Cargo.toml"
+          with open("Cargo.toml", "w", encoding="utf-8") as f:
+              f.write(toml_new)
+          with open("Cargo.lock", "r", encoding="utf-8") as f:
+              lock = f.read()
+          lock_new, n = re.subn(
+              r'(?m)^(\[\[package\]\]\nname\s*=\s*"gefach"\nversion\s*=\s*")[^"]+(")',
+              rf'\g<1>{ver}\g<2>',
+              lock,
+              count=1,
+          )
+          assert n == 1, "Failed to update gefach version in Cargo.lock"
+          with open("Cargo.lock", "w", encoding="utf-8") as f:
+              f.write(lock_new)
+          PY
+          fi
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: linux-aarch64-musl
+      - name: Unit tests
+        run: cargo test --locked --no-default-features --lib --bins --test core_tests --test lifecycle_leak_tests --test proptest_invariants
+      - name: GLES surfaceless
+        env:
+          EGL_PLATFORM: surfaceless
+          LIBGL_ALWAYS_SOFTWARE: "1"
+          GALLIUM_DRIVER: llvmpipe
+        run: cargo test --locked --no-default-features --test gles_surfaceless_tests -- --test-threads=1
+      - name: Protocol FSM
+        run: cargo test --locked --no-default-features --test protocol_fsm_tests
+      - name: Build release binaries
+        run: cargo build --release --locked --bins --no-default-features
+      - name: Package release archive
+        run: |
+          set -euo pipefail
+          BIN="target/release/gefach"
+          OUT_VER="$("${BIN}" --version)"
+          echo "Binary version: ${OUT_VER}"
+          echo "${OUT_VER}" | grep -Fq "${VERSION}"
+          echo "=== ldd gefach ==="
+          ldd "${BIN}"
+          echo "=== ldd gefnag ==="
+          ldd target/release/gefnag
+          ! ldd "${BIN}" | grep -iE 'xkb|pixman'
+          ! ldd target/release/gefnag | grep -iE 'xkb|pixman'
+          ldd "${BIN}" | grep -qi 'musl'
+          PKG="gefach-${TAG}-linux-aarch64-musl"
+          STAGE="dist/${PKG}"
+          mkdir -p "${STAGE}/bin" "${STAGE}/etc/xdg/gefach" "${STAGE}/docs" \
+            "${STAGE}/share/wayland-sessions" "${STAGE}/share/xdg-desktop-portal" \
+            "${STAGE}/lib/systemd/user" "${STAGE}/share/icons/hicolor/scalable/apps" \
+            "${STAGE}/share/pixmaps"
+          install -m 0755 install.sh "${STAGE}/install.sh"
+          install -m 0755 "${BIN}" "${STAGE}/bin/gefach"
+          install -m 0755 target/release/gefnag "${STAGE}/bin/gefnag"
+          install -m 0755 clients/gefach-sensible-terminal "${STAGE}/bin/gefach-sensible-terminal"
+          install -m 0755 clients/gefach-config-wizard "${STAGE}/bin/gefach-config-wizard"
+          install -m 0755 clients/gefach-update-wizard "${STAGE}/bin/gefach-update-wizard"
+          install -m 0644 docs/rc.xml "${STAGE}/etc/xdg/gefach/rc.xml"
+          install -m 0644 docs/menu.xml "${STAGE}/etc/xdg/gefach/menu.xml"
+          install -m 0644 docs/themerc "${STAGE}/etc/xdg/gefach/themerc-override"
+          install -m 0644 docs/rc.xml "${STAGE}/docs/rc.xml"
+          install -m 0644 docs/menu.xml "${STAGE}/docs/menu.xml"
+          install -m 0644 docs/themerc "${STAGE}/docs/themerc"
+          install -m 0644 data/gefach.desktop "${STAGE}/share/wayland-sessions/gefach.desktop"
+          install -m 0644 data/gefach-portals.conf "${STAGE}/share/xdg-desktop-portal/gefach-portals.conf"
+          install -m 0644 data/gefach-session.target "${STAGE}/lib/systemd/user/gefach-session.target"
+          install -m 0644 data/gefach.svg "${STAGE}/share/icons/hicolor/scalable/apps/gefach.svg"
+          install -m 0644 data/gefach-symbolic.svg "${STAGE}/share/icons/hicolor/scalable/apps/gefach-symbolic.svg"
+          install -m 0644 data/gefach-logo.png "${STAGE}/share/pixmaps/gefach-logo.png"
+          install -m 0644 README.md "${STAGE}/README.md"
+          install -m 0644 README.ru.md "${STAGE}/README.ru.md"
+          install -m 0644 README.de.md "${STAGE}/README.de.md"
+          install -m 0644 LICENSE "${STAGE}/LICENSE"
+          tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
+          (cd dist && sha256sum "${PKG}.tar.gz" > "${PKG}.tar.gz.sha256")
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: gefach-${{ env.TAG }}-linux-aarch64-musl
+          path: |
+            dist/gefach-${{ env.TAG }}-linux-aarch64-musl.tar.gz
+            dist/gefach-${{ env.TAG }}-linux-aarch64-musl.tar.gz.sha256
+          if-no-files-found: error
+      - name: Upload to the GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          for attempt in $(seq 1 20); do
+            if gh release upload "${TAG}" \
+              "dist/gefach-${TAG}-linux-aarch64-musl.tar.gz" \
+              "dist/gefach-${TAG}-linux-aarch64-musl.tar.gz.sha256" \
+              --clobber; then
+              exit 0
+            fi
+            echo "Release ${TAG} is not ready yet (attempt ${attempt})."
+            sleep 15
+          done
+          echo "ERROR: could not upload the aarch64 musl archive to ${TAG}" >&2
           exit 1
 

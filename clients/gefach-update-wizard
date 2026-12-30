@@ -213,11 +213,15 @@ pkgdesc='Lightweight pure-Rust Wayland stacking compositor (custom DRM/GBM/EGL/G
 arch=('x86_64')
 url='https://github.com/${REPO}'
 license=('GPL-3.0-only')
-depends=('foot' 'glibc' 'gcc-libs' 'libdrm' 'libinput' 'mesa' 'python' 'seatd' 'systemd-libs' 'ttf-dejavu' 'wayland' 'wlr-randr')
+depends=('glibc' 'libglvnd' 'libinput' 'mesa' 'seatd' 'systemd-libs')
 optdepends=(
+  'python: for gefach-config-wizard and gefach-update-wizard'
+  'wlr-randr: live monitor probing and applying in gefach-config-wizard'
+  'ttf-font: antialiased system font for window titles, menus, and OSD (falls back to built-in bitmap font)'
   'waybar: status bar with keyboard layout widget'
   'socat: stream \$GEFACH_LAYOUT_SOCKET to waybar'
   'xdg-desktop-portal-wlr: screen sharing and desktop portals'
+  'xorg-xwayland: X11 application support'
 )
 provides=('gefach')
 conflicts=('gefach')

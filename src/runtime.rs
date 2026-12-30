@@ -22,8 +22,11 @@
 pub fn tighten_process_allocator() {
     unsafe {
         libc::prctl(libc::PR_SET_THP_DISABLE, 1, 0, 0, 0);
-        libc::mallopt(libc::M_ARENA_MAX, 2);
-        libc::mallopt(libc::M_MMAP_THRESHOLD, 64 * 1024);
+        #[cfg(target_env = "gnu")]
+        {
+            libc::mallopt(libc::M_ARENA_MAX, 2);
+            libc::mallopt(libc::M_MMAP_THRESHOLD, 64 * 1024);
+        }
     }
 }
 
@@ -36,6 +39,7 @@ pub fn enable_thp_for_child() {
 
 /// Return free heap pages to the kernel after a cold transition.
 pub fn trim_heap() {
+    #[cfg(target_env = "gnu")]
     unsafe {
         libc::malloc_trim(0);
     }
