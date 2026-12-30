@@ -375,34 +375,7 @@ jobs:
   build-linux-x86_64-musl:
     name: Build (x86_64-unknown-linux-musl)
     runs-on: ubuntu-latest
-    container: rust:1-alpine
-    defaults:
-      run:
-        shell: bash
-    env:
-      RUSTFLAGS: "-C target-feature=-crt-static"
     steps:
-      - name: Install Alpine build dependencies
-        shell: sh
-        run: |
-          set -eu
-          if ! grep -q '/community' /etc/apk/repositories; then
-            ver="$(cut -d. -f1,2 /etc/alpine-release)"
-            echo "https://dl-cdn.alpinelinux.org/alpine/v${ver}/community" >> /etc/apk/repositories
-          fi
-          apk add --no-cache \
-            bash \
-            curl \
-            git \
-            python3 \
-            build-base \
-            pkgconf \
-            eudev-dev \
-            libinput-dev \
-            libseat-dev \
-            mesa-dev \
-            mesa-dri-gallium \
-            github-cli
       - uses: actions/checkout@v4
       - name: Prepare version from release notes
         env:
@@ -465,35 +438,79 @@ jobs:
               f.write(lock_new)
           PY
           fi
-      - uses: Swatinem/rust-cache@v2
+      - name: Cache Cargo registry and musl build
+        uses: actions/cache@v4
         with:
-          shared-key: linux-x86_64-musl
-      - name: Unit tests
-        run: cargo test --locked --no-default-features --lib --bins --test core_tests --test lifecycle_leak_tests --test proptest_invariants
-      - name: GLES surfaceless
-        env:
-          EGL_PLATFORM: surfaceless
-          LIBGL_ALWAYS_SOFTWARE: "1"
-          GALLIUM_DRIVER: llvmpipe
-        run: cargo test --locked --no-default-features --test gles_surfaceless_tests -- --test-threads=1
-      - name: Protocol FSM
-        run: cargo test --locked --no-default-features --test protocol_fsm_tests
-      - name: Build release binaries
-        run: cargo build --release --locked --bins --no-default-features
+          path: |
+            .musl-cache/cargo-registry/index
+            .musl-cache/cargo-registry/cache
+            .musl-cache/cargo-git/db
+            target-musl
+          key: musl-x86_64-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            musl-x86_64-
+      - name: Test, build, and verify in Alpine (musl)
+        run: |
+          set -euo pipefail
+          mkdir -p .musl-cache/cargo-registry .musl-cache/cargo-git target-musl
+          docker run --rm \
+            -v "${PWD}:/work" \
+            -v "${PWD}/.musl-cache/cargo-registry:/usr/local/cargo/registry" \
+            -v "${PWD}/.musl-cache/cargo-git:/usr/local/cargo/git" \
+            -w /work \
+            -e CARGO_TARGET_DIR=/work/target-musl \
+            -e CARGO_TERM_COLOR=always \
+            -e RUSTFLAGS="-C target-feature=-crt-static" \
+            -e GEFACH_VERSION="${VERSION}" \
+            -e EXPECTED_VERSION="${VERSION}" \
+            -e HOST_UID="$(id -u)" \
+            -e HOST_GID="$(id -g)" \
+            rust:1-alpine sh -eu -c '
+              trap "chown -R \"${HOST_UID}:${HOST_GID}\" /work/.musl-cache /work/target-musl 2>/dev/null || true" EXIT
+              if ! grep -q "/community" /etc/apk/repositories; then
+                ver="$(cut -d. -f1,2 /etc/alpine-release)"
+                echo "https://dl-cdn.alpinelinux.org/alpine/v${ver}/community" >> /etc/apk/repositories
+              fi
+              apk add --no-cache \
+                build-base \
+                pkgconf \
+                eudev-dev \
+                libinput-dev \
+                libseat-dev \
+                mesa-dev \
+                mesa-dri-gallium
+
+              echo "=== Unit tests ==="
+              cargo test --locked --no-default-features --lib --bins \
+                --test core_tests --test lifecycle_leak_tests --test proptest_invariants
+
+              echo "=== GLES surfaceless ==="
+              EGL_PLATFORM=surfaceless LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe \
+                cargo test --locked --no-default-features --test gles_surfaceless_tests -- --test-threads=1
+
+              echo "=== Protocol FSM ==="
+              cargo test --locked --no-default-features --test protocol_fsm_tests
+
+              echo "=== Build release binaries ==="
+              cargo build --release --locked --bins --no-default-features
+
+              echo "=== Verify version and linkage ==="
+              BIN="/work/target-musl/release/gefach"
+              GEFNAG="/work/target-musl/release/gefnag"
+              OUT_VER="$("${BIN}" --version)"
+              echo "Binary version: ${OUT_VER}"
+              echo "${OUT_VER}" | grep -Fq "${EXPECTED_VERSION}"
+              echo "=== ldd gefach ==="
+              ldd "${BIN}"
+              echo "=== ldd gefnag ==="
+              ldd "${GEFNAG}"
+              ! ldd "${BIN}" | grep -iE "xkb|pixman"
+              ! ldd "${GEFNAG}" | grep -iE "xkb|pixman"
+              ldd "${BIN}" | grep -qi "musl"
+            '
       - name: Package release archive
         run: |
           set -euo pipefail
-          BIN="target/release/gefach"
-          OUT_VER="$("${BIN}" --version)"
-          echo "Binary version: ${OUT_VER}"
-          echo "${OUT_VER}" | grep -Fq "${VERSION}"
-          echo "=== ldd gefach ==="
-          ldd "${BIN}"
-          echo "=== ldd gefnag ==="
-          ldd target/release/gefnag
-          ! ldd "${BIN}" | grep -iE 'xkb|pixman'
-          ! ldd target/release/gefnag | grep -iE 'xkb|pixman'
-          ldd "${BIN}" | grep -qi 'musl'
           PKG="gefach-${TAG}-linux-x86_64-musl"
           STAGE="dist/${PKG}"
           mkdir -p "${STAGE}/bin" "${STAGE}/etc/xdg/gefach" "${STAGE}/docs" \
@@ -501,8 +518,8 @@ jobs:
             "${STAGE}/lib/systemd/user" "${STAGE}/share/icons/hicolor/scalable/apps" \
             "${STAGE}/share/pixmaps"
           install -m 0755 install.sh "${STAGE}/install.sh"
-          install -m 0755 "${BIN}" "${STAGE}/bin/gefach"
-          install -m 0755 target/release/gefnag "${STAGE}/bin/gefnag"
+          install -m 0755 target-musl/release/gefach "${STAGE}/bin/gefach"
+          install -m 0755 target-musl/release/gefnag "${STAGE}/bin/gefnag"
           install -m 0755 clients/gefach-sensible-terminal "${STAGE}/bin/gefach-sensible-terminal"
           install -m 0755 clients/gefach-config-wizard "${STAGE}/bin/gefach-config-wizard"
           install -m 0755 clients/gefach-update-wizard "${STAGE}/bin/gefach-update-wizard"
@@ -707,34 +724,7 @@ jobs:
   build-linux-aarch64-musl:
     name: Build (aarch64-unknown-linux-musl)
     runs-on: ubuntu-24.04-arm
-    container: rust:1-alpine
-    defaults:
-      run:
-        shell: bash
-    env:
-      RUSTFLAGS: "-C target-feature=-crt-static"
     steps:
-      - name: Install Alpine build dependencies
-        shell: sh
-        run: |
-          set -eu
-          if ! grep -q '/community' /etc/apk/repositories; then
-            ver="$(cut -d. -f1,2 /etc/alpine-release)"
-            echo "https://dl-cdn.alpinelinux.org/alpine/v${ver}/community" >> /etc/apk/repositories
-          fi
-          apk add --no-cache \
-            bash \
-            curl \
-            git \
-            python3 \
-            build-base \
-            pkgconf \
-            eudev-dev \
-            libinput-dev \
-            libseat-dev \
-            mesa-dev \
-            mesa-dri-gallium \
-            github-cli
       - uses: actions/checkout@v4
       - name: Prepare version from release notes
         env:
@@ -797,35 +787,79 @@ jobs:
               f.write(lock_new)
           PY
           fi
-      - uses: Swatinem/rust-cache@v2
+      - name: Cache Cargo registry and musl build
+        uses: actions/cache@v4
         with:
-          shared-key: linux-aarch64-musl
-      - name: Unit tests
-        run: cargo test --locked --no-default-features --lib --bins --test core_tests --test lifecycle_leak_tests --test proptest_invariants
-      - name: GLES surfaceless
-        env:
-          EGL_PLATFORM: surfaceless
-          LIBGL_ALWAYS_SOFTWARE: "1"
-          GALLIUM_DRIVER: llvmpipe
-        run: cargo test --locked --no-default-features --test gles_surfaceless_tests -- --test-threads=1
-      - name: Protocol FSM
-        run: cargo test --locked --no-default-features --test protocol_fsm_tests
-      - name: Build release binaries
-        run: cargo build --release --locked --bins --no-default-features
+          path: |
+            .musl-cache/cargo-registry/index
+            .musl-cache/cargo-registry/cache
+            .musl-cache/cargo-git/db
+            target-musl
+          key: musl-aarch64-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            musl-aarch64-
+      - name: Test, build, and verify in Alpine (musl)
+        run: |
+          set -euo pipefail
+          mkdir -p .musl-cache/cargo-registry .musl-cache/cargo-git target-musl
+          docker run --rm \
+            -v "${PWD}:/work" \
+            -v "${PWD}/.musl-cache/cargo-registry:/usr/local/cargo/registry" \
+            -v "${PWD}/.musl-cache/cargo-git:/usr/local/cargo/git" \
+            -w /work \
+            -e CARGO_TARGET_DIR=/work/target-musl \
+            -e CARGO_TERM_COLOR=always \
+            -e RUSTFLAGS="-C target-feature=-crt-static" \
+            -e GEFACH_VERSION="${VERSION}" \
+            -e EXPECTED_VERSION="${VERSION}" \
+            -e HOST_UID="$(id -u)" \
+            -e HOST_GID="$(id -g)" \
+            rust:1-alpine sh -eu -c '
+              trap "chown -R \"${HOST_UID}:${HOST_GID}\" /work/.musl-cache /work/target-musl 2>/dev/null || true" EXIT
+              if ! grep -q "/community" /etc/apk/repositories; then
+                ver="$(cut -d. -f1,2 /etc/alpine-release)"
+                echo "https://dl-cdn.alpinelinux.org/alpine/v${ver}/community" >> /etc/apk/repositories
+              fi
+              apk add --no-cache \
+                build-base \
+                pkgconf \
+                eudev-dev \
+                libinput-dev \
+                libseat-dev \
+                mesa-dev \
+                mesa-dri-gallium
+
+              echo "=== Unit tests ==="
+              cargo test --locked --no-default-features --lib --bins \
+                --test core_tests --test lifecycle_leak_tests --test proptest_invariants
+
+              echo "=== GLES surfaceless ==="
+              EGL_PLATFORM=surfaceless LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe \
+                cargo test --locked --no-default-features --test gles_surfaceless_tests -- --test-threads=1
+
+              echo "=== Protocol FSM ==="
+              cargo test --locked --no-default-features --test protocol_fsm_tests
+
+              echo "=== Build release binaries ==="
+              cargo build --release --locked --bins --no-default-features
+
+              echo "=== Verify version and linkage ==="
+              BIN="/work/target-musl/release/gefach"
+              GEFNAG="/work/target-musl/release/gefnag"
+              OUT_VER="$("${BIN}" --version)"
+              echo "Binary version: ${OUT_VER}"
+              echo "${OUT_VER}" | grep -Fq "${EXPECTED_VERSION}"
+              echo "=== ldd gefach ==="
+              ldd "${BIN}"
+              echo "=== ldd gefnag ==="
+              ldd "${GEFNAG}"
+              ! ldd "${BIN}" | grep -iE "xkb|pixman"
+              ! ldd "${GEFNAG}" | grep -iE "xkb|pixman"
+              ldd "${BIN}" | grep -qi "musl"
+            '
       - name: Package release archive
         run: |
           set -euo pipefail
-          BIN="target/release/gefach"
-          OUT_VER="$("${BIN}" --version)"
-          echo "Binary version: ${OUT_VER}"
-          echo "${OUT_VER}" | grep -Fq "${VERSION}"
-          echo "=== ldd gefach ==="
-          ldd "${BIN}"
-          echo "=== ldd gefnag ==="
-          ldd target/release/gefnag
-          ! ldd "${BIN}" | grep -iE 'xkb|pixman'
-          ! ldd target/release/gefnag | grep -iE 'xkb|pixman'
-          ldd "${BIN}" | grep -qi 'musl'
           PKG="gefach-${TAG}-linux-aarch64-musl"
           STAGE="dist/${PKG}"
           mkdir -p "${STAGE}/bin" "${STAGE}/etc/xdg/gefach" "${STAGE}/docs" \
@@ -833,8 +867,8 @@ jobs:
             "${STAGE}/lib/systemd/user" "${STAGE}/share/icons/hicolor/scalable/apps" \
             "${STAGE}/share/pixmaps"
           install -m 0755 install.sh "${STAGE}/install.sh"
-          install -m 0755 "${BIN}" "${STAGE}/bin/gefach"
-          install -m 0755 target/release/gefnag "${STAGE}/bin/gefnag"
+          install -m 0755 target-musl/release/gefach "${STAGE}/bin/gefach"
+          install -m 0755 target-musl/release/gefnag "${STAGE}/bin/gefnag"
           install -m 0755 clients/gefach-sensible-terminal "${STAGE}/bin/gefach-sensible-terminal"
           install -m 0755 clients/gefach-config-wizard "${STAGE}/bin/gefach-config-wizard"
           install -m 0755 clients/gefach-update-wizard "${STAGE}/bin/gefach-update-wizard"
