@@ -1,12 +1,12 @@
-# Gefach 1.0.10
+# Gefach 1.0.11
 
-1.0.10 adds optional burn-my-window open/close window animations via a top-level `<burnMyWindow>` block in `rc.xml` (disabled by default) with the `doom-fire` theme in both GLES2 and software renderers. An `rc.xml` from 1.0.0 through 1.0.9 still loads. A compositor that is already running does not pick this up until it is replaced.
+1.0.11 splits `<burnMyWindow>` activation into independent open and close toggles (`enable-on-open` and `enable-on-close`, both `no` by default), renames the smooth fire animation to `fire` (the new default theme), and turns `doom-fire` into a pixelated version of the same effect in both GLES2 and software renderers. An `rc.xml` from 1.0.0 through 1.0.10 still loads; if you enabled `<burnMyWindow>` in 1.0.10 with `<enable>yes</enable>`, switch to `<enable-on-open>yes</enable-on-open>` and/or `<enable-on-close>yes</enable-on-close>`. A compositor that is already running does not pick this up until it is replaced.
 
 ## Burn-my-window
 
-- Added top-level `<burnMyWindow>` configuration block (aliases `<burn-my-window>`, `<burnMyWindows>`, `<burn-my-windows>`) with `enable` (`no` by default, alias `enabled`), `theme` (`doom-fire`), and `duration` (`600` ms default, clamped to `10000`, `0` disables), accepted as attributes or child elements.
-- Added the `doom-fire` GLSL ES 1.00 fragment shader in `GlesRenderer` with offscreen FBO capture (preserving the active FBO and viewport, pre-baking closing windows before dead-surface texture eviction on multi-monitor/multi-GPU setups) and a matching CPU fallback in `SoftwareRenderer`.
-- Handled open and close lifecycles for Wayland (`xdg_toplevel`, subsurfaces, null-buffer unmap before destroy, client disconnects) and `Xwayland`, skipping minimized and off-workspace windows and clearing active effects on `Reconfigure`.
+- Removed the single `enable` (`enabled`) option and text-only `<burnMyWindow>yes</burnMyWindow>` shorthand in favor of independent `enable-on-open` and `enable-on-close` toggles (both `no` by default, aliases `enableOnOpen`/`enable_on_open` and `enableOnClose`/`enable_on_close`), accepted as attributes or child elements. `Reconfigure` now clears only animations of the disabled direction and drops pending close snapshots when `enable-on-close` is off.
+- Renamed the previous smooth `doom-fire` animation to `fire` (`BurnMyWindowTheme::Fire`, now the default `<theme>`).
+- Reworked `doom-fire` (aliases `doom_fire`, `doomfire`) into a pixelated version of `fire` with chunky `4–12` px blocks, crisp `step` burn/scorch edges, binary fire opacity, and a 7-band retro palette, sharing `FIRE_FRAG_SRC` (`u_pixelated`) in `GlesRenderer` and `eval_fire_pixel` in `SoftwareRenderer` (with `+0.5` pixel-center sampling).
 
 ## Install
 

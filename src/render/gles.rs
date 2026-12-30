@@ -30,8 +30,7 @@ use wayland_server::protocol::wl_surface::WlSurface;
 
 use crate::render::RenderItem;
 use crate::render::burn::{
-    BurnAnimation, BurnDirection, BurnMyWindowTheme, BurnSource, BurnWindowSnapshot,
-    DOOM_FIRE_FRAG_SRC,
+    BurnAnimation, BurnDirection, BurnMyWindowTheme, BurnSource, BurnWindowSnapshot, FIRE_FRAG_SRC,
 };
 use crate::render::egl::{EGLImageKHR, EglDevice, create_glow_context};
 use crate::types::{Color32F, Fourcc, Logical, PixelBuffer, Rectangle, Transform};
@@ -138,7 +137,7 @@ pub struct GlesRenderer {
     gl: glow::Context,
     tex_program: glow::Program,
     solid_program: glow::Program,
-    doom_fire_program: glow::Program,
+    fire_program: glow::Program,
     vbo: glow::Buffer,
     vbo_capacity: usize,
     solid_batch: Vec<f32>,
@@ -158,12 +157,13 @@ pub struct GlesRenderer {
     u_tex_opaque: glow::UniformLocation,
     u_tex_alpha: glow::UniformLocation,
     u_solid_proj: glow::UniformLocation,
-    u_doom_proj: glow::UniformLocation,
-    u_doom_tex: glow::UniformLocation,
-    u_doom_progress: glow::UniformLocation,
-    u_doom_opening: glow::UniformLocation,
-    u_doom_seed: glow::UniformLocation,
-    u_doom_win_size: glow::UniformLocation,
+    u_fire_proj: glow::UniformLocation,
+    u_fire_tex: glow::UniformLocation,
+    u_fire_progress: glow::UniformLocation,
+    u_fire_opening: glow::UniformLocation,
+    u_fire_seed: glow::UniformLocation,
+    u_fire_pixelated: glow::UniformLocation,
+    u_fire_win_size: glow::UniformLocation,
     /// Reused `glReadPixels` storage. Capture used to allocate two full-frame
     /// buffers on every screencopy. Both are dropped after a few frames with
     /// no capture session.
@@ -187,12 +187,8 @@ impl GlesRenderer {
                 SOLID_FRAG_SRC,
                 &[(0, "a_pos"), (1, "a_color")],
             )?;
-            let doom_fire_program = compile_program(
-                &gl,
-                QUAD_VERT_SRC,
-                DOOM_FIRE_FRAG_SRC,
-                &[(0, "a_pos"), (1, "a_uv")],
-            )?;
+            let fire_program =
+                compile_program(&gl, QUAD_VERT_SRC, FIRE_FRAG_SRC, &[(0, "a_pos"), (1, "a_uv")])?;
             let max_tex_size = gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE).clamp(1024, 8192);
             let vbo = gl.create_buffer().map_err(|e| anyhow!("create_buffer: {e}"))?;
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
@@ -223,30 +219,33 @@ impl GlesRenderer {
                 .get_uniform_location(solid_program, "u_proj")
                 .ok_or_else(|| anyhow!("missing solid u_proj"))?;
 
-            let u_doom_proj = gl
-                .get_uniform_location(doom_fire_program, "u_proj")
-                .ok_or_else(|| anyhow!("missing doom u_proj"))?;
-            let u_doom_tex = gl
-                .get_uniform_location(doom_fire_program, "u_tex")
-                .ok_or_else(|| anyhow!("missing doom u_tex"))?;
-            let u_doom_progress = gl
-                .get_uniform_location(doom_fire_program, "u_progress")
-                .ok_or_else(|| anyhow!("missing doom u_progress"))?;
-            let u_doom_opening = gl
-                .get_uniform_location(doom_fire_program, "u_opening")
-                .ok_or_else(|| anyhow!("missing doom u_opening"))?;
-            let u_doom_seed = gl
-                .get_uniform_location(doom_fire_program, "u_seed")
-                .ok_or_else(|| anyhow!("missing doom u_seed"))?;
-            let u_doom_win_size = gl
-                .get_uniform_location(doom_fire_program, "u_win_size")
-                .ok_or_else(|| anyhow!("missing doom u_win_size"))?;
+            let u_fire_proj = gl
+                .get_uniform_location(fire_program, "u_proj")
+                .ok_or_else(|| anyhow!("missing fire u_proj"))?;
+            let u_fire_tex = gl
+                .get_uniform_location(fire_program, "u_tex")
+                .ok_or_else(|| anyhow!("missing fire u_tex"))?;
+            let u_fire_progress = gl
+                .get_uniform_location(fire_program, "u_progress")
+                .ok_or_else(|| anyhow!("missing fire u_progress"))?;
+            let u_fire_opening = gl
+                .get_uniform_location(fire_program, "u_opening")
+                .ok_or_else(|| anyhow!("missing fire u_opening"))?;
+            let u_fire_seed = gl
+                .get_uniform_location(fire_program, "u_seed")
+                .ok_or_else(|| anyhow!("missing fire u_seed"))?;
+            let u_fire_pixelated = gl
+                .get_uniform_location(fire_program, "u_pixelated")
+                .ok_or_else(|| anyhow!("missing fire u_pixelated"))?;
+            let u_fire_win_size = gl
+                .get_uniform_location(fire_program, "u_win_size")
+                .ok_or_else(|| anyhow!("missing fire u_win_size"))?;
 
             Ok(Self {
                 gl,
                 tex_program,
                 solid_program,
-                doom_fire_program,
+                fire_program,
                 vbo,
                 vbo_capacity: INITIAL_VBO_BYTES as usize,
                 solid_batch: Vec::with_capacity(64 * 6 * 6),
@@ -266,12 +265,13 @@ impl GlesRenderer {
                 u_tex_opaque,
                 u_tex_alpha,
                 u_solid_proj,
-                u_doom_proj,
-                u_doom_tex,
-                u_doom_progress,
-                u_doom_opening,
-                u_doom_seed,
-                u_doom_win_size,
+                u_fire_proj,
+                u_fire_tex,
+                u_fire_progress,
+                u_fire_opening,
+                u_fire_seed,
+                u_fire_pixelated,
+                u_fire_win_size,
                 readback_src: Vec::new(),
                 readback_dst: Vec::new(),
                 capture_idle: 0,
@@ -432,13 +432,18 @@ impl GlesRenderer {
                             / wh;
                         let uv = [(u0, v0), (u1, v0), (u1, v1), (u0, v1)];
                         match theme {
-                            BurnMyWindowTheme::DoomFire => {
+                            BurnMyWindowTheme::Fire | BurnMyWindowTheme::DoomFire => {
                                 let opening = if matches!(direction, BurnDirection::Open) {
                                     1.0
                                 } else {
                                     0.0
                                 };
-                                self.draw_doom_fire_quad(
+                                let pixelated = if matches!(theme, BurnMyWindowTheme::DoomFire) {
+                                    1.0
+                                } else {
+                                    0.0
+                                };
+                                self.draw_fire_quad(
                                     &proj,
                                     &mut active_program,
                                     tex,
@@ -449,6 +454,7 @@ impl GlesRenderer {
                                     *progress,
                                     opening,
                                     *seed,
+                                    pixelated,
                                     (ww, wh),
                                     uv,
                                 );
@@ -872,7 +878,7 @@ impl GlesRenderer {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn draw_doom_fire_quad(
+    fn draw_fire_quad(
         &self,
         proj: &[f32; 9],
         active_program: &mut Option<glow::Program>,
@@ -884,23 +890,25 @@ impl GlesRenderer {
         progress: f32,
         opening: f32,
         seed: f32,
+        pixelated: f32,
         win_size: (f32, f32),
         uv: [(f32, f32); 4],
     ) {
         let verts = quad_vertices(x, y, w, h, uv);
         unsafe {
-            if *active_program != Some(self.doom_fire_program) {
-                self.gl.use_program(Some(self.doom_fire_program));
+            if *active_program != Some(self.fire_program) {
+                self.gl.use_program(Some(self.fire_program));
                 self.gl.active_texture(glow::TEXTURE0);
-                self.gl.uniform_1_i32(Some(&self.u_doom_tex), 0);
-                self.gl.uniform_matrix_3_f32_slice(Some(&self.u_doom_proj), false, proj);
-                *active_program = Some(self.doom_fire_program);
+                self.gl.uniform_1_i32(Some(&self.u_fire_tex), 0);
+                self.gl.uniform_matrix_3_f32_slice(Some(&self.u_fire_proj), false, proj);
+                *active_program = Some(self.fire_program);
             }
             self.gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-            self.gl.uniform_1_f32(Some(&self.u_doom_progress), progress);
-            self.gl.uniform_1_f32(Some(&self.u_doom_opening), opening);
-            self.gl.uniform_1_f32(Some(&self.u_doom_seed), seed);
-            self.gl.uniform_2_f32(Some(&self.u_doom_win_size), win_size.0, win_size.1);
+            self.gl.uniform_1_f32(Some(&self.u_fire_progress), progress);
+            self.gl.uniform_1_f32(Some(&self.u_fire_opening), opening);
+            self.gl.uniform_1_f32(Some(&self.u_fire_seed), seed);
+            self.gl.uniform_1_f32(Some(&self.u_fire_pixelated), pixelated);
+            self.gl.uniform_2_f32(Some(&self.u_fire_win_size), win_size.0, win_size.1);
             self.upload_and_draw_tex_quad(&verts);
         }
     }

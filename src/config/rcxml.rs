@@ -509,7 +509,8 @@ pub struct RcXml {
     pub autostart: Vec<AutostartEntry>,
 
     // burn-my-window
-    pub burn_my_window_enabled: bool,
+    pub burn_my_window_enable_on_open: bool,
+    pub burn_my_window_enable_on_close: bool,
     pub burn_my_window_theme: BurnMyWindowTheme,
     pub burn_my_window_duration_ms: u64,
 }
@@ -617,8 +618,9 @@ impl Default for RcXml {
             environment: Vec::new(),
             autostart: Vec::new(),
 
-            burn_my_window_enabled: false,
-            burn_my_window_theme: BurnMyWindowTheme::DoomFire,
+            burn_my_window_enable_on_open: false,
+            burn_my_window_enable_on_close: false,
+            burn_my_window_theme: BurnMyWindowTheme::Fire,
             burn_my_window_duration_ms: DEFAULT_BURN_DURATION_MS,
         }
     }
@@ -1564,42 +1566,42 @@ impl RcXml {
     }
 
     fn parse_burn_my_window(&mut self, node: Node) {
-        let mut saw_attr = false;
-        if let Some(en) = node.attribute("enable").or_else(|| node.attribute("enabled")) {
-            self.burn_my_window_enabled = parse_bool(en, false);
-            saw_attr = true;
-        }
-        if let Some(theme) = node.attribute("theme") {
-            let trimmed = theme.trim();
-            if !trimmed.is_empty() {
-                match BurnMyWindowTheme::parse(trimmed) {
-                    Some(parsed) => self.burn_my_window_theme = parsed,
-                    None => warn!("Unknown burnMyWindow theme: {}", trimmed),
+        for attr in node.attributes() {
+            let val = attr.value();
+            match attr.name().to_ascii_lowercase().as_str() {
+                "enable-on-open" | "enableonopen" | "enable_on_open" => {
+                    self.burn_my_window_enable_on_open = parse_bool(val, false);
                 }
+                "enable-on-close" | "enableonclose" | "enable_on_close" => {
+                    self.burn_my_window_enable_on_close = parse_bool(val, false);
+                }
+                "theme" => {
+                    let trimmed = val.trim();
+                    if !trimmed.is_empty() {
+                        match BurnMyWindowTheme::parse(trimmed) {
+                            Some(parsed) => self.burn_my_window_theme = parsed,
+                            None => warn!("Unknown burnMyWindow theme: {}", trimmed),
+                        }
+                    }
+                }
+                "duration" => {
+                    if let Some(ms) = parse_duration_ms(val) {
+                        self.burn_my_window_duration_ms = ms.min(MAX_BURN_DURATION_MS);
+                    }
+                }
+                _ => {}
             }
-            saw_attr = true;
-        }
-        if let Some(dur) = node.attribute("duration") {
-            if let Some(ms) = parse_duration_ms(dur) {
-                self.burn_my_window_duration_ms = ms.min(MAX_BURN_DURATION_MS);
-            }
-            saw_attr = true;
-        }
-        let has_children = node.children().any(|n| n.is_element());
-        if !has_children && !saw_attr {
-            let text = node.text().unwrap_or("").trim();
-            if !text.is_empty() {
-                self.burn_my_window_enabled = parse_bool(text, false);
-            }
-            return;
         }
         for c in node.children().filter(|n| n.is_element()) {
             let raw_text = c.text().unwrap_or("").trim();
             let val_attr = c.attribute("value").map(str::trim).filter(|s| !s.is_empty());
             let text = val_attr.unwrap_or(raw_text);
             match c.tag_name().name().to_ascii_lowercase().as_str() {
-                "enable" | "enabled" => {
-                    self.burn_my_window_enabled = parse_bool(text, false);
+                "enable-on-open" | "enableonopen" | "enable_on_open" => {
+                    self.burn_my_window_enable_on_open = parse_bool(text, false);
+                }
+                "enable-on-close" | "enableonclose" | "enable_on_close" => {
+                    self.burn_my_window_enable_on_close = parse_bool(text, false);
                 }
                 "theme" if !text.is_empty() => match BurnMyWindowTheme::parse(text) {
                     Some(parsed) => self.burn_my_window_theme = parsed,
@@ -1864,47 +1866,95 @@ mod tests {
     #[test]
     fn burn_my_window_defaults_and_overrides() {
         let rc = RcXml::default();
-        assert!(!rc.burn_my_window_enabled);
-        assert_eq!(rc.burn_my_window_theme, BurnMyWindowTheme::DoomFire);
+        assert!(!rc.burn_my_window_enable_on_open);
+        assert!(!rc.burn_my_window_enable_on_close);
+        assert_eq!(rc.burn_my_window_theme, BurnMyWindowTheme::Fire);
         assert_eq!(rc.burn_my_window_duration_ms, DEFAULT_BURN_DURATION_MS);
 
         let text_yes = merge(r#"<gefach_config><burnMyWindow>yes</burnMyWindow></gefach_config>"#);
-        assert!(text_yes.burn_my_window_enabled);
+        assert!(!text_yes.burn_my_window_enable_on_open);
+        assert!(!text_yes.burn_my_window_enable_on_close);
+
+        let legacy_enable_ignored = merge(
+            r#"<gefach_config>
+                <burnMyWindow enable="yes" enabled="yes">
+                    <enable>yes</enable>
+                    <enabled>yes</enabled>
+                </burnMyWindow>
+            </gefach_config>"#,
+        );
+        assert!(!legacy_enable_ignored.burn_my_window_enable_on_open);
+        assert!(!legacy_enable_ignored.burn_my_window_enable_on_close);
 
         let children = merge(
             r#"<gefach_config>
                 <burnMyWindow>
-                    <enable>yes</enable>
+                    <enable-on-open>yes</enable-on-open>
+                    <enable-on-close>no</enable-on-close>
                     <theme>doom-fire</theme>
                     <duration>750ms</duration>
                 </burnMyWindow>
             </gefach_config>"#,
         );
-        assert!(children.burn_my_window_enabled);
+        assert!(children.burn_my_window_enable_on_open);
+        assert!(!children.burn_my_window_enable_on_close);
         assert_eq!(children.burn_my_window_theme, BurnMyWindowTheme::DoomFire);
         assert_eq!(children.burn_my_window_duration_ms, 750);
 
+        let fire_child = merge(
+            r#"<gefach_config>
+                <burnMyWindow theme="doom_fire">
+                    <theme>fire</theme>
+                </burnMyWindow>
+            </gefach_config>"#,
+        );
+        assert_eq!(fire_child.burn_my_window_theme, BurnMyWindowTheme::Fire);
+
         let attrs_and_override = merge(
             r#"<gefach_config>
-                <burn-my-window enabled="yes" theme="doom-fire" duration="400">
-                    <enable value="no"/>
+                <burn-my-window enable-on-open="yes" enable-on-close="yes" theme="doom-fire" duration="400">
+                    <enable-on-open value="no"/>
                     <duration>0</duration>
                 </burn-my-window>
             </gefach_config>"#,
         );
-        assert!(!attrs_and_override.burn_my_window_enabled);
+        assert!(!attrs_and_override.burn_my_window_enable_on_open);
+        assert!(attrs_and_override.burn_my_window_enable_on_close);
+        assert_eq!(attrs_and_override.burn_my_window_theme, BurnMyWindowTheme::DoomFire);
         assert_eq!(attrs_and_override.burn_my_window_duration_ms, 0);
 
         let aliases_and_clamping = merge(
             r#"<openbox_config>
-                <burnMyWindows enable="true" duration="999999">
+                <burnMyWindows enableOnOpen="true" duration="999999">
+                    <enable_on_close>true</enable_on_close>
                     <theme>unknown-effect</theme>
                 </burnMyWindows>
             </openbox_config>"#,
         );
-        assert!(aliases_and_clamping.burn_my_window_enabled);
-        assert_eq!(aliases_and_clamping.burn_my_window_theme, BurnMyWindowTheme::DoomFire);
+        assert!(aliases_and_clamping.burn_my_window_enable_on_open);
+        assert!(aliases_and_clamping.burn_my_window_enable_on_close);
+        assert_eq!(aliases_and_clamping.burn_my_window_theme, BurnMyWindowTheme::Fire);
         assert_eq!(aliases_and_clamping.burn_my_window_duration_ms, MAX_BURN_DURATION_MS);
+
+        let unknown_preserves_doom = merge(
+            r#"<gefach_config>
+                <burnMyWindow theme="doom_fire">
+                    <theme>unknown-effect</theme>
+                </burnMyWindow>
+            </gefach_config>"#,
+        );
+        assert_eq!(unknown_preserves_doom.burn_my_window_theme, BurnMyWindowTheme::DoomFire);
+
+        let camel_and_snake_override = merge(
+            r#"<gefach_config>
+                <burnMyWindow enable_on_open="yes" enableOnClose="no">
+                    <enableOnOpen value="no"/>
+                    <enableOnClose>yes</enableOnClose>
+                </burnMyWindow>
+            </gefach_config>"#,
+        );
+        assert!(!camel_and_snake_override.burn_my_window_enable_on_open);
+        assert!(camel_and_snake_override.burn_my_window_enable_on_close);
 
         let neg_ignored = merge(
             r#"<gefach_config>
@@ -1925,8 +1975,9 @@ mod tests {
         assert_eq!(invalid_dur_ignored.burn_my_window_duration_ms, 500);
 
         let docs_rc = merge(include_str!("../../docs/rc.xml"));
-        assert!(!docs_rc.burn_my_window_enabled);
-        assert_eq!(docs_rc.burn_my_window_theme, BurnMyWindowTheme::DoomFire);
+        assert!(!docs_rc.burn_my_window_enable_on_open);
+        assert!(!docs_rc.burn_my_window_enable_on_close);
+        assert_eq!(docs_rc.burn_my_window_theme, BurnMyWindowTheme::Fire);
         assert_eq!(docs_rc.burn_my_window_duration_ms, DEFAULT_BURN_DURATION_MS);
     }
 }

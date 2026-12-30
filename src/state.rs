@@ -58,7 +58,9 @@ use crate::output::wlr_output_mgmt::{
 use crate::protocols::LabwcExt;
 use crate::protocols::image_copy_capture::ImageCopyCaptureState;
 use crate::protocols::screencopy::ScreencopyState;
-use crate::render::burn::{BurnAnimation, BurnSource, BurnSurfacePart, BurnWindowSnapshot};
+use crate::render::burn::{
+    BurnAnimation, BurnDirection, BurnSource, BurnSurfacePart, BurnWindowSnapshot,
+};
 use crate::theme::Theme;
 use crate::theme::font::FontRenderer;
 use crate::view::placement::place_window;
@@ -988,8 +990,17 @@ impl GefachState {
         let max_idx = self.rc.keyboard_layouts.len().max(1);
         let clamped_idx = self.active_layout_index % max_idx;
         self.set_layout_index(clamped_idx);
-        if !self.rc.burn_my_window_enabled || self.rc.burn_my_window_duration_ms == 0 {
-            self.burn_animations.clear();
+        let burn_open_enabled =
+            self.rc.burn_my_window_enable_on_open && self.rc.burn_my_window_duration_ms > 0;
+        let burn_close_enabled =
+            self.rc.burn_my_window_enable_on_close && self.rc.burn_my_window_duration_ms > 0;
+        if !burn_open_enabled || !burn_close_enabled {
+            self.burn_animations.retain(|anim| match anim.direction {
+                BurnDirection::Open => burn_open_enabled,
+                BurnDirection::Close => burn_close_enabled,
+            });
+        }
+        if !burn_close_enabled {
             for v in &mut self.views {
                 v.pending_close_burn = None;
             }
@@ -1207,7 +1218,7 @@ impl GefachState {
             return;
         }
         self.views[idx].burn_opened = true;
-        if !self.rc.burn_my_window_enabled
+        if !self.rc.burn_my_window_enable_on_open
             || self.rc.burn_my_window_duration_ms == 0
             || !self.views[idx].is_visible_on_workspace(self.workspaces.current)
         {
@@ -1238,7 +1249,7 @@ impl GefachState {
     }
 
     pub fn capture_view_burn_snapshot(&mut self, idx: usize) -> Option<BurnWindowSnapshot> {
-        if !self.rc.burn_my_window_enabled || self.rc.burn_my_window_duration_ms == 0 {
+        if !self.rc.burn_my_window_enable_on_close || self.rc.burn_my_window_duration_ms == 0 {
             return None;
         }
         let current_ws = self.workspaces.current;
@@ -1348,7 +1359,7 @@ impl GefachState {
     }
 
     pub fn capture_closing_burn_for_surface(&mut self, surface: &WlSurface) {
-        if !self.rc.burn_my_window_enabled || self.rc.burn_my_window_duration_ms == 0 {
+        if !self.rc.burn_my_window_enable_on_close || self.rc.burn_my_window_duration_ms == 0 {
             return;
         }
         let Some(idx) = self.view_index_by_surface(surface) else {
@@ -1369,7 +1380,7 @@ impl GefachState {
         self.burn_animations
             .retain(|anim| !matches!(anim.source, BurnSource::LiveView(id) if id == view_id));
         let pending = self.views[idx].pending_close_burn.take();
-        if !self.rc.burn_my_window_enabled || self.rc.burn_my_window_duration_ms == 0 {
+        if !self.rc.burn_my_window_enable_on_close || self.rc.burn_my_window_duration_ms == 0 {
             return;
         }
         let snapshot = pending.or_else(|| self.capture_view_burn_snapshot(idx));

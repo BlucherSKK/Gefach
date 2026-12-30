@@ -7726,7 +7726,8 @@ fn burn_my_window_disabled_by_default_and_lifecycle() {
         workspace_names: vec!["1".into(), "2".into()],
         ..Default::default()
     });
-    assert!(!state.rc.burn_my_window_enabled);
+    assert!(!state.rc.burn_my_window_enable_on_open);
+    assert!(!state.rc.burn_my_window_enable_on_close);
 
     let (srv_sock, cli_sock) = std::os::unix::net::UnixStream::pair().unwrap();
     dh.insert_client(srv_sock, std::sync::Arc::new(GefachClientState::default())).unwrap();
@@ -7759,8 +7760,10 @@ fn burn_my_window_disabled_by_default_and_lifecycle() {
     assert!(state.burn_animations.is_empty());
     assert!(state.views.is_empty());
 
-    // 2. Enable via rc.xml: opening emits BurnWindow, keeps surface presented, retires boot_splash.
-    state.rc.burn_my_window_enabled = true;
+    // 2. enable-on-open=yes, enable-on-close=no: opening emits BurnWindow, keeps surface presented,
+    // retires boot_splash; closing produces no burn animation.
+    state.rc.burn_my_window_enable_on_open = true;
+    state.rc.burn_my_window_enable_on_close = false;
     state.rc.burn_my_window_duration_ms = 500;
     state.boot_splash = true;
 
@@ -7791,25 +7794,52 @@ fn burn_my_window_disabled_by_default_and_lifecycle() {
     assert!(state.tick_burn_animations(expired));
     assert!(state.burn_animations.is_empty());
 
-    // 3. Closing via xdg_toplevel.destroy creates a Close snapshot and renders fire in SoftwareRenderer.
     t2.destroy();
     x2.destroy();
-    pump(&conn, &mut display, &mut state, &mut eq, &mut cli);
     s2.destroy();
+    pump(&conn, &mut display, &mut state, &mut eq, &mut cli);
+    assert!(state.views.is_empty());
+    assert!(state.burn_animations.is_empty());
+
+    // 3. enable-on-open=no, enable-on-close=yes: opening emits no burn animation; closing via
+    // xdg_toplevel.destroy creates a Close snapshot and renders fire in SoftwareRenderer.
+    state.rc.burn_my_window_enable_on_open = false;
+    state.rc.burn_my_window_enable_on_close = true;
+
+    let s2c = comp.create_surface(&qh, ());
+    let x2c = wm.get_xdg_surface(&s2c, &qh, ());
+    let t2c = x2c.get_toplevel(&qh, ());
+    s2c.commit();
+    pump(&conn, &mut display, &mut state, &mut eq, &mut cli);
+    s2c.attach(Some(&buf_blue), 0, 0);
+    s2c.commit();
+    pump(&conn, &mut display, &mut state, &mut eq, &mut cli);
+    assert!(state.burn_animations.is_empty());
+
+    t2c.destroy();
+    x2c.destroy();
+    pump(&conn, &mut display, &mut state, &mut eq, &mut cli);
+    s2c.destroy();
     pump(&conn, &mut display, &mut state, &mut eq, &mut cli);
     assert!(state.views.is_empty());
     assert_eq!(state.burn_animations.len(), 1);
     assert_eq!(state.burn_animations[0].direction, BurnDirection::Close);
     assert!(matches!(state.burn_animations[0].source, BurnSource::ClosedSnapshot(_)));
 
-    // Set progress to ~0.5 and render with SoftwareRenderer.
+    // Set progress to ~0.5 and render with SoftwareRenderer for both Fire and DoomFire.
     state.burn_animations[0].started_at = Instant::now() - Duration::from_millis(250);
-    let close_items = collect_output_render_items(&mut state, "OUT", false);
-    let mut sw = SoftwareRenderer::new();
-    sw.render_items(400, 300, Color32F::new(0.0, 0.0, 0.0, 1.0), &close_items);
-    let saw_fire =
-        sw.pixels.chunks_exact(4).any(|px| px[2] > 180 && px[2] > px[0].saturating_add(80));
-    assert!(saw_fire, "SoftwareRenderer should draw doom-fire pixels on closing window");
+    for theme in [
+        gefach::render::burn::BurnMyWindowTheme::Fire,
+        gefach::render::burn::BurnMyWindowTheme::DoomFire,
+    ] {
+        state.burn_animations[0].theme = theme;
+        let close_items = collect_output_render_items(&mut state, "OUT", false);
+        let mut sw = SoftwareRenderer::new();
+        sw.render_items(400, 300, Color32F::new(0.0, 0.0, 0.0, 1.0), &close_items);
+        let saw_fire =
+            sw.pixels.chunks_exact(4).any(|px| px[2] > 180 && px[2] > px[0].saturating_add(80));
+        assert!(saw_fire, "SoftwareRenderer should draw fire pixels on closing window ({theme:?})");
+    }
 
     let done_at = Instant::now() + Duration::from_millis(500);
     state.tick_burn_animations(done_at);
@@ -7870,23 +7900,61 @@ fn burn_my_window_disabled_by_default_and_lifecycle() {
     pump(&conn, &mut display, &mut state, &mut eq, &mut cli);
     assert!(state.burn_animations.is_empty());
 
-    // 6. Reconfigure turning enable=no clears active animations.
+    // 6. Reconfigure clears only the disabled direction (and pending_close_burn when close is off).
+    state.rc.burn_my_window_enable_on_open = true;
+    state.rc.burn_my_window_enable_on_close = true;
+
     let s6 = comp.create_surface(&qh, ());
     let x6 = wm.get_xdg_surface(&s6, &qh, ());
-    let _t6 = x6.get_toplevel(&qh, ());
+    let t6 = x6.get_toplevel(&qh, ());
     s6.commit();
     pump(&conn, &mut display, &mut state, &mut eq, &mut cli);
     s6.attach(Some(&buf_blue), 0, 0);
     s6.commit();
     pump(&conn, &mut display, &mut state, &mut eq, &mut cli);
-    assert!(!state.burn_animations.is_empty());
+    t6.destroy();
+    x6.destroy();
+    s6.destroy();
+    pump(&conn, &mut display, &mut state, &mut eq, &mut cli);
+    assert!(state.burn_animations.iter().any(|a| a.direction == BurnDirection::Close));
 
+    let s7 = comp.create_surface(&qh, ());
+    let x7 = wm.get_xdg_surface(&s7, &qh, ());
+    let _t7 = x7.get_toplevel(&qh, ());
+    s7.commit();
+    pump(&conn, &mut display, &mut state, &mut eq, &mut cli);
+    s7.attach(Some(&buf_blue), 0, 0);
+    s7.commit();
+    pump(&conn, &mut display, &mut state, &mut eq, &mut cli);
+    assert!(state.burn_animations.iter().any(|a| a.direction == BurnDirection::Open));
+    assert!(state.burn_animations.iter().any(|a| a.direction == BurnDirection::Close));
+
+    let s7_srv = state.views[0].toplevel.wl_surface();
+    state.capture_closing_burn_for_surface(&s7_srv);
+    assert!(state.views[0].pending_close_burn.is_some());
+
+    // Turn off only open: Open animation is removed, Close animation and pending snapshot stay.
     std::fs::write(
         tmp.path().join("rc.xml"),
-        "<gefach_config><burnMyWindow><enable>no</enable></burnMyWindow></gefach_config>",
+        "<gefach_config><burnMyWindow><enable-on-open>no</enable-on-open><enable-on-close>yes</enable-on-close></burnMyWindow></gefach_config>",
     )
     .unwrap();
     state.reconfigure();
-    assert!(!state.rc.burn_my_window_enabled);
+    assert!(!state.rc.burn_my_window_enable_on_open);
+    assert!(state.rc.burn_my_window_enable_on_close);
+    assert!(state.burn_animations.iter().all(|a| a.direction == BurnDirection::Close));
+    assert_eq!(state.burn_animations.len(), 1);
+    assert!(state.views[0].pending_close_burn.is_some());
+
+    // Turn off close as well: Close animation and pending_close_burn are cleared.
+    std::fs::write(
+        tmp.path().join("rc.xml"),
+        "<gefach_config><burnMyWindow><enable-on-open>no</enable-on-open><enable-on-close>no</enable-on-close></burnMyWindow></gefach_config>",
+    )
+    .unwrap();
+    state.reconfigure();
+    assert!(!state.rc.burn_my_window_enable_on_open);
+    assert!(!state.rc.burn_my_window_enable_on_close);
     assert!(state.burn_animations.is_empty());
+    assert!(state.views[0].pending_close_burn.is_none());
 }

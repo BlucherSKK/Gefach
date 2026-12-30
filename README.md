@@ -98,7 +98,7 @@ Gefach is inspired by **Openbox** — lightweight, fast, and configured with cle
 - **Dragging.** `<core><disableFloatingRender>yes</disableFloatingRender>` (default `no`) paints only the frame of the window moved with the pointer. The client buffer stays hidden until the button is released. A window without server-side decorations gets a hollow outline in the border color. Resizing still draws the window contents.
 - **Snap preview.** Drawn above windows by default (`<placement>below</placement>` puts it underneath). It animates in from half the target size and zero opacity, anchored at the midpoint of the snapped edge (or corner for corner snaps), over `200` ms along `cubic-bezier(0.5, 0.2, 0.8, 0.5)`. Disable or customize it with `<snapping><animation>` or `<snapping><overlay><animation>` (`enabled`, `duration`, `curve`). Snapped and maximized windows stay clipped to the target monitor's usable area until the client commits the new buffer.
 - **Adaptive sync.** `<core><adaptiveSync value="yes" notify="yes"/>` (both default `no`) turns DRM `VRR_ENABLED` on only for an output covered by a visible, unshaded fullscreen window, and can post a D-Bus session notification when it switches on or off.
-- **Burn-my-window.** Optional top-level `<burnMyWindow>` block (`<enable>no</enable>` by default) animates window opening and closing with `<theme>doom-fire</theme>` over `<duration>600</duration>` ms (up to `10000`) in both GLES2 and software renderers.
+- **Burn-my-window.** Optional top-level `<burnMyWindow>` block (`<enable-on-open>no</enable-on-open>` and `<enable-on-close>no</enable-on-close>` by default) animates window opening and closing with `<theme>fire</theme>` (or pixelated `doom-fire`) over `<duration>600</duration>` ms (up to `10000`) in both GLES2 and software renderers.
 - **Multi-monitor DRM/KMS, Winit & Headless backends**, server-side decorations, window snapping/rules, Openbox-compatible menus, `gefnag` notification/prompt tool, and `zwlr_output_manager_v1` / `zwlr_screencopy_manager_v1` / `zwlr_layer_shell_v1`.
 
 ## Running Gefach
@@ -345,14 +345,16 @@ Top-level block enabling burn-my-window open/close animations. Also accepts `<bu
 
 | Option | Default | Effect |
 | --- | --- | --- |
-| `enable` | `no` | `yes`/`no` toggle (alias `enabled`). Text-only `<burnMyWindow>yes</burnMyWindow>` also works. |
-| `theme` | `doom-fire` | Animation theme name. Currently supported: `doom-fire` (aliases `doom_fire`, `doomfire`). Unknown values keep the current theme and log a warning. |
+| `enable-on-open` | `no` | `yes`/`no` toggle for window open animations (aliases `enableOnOpen`, `enable_on_open`). |
+| `enable-on-close` | `no` | `yes`/`no` toggle for window close animations (aliases `enableOnClose`, `enable_on_close`). |
+| `theme` | `fire` | Animation theme name. Supported: `fire` (smooth fire) and `doom-fire` (pixelated version of `fire`; aliases `doom_fire`, `doomfire`). Unknown values keep the current theme and log a warning. |
 | `duration` | `600` | Animation duration in milliseconds (optional `ms` suffix, clamped to `10000`). `0` disables playing the animation. |
 
 ```xml
 <burnMyWindow>
-  <enable>no</enable>
-  <theme>doom-fire</theme>
+  <enable-on-open>no</enable-on-open>
+  <enable-on-close>no</enable-on-close>
+  <theme>fire</theme>
   <duration>600</duration>
 </burnMyWindow>
 ```

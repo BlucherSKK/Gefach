@@ -12,7 +12,7 @@
 //
 // You should have received a copy of the GNU General Public License
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
-//! Burn-my-window animation types, `doom-fire` GLES2 shader, and CPU fallback.
+//! Burn-my-window animation types, `fire` / pixelated `doom-fire` GLES2 shader, and CPU fallback.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
@@ -31,12 +31,14 @@ static NEXT_BURN_ID: AtomicU64 = AtomicU64::new(1);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BurnMyWindowTheme {
     #[default]
+    Fire,
     DoomFire,
 }
 
 impl BurnMyWindowTheme {
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
+            "fire" => Some(Self::Fire),
             "doom-fire" | "doom_fire" | "doomfire" => Some(Self::DoomFire),
             _ => None,
         }
@@ -44,6 +46,7 @@ impl BurnMyWindowTheme {
 
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Fire => "fire",
             Self::DoomFire => "doom-fire",
         }
     }
@@ -66,7 +69,7 @@ pub struct BurnPadding {
 impl BurnPadding {
     pub fn for_window(theme: BurnMyWindowTheme, size: Size<i32, Logical>) -> Self {
         match theme {
-            BurnMyWindowTheme::DoomFire => {
+            BurnMyWindowTheme::Fire | BurnMyWindowTheme::DoomFire => {
                 let top = (size.h / 5).clamp(24, 80);
                 let side = (size.w / 24).clamp(8, 24);
                 Self {
@@ -221,9 +224,10 @@ impl BurnAnimation {
     }
 }
 
-/// GLSL ES 1.00 fragment shader for the `doom-fire` open/close effect.
+/// GLSL ES 1.00 fragment shader for the smooth `fire` (`u_pixelated = 0.0`) and
+/// pixelated `doom-fire` (`u_pixelated = 1.0`) open/close effects.
 /// Inputs and outputs use premultiplied RGBA matching `glBlendFunc(ONE, ONE_MINUS_SRC_ALPHA)`.
-pub const DOOM_FIRE_FRAG_SRC: &str = r#"
+pub const FIRE_FRAG_SRC: &str = r#"
 #ifdef GL_FRAGMENT_PRECISION_HIGH
 precision highp float;
 #else
@@ -234,6 +238,7 @@ uniform sampler2D u_tex;
 uniform float u_progress;
 uniform float u_opening;
 uniform float u_seed;
+uniform float u_pixelated;
 uniform vec2 u_win_size;
 varying vec2 v_uv;
 
@@ -273,7 +278,7 @@ float fbm(vec2 p) {
     return v;
 }
 
-vec3 doom_palette(float h) {
+vec3 fire_palette(float h) {
     vec3 c0 = vec3(0.07, 0.01, 0.01);
     vec3 c1 = vec3(0.38, 0.03, 0.01);
     vec3 c2 = vec3(0.82, 0.14, 0.02);
@@ -308,9 +313,13 @@ void main() {
     }
 
     vec2 wsize = max(u_win_size, vec2(1.0));
-    float cell = clamp(min(wsize.x, wsize.y) / 28.0, 2.0, 4.0);
+    bool pixelated = u_pixelated > 0.5;
+    float cell = pixelated
+        ? clamp(floor(min(wsize.x, wsize.y) / 28.0), 4.0, 12.0)
+        : clamp(min(wsize.x, wsize.y) / 28.0, 2.0, 4.0);
     vec2 px = v_uv * wsize;
-    vec2 qpx = floor(px / cell) * cell;
+    vec2 qcell = floor(px / cell);
+    vec2 qpx = pixelated ? (qcell + 0.5) * cell : qcell * cell;
     vec2 quv = qpx / wsize;
 
     float x_coord = qpx.x / 36.0 + u_seed * 13.7;
@@ -325,7 +334,15 @@ void main() {
 
     float survive;
     float scorch;
-    if (u_opening < 0.5) {
+    if (pixelated) {
+        if (u_opening < 0.5) {
+            survive = step(d, 0.0);
+            scorch = step(-0.075, d) * survive;
+        } else {
+            survive = step(0.0, d);
+            scorch = step(d, 0.075) * survive;
+        }
+    } else if (u_opening < 0.5) {
         survive = 1.0 - smoothstep(-0.025, 0.015, d);
         scorch = smoothstep(-0.09, -0.01, d) * survive;
     } else {
@@ -361,14 +378,14 @@ void main() {
     float seam = exp(-abs(d) * 32.0);
     float envelope = smoothstep(0.0, 0.07, prog) * (1.0 - smoothstep(0.80, 1.0, prog));
 
-    float spark_cell = hash12(floor(qpx / cell) + vec2(floor(prog * 22.0), u_seed * 19.0));
+    float spark_cell = hash12(qcell + vec2(floor(prog * 22.0), u_seed * 19.0));
     float spark_band = (d <= 0.0 && d > -0.32) ? clamp(1.0 + d / 0.32, 0.0, 1.0) : 0.0;
     float spark = step(0.965, spark_cell) * spark_band * 0.9;
 
     float heat = clamp((band * (0.45 + 0.85 * flame_turb) + seam * 0.72 + spark) * mask * envelope, 0.0, 1.0);
-    float fire_alpha = smoothstep(0.06, 0.34, heat);
-    float qheat = floor(heat * 18.0 + 0.5) / 18.0;
-    vec3 fire_rgb = doom_palette(qheat);
+    float fire_alpha = pixelated ? step(0.16, heat) : smoothstep(0.06, 0.34, heat);
+    float qheat = pixelated ? floor(heat * 7.0 + 0.5) / 7.0 : floor(heat * 18.0 + 0.5) / 18.0;
+    vec3 fire_rgb = fire_palette(qheat);
 
     vec3 win_rgb = mix(win.rgb, win.rgb * 0.35 + vec3(0.45, 0.12, 0.02) * win.a, scorch * 0.85);
     vec4 win_out = vec4(win_rgb, win.a) * survive;
@@ -431,7 +448,7 @@ fn fbm(mut px: f32, mut py: f32) -> f32 {
     v
 }
 
-fn doom_palette(h: f32) -> [f32; 3] {
+fn fire_palette(h: f32) -> [f32; 3] {
     let c0 = [0.07f32, 0.01, 0.01];
     let c1 = [0.38f32, 0.03, 0.01];
     let c2 = [0.82f32, 0.14, 0.02];
@@ -480,10 +497,10 @@ fn rgba_to_bgra_u8(rgba: [f32; 4]) -> [u8; 4] {
     ]
 }
 
-/// CPU mirror of `DOOM_FIRE_FRAG_SRC` for `SoftwareRenderer` and unit tests.
+/// CPU mirror of `FIRE_FRAG_SRC` for `SoftwareRenderer` and unit tests.
 /// Expects and returns premultiplied little-endian BGRA `[B, G, R, A]`.
 #[allow(clippy::too_many_arguments)]
-pub fn eval_doom_fire_pixel(
+pub fn eval_fire_pixel(
     win_bgra: &[u8],
     win_w: i32,
     win_h: i32,
@@ -491,6 +508,7 @@ pub fn eval_doom_fire_pixel(
     v: f32,
     progress: f32,
     opening: bool,
+    pixelated: bool,
     seed: f32,
 ) -> [u8; 4] {
     let prog = progress.clamp(0.0, 1.0);
@@ -511,13 +529,20 @@ pub fn eval_doom_fire_pixel(
 
     let ww = (win_w.max(1)) as f32;
     let wh = (win_h.max(1)) as f32;
-    let cell = (ww.min(wh) / 28.0).clamp(2.0, 4.0);
+    let cell = if pixelated {
+        (ww.min(wh) / 28.0).floor().clamp(4.0, 12.0)
+    } else {
+        (ww.min(wh) / 28.0).clamp(2.0, 4.0)
+    };
     let px = u * ww;
     let py = v * wh;
     let qx_i = (px / cell).floor();
     let qy_i = (py / cell).floor();
-    let qpx = qx_i * cell;
-    let qpy = qy_i * cell;
+    let (qpx, qpy) = if pixelated {
+        ((qx_i + 0.5) * cell, (qy_i + 0.5) * cell)
+    } else {
+        (qx_i * cell, qy_i * cell)
+    };
     let qu = qpx / ww;
     let qv = qpy / wh;
 
@@ -531,7 +556,37 @@ pub fn eval_doom_fire_pixel(
     let burn_edge = front + (turb - 0.5) * 0.14;
     let d = qv - burn_edge;
 
-    let (survive, scorch) = if !opening {
+    let (survive, scorch) = if pixelated {
+        if !opening {
+            let s = if d <= 0.0 {
+                1.0
+            } else {
+                0.0
+            };
+            (
+                s,
+                if d >= -0.075 {
+                    s
+                } else {
+                    0.0
+                },
+            )
+        } else {
+            let s = if d >= 0.0 {
+                1.0
+            } else {
+                0.0
+            };
+            (
+                s,
+                if d <= 0.075 {
+                    s
+                } else {
+                    0.0
+                },
+            )
+        }
+    } else if !opening {
         let s = 1.0 - smoothstep(-0.025, 0.015, d);
         (s, smoothstep(-0.09, -0.01, d) * s)
     } else {
@@ -572,9 +627,21 @@ pub fn eval_doom_fire_pixel(
 
     let heat = ((band * (0.45 + 0.85 * flame_turb) + seam * 0.72 + spark) * mask * envelope)
         .clamp(0.0, 1.0);
-    let fire_alpha = smoothstep(0.06, 0.34, heat);
-    let qheat = (heat * 18.0 + 0.5).floor() / 18.0;
-    let fire_rgb = doom_palette(qheat);
+    let fire_alpha = if pixelated {
+        if heat >= 0.16 {
+            1.0
+        } else {
+            0.0
+        }
+    } else {
+        smoothstep(0.06, 0.34, heat)
+    };
+    let qheat = if pixelated {
+        (heat * 7.0 + 0.5).floor() / 7.0
+    } else {
+        (heat * 18.0 + 0.5).floor() / 18.0
+    };
+    let fire_rgb = fire_palette(qheat);
 
     let sc = scorch * 0.85;
     let win_r = mix(win[0], win[0] * 0.35 + 0.45 * win[3], sc) * survive;
@@ -597,23 +664,29 @@ mod tests {
 
     #[test]
     fn theme_parse_and_padding() {
+        assert_eq!(BurnMyWindowTheme::default(), BurnMyWindowTheme::Fire);
+        assert_eq!(BurnMyWindowTheme::parse("fire"), Some(BurnMyWindowTheme::Fire));
+        assert_eq!(BurnMyWindowTheme::parse(" FIRE "), Some(BurnMyWindowTheme::Fire));
         assert_eq!(BurnMyWindowTheme::parse("doom-fire"), Some(BurnMyWindowTheme::DoomFire));
         assert_eq!(BurnMyWindowTheme::parse("  DOOM_FIRE "), Some(BurnMyWindowTheme::DoomFire));
         assert_eq!(BurnMyWindowTheme::parse("doomfire"), Some(BurnMyWindowTheme::DoomFire));
         assert_eq!(BurnMyWindowTheme::parse("burn"), None);
         assert_eq!(BurnMyWindowTheme::parse(""), None);
+        assert_eq!(BurnMyWindowTheme::Fire.as_str(), "fire");
         assert_eq!(BurnMyWindowTheme::DoomFire.as_str(), "doom-fire");
 
-        let pad = BurnPadding::for_window(BurnMyWindowTheme::DoomFire, Size::new(240, 200));
-        assert_eq!(pad.left, 10);
-        assert_eq!(pad.right, 10);
-        assert_eq!(pad.top, 40);
-        assert_eq!(pad.bottom, 8);
-        let expanded = pad.expand(Rectangle::new(Point::new(100, 100), Size::new(240, 200)));
-        assert_eq!(expanded, Rectangle::new(Point::new(90, 60), Size::new(260, 248)));
+        for theme in [BurnMyWindowTheme::Fire, BurnMyWindowTheme::DoomFire] {
+            let pad = BurnPadding::for_window(theme, Size::new(240, 200));
+            assert_eq!(pad.left, 10);
+            assert_eq!(pad.right, 10);
+            assert_eq!(pad.top, 40);
+            assert_eq!(pad.bottom, 8);
+            let expanded = pad.expand(Rectangle::new(Point::new(100, 100), Size::new(240, 200)));
+            assert_eq!(expanded, Rectangle::new(Point::new(90, 60), Size::new(260, 248)));
 
-        let tiny = BurnPadding::for_window(BurnMyWindowTheme::DoomFire, Size::new(20, 20));
-        assert_eq!((tiny.left, tiny.top, tiny.right, tiny.bottom), (8, 24, 8, 8));
+            let tiny = BurnPadding::for_window(theme, Size::new(20, 20));
+            assert_eq!((tiny.left, tiny.top, tiny.right, tiny.bottom), (8, 24, 8, 8));
+        }
     }
 
     #[test]
@@ -622,7 +695,7 @@ mod tests {
         let rect = Rectangle::new(Point::new(10, 20), Size::new(200, 100));
         let anim = BurnAnimation::open(
             7,
-            BurnMyWindowTheme::DoomFire,
+            BurnMyWindowTheme::Fire,
             500,
             rect,
             0,
@@ -651,7 +724,7 @@ mod tests {
     }
 
     #[test]
-    fn doom_fire_cpu_eval_endpoints_and_flames_above_top() {
+    fn fire_cpu_eval_endpoints_and_flames_above_top() {
         let w = 64i32;
         let h = 64i32;
         let mut bgra = Vec::with_capacity((w * h * 4) as usize);
@@ -666,52 +739,144 @@ mod tests {
         }
         let seed = 3.14;
 
-        // Endpoints: close
-        assert_eq!(eval_doom_fire_pixel(&bgra, w, h, 0.5, 0.2, 0.0, false, seed), [255, 0, 0, 255]);
-        assert_eq!(eval_doom_fire_pixel(&bgra, w, h, 0.5, 0.8, 0.0, false, seed), [0, 255, 0, 255]);
-        assert_eq!(eval_doom_fire_pixel(&bgra, w, h, 0.5, 0.2, 1.0, false, seed), [0, 0, 0, 0]);
+        for pixelated in [false, true] {
+            // Endpoints: close
+            assert_eq!(
+                eval_fire_pixel(&bgra, w, h, 0.5, 0.2, 0.0, false, pixelated, seed),
+                [255, 0, 0, 255]
+            );
+            assert_eq!(
+                eval_fire_pixel(&bgra, w, h, 0.5, 0.8, 0.0, false, pixelated, seed),
+                [0, 255, 0, 255]
+            );
+            assert_eq!(
+                eval_fire_pixel(&bgra, w, h, 0.5, 0.2, 1.0, false, pixelated, seed),
+                [0, 0, 0, 0]
+            );
 
-        // Endpoints: open
-        assert_eq!(eval_doom_fire_pixel(&bgra, w, h, 0.5, 0.2, 0.0, true, seed), [0, 0, 0, 0]);
-        assert_eq!(eval_doom_fire_pixel(&bgra, w, h, 0.5, 0.2, 1.0, true, seed), [255, 0, 0, 255]);
-        assert_eq!(eval_doom_fire_pixel(&bgra, w, h, 0.5, 0.8, 1.0, true, seed), [0, 255, 0, 255]);
+            // Endpoints: open
+            assert_eq!(
+                eval_fire_pixel(&bgra, w, h, 0.5, 0.2, 0.0, true, pixelated, seed),
+                [0, 0, 0, 0]
+            );
+            assert_eq!(
+                eval_fire_pixel(&bgra, w, h, 0.5, 0.2, 1.0, true, pixelated, seed),
+                [255, 0, 0, 255]
+            );
+            assert_eq!(
+                eval_fire_pixel(&bgra, w, h, 0.5, 0.8, 1.0, true, pixelated, seed),
+                [0, 255, 0, 255]
+            );
 
-        // Mid-progress close: top survives blue, bottom is gone, middle has fire (r > b).
-        let top = eval_doom_fire_pixel(&bgra, w, h, 0.5, 0.05, 0.5, false, seed);
-        assert!(top[0] > 200 && top[3] == 255, "close top stays blue, got {top:?}");
-        let bottom = eval_doom_fire_pixel(&bgra, w, h, 0.5, 0.95, 0.5, false, seed);
-        assert_eq!(bottom[3], 0, "close bottom is burned away, got {bottom:?}");
+            // Mid-progress close: top survives blue, bottom is gone, middle has fire (r > b).
+            let top = eval_fire_pixel(&bgra, w, h, 0.5, 0.05, 0.5, false, pixelated, seed);
+            assert!(
+                top[0] > 200 && top[3] == 255,
+                "close top stays blue (pixelated={pixelated}), got {top:?}"
+            );
+            let bottom = eval_fire_pixel(&bgra, w, h, 0.5, 0.95, 0.5, false, pixelated, seed);
+            assert_eq!(
+                bottom[3], 0,
+                "close bottom is burned away (pixelated={pixelated}), got {bottom:?}"
+            );
 
-        let mut saw_fire = false;
-        for yi in 0..h {
+            let mut saw_fire = false;
+            for yi in 0..h {
+                let v = (yi as f32 + 0.5) / h as f32;
+                let px = eval_fire_pixel(&bgra, w, h, 0.5, v, 0.5, false, pixelated, seed);
+                if px[3] > 128 && px[2] > px[0].saturating_add(40) {
+                    saw_fire = true;
+                    break;
+                }
+            }
+            assert!(saw_fire, "mid-progress close should draw fire pixels (pixelated={pixelated})");
+
+            // Mid-progress open: bottom revealed green, top still transparent.
+            let open_top = eval_fire_pixel(&bgra, w, h, 0.5, 0.05, 0.5, true, pixelated, seed);
+            assert_eq!(
+                open_top[3], 0,
+                "open top not revealed yet (pixelated={pixelated}), got {open_top:?}"
+            );
+            let open_bottom = eval_fire_pixel(&bgra, w, h, 0.5, 0.95, 0.5, true, pixelated, seed);
+            assert!(
+                open_bottom[1] > 200 && open_bottom[3] == 255,
+                "open bottom revealed green (pixelated={pixelated}), got {open_bottom:?}"
+            );
+
+            // Near the end of close (burn front at top edge), flames lick above v < 0.0.
+            let mut saw_flame_above = false;
+            for yi in -16..0 {
+                let v = (yi as f32 + 0.5) / h as f32;
+                for xi in 0..w {
+                    let u = (xi as f32 + 0.5) / w as f32;
+                    let px = eval_fire_pixel(&bgra, w, h, u, v, 0.78, false, pixelated, seed);
+                    if px[3] > 20 && px[2] > px[0] {
+                        saw_flame_above = true;
+                        break;
+                    }
+                }
+                if saw_flame_above {
+                    break;
+                }
+            }
+            assert!(
+                saw_flame_above,
+                "flames should lick above the top edge (v < 0.0, pixelated={pixelated})"
+            );
+        }
+
+        // Pixelated doom-fire keeps each 4x4 cell uniform in the fire band.
+        let mut checked_uniform_cell = false;
+        for by in 0..(h / 4) {
+            for bx in 0..(w / 4) {
+                let u0 = (bx * 4) as f32 + 0.5;
+                let v0 = (by * 4) as f32 + 0.5;
+                let base = eval_fire_pixel(
+                    &bgra,
+                    w,
+                    h,
+                    u0 / w as f32,
+                    v0 / h as f32,
+                    0.5,
+                    false,
+                    true,
+                    seed,
+                );
+                if base[3] == 255 && base[2] > base[0].saturating_add(40) {
+                    checked_uniform_cell = true;
+                    for dy in 0..4 {
+                        for dx in 0..4 {
+                            let u = ((bx * 4 + dx) as f32 + 0.5) / w as f32;
+                            let v = ((by * 4 + dy) as f32 + 0.5) / h as f32;
+                            let px = eval_fire_pixel(&bgra, w, h, u, v, 0.5, false, true, seed);
+                            assert_eq!(
+                                px, base,
+                                "doom-fire 4x4 cell ({bx}, {by}) should be uniform at ({dx}, {dy})"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        assert!(checked_uniform_cell, "expected at least one 4x4 fire cell in doom-fire");
+
+        // Above the top edge (v < 0.0), doom-fire has binary alpha (0 or 255) while fire has soft alpha.
+        let mut saw_soft_alpha = false;
+        for yi in -16..0 {
             let v = (yi as f32 + 0.5) / h as f32;
-            let px = eval_doom_fire_pixel(&bgra, w, h, 0.5, v, 0.5, false, seed);
-            if px[3] > 128 && px[2] > px[0].saturating_add(40) {
-                saw_fire = true;
-                break;
+            for xi in 0..w {
+                let u = (xi as f32 + 0.5) / w as f32;
+                let smooth_px = eval_fire_pixel(&bgra, w, h, u, v, 0.78, false, false, seed);
+                if smooth_px[3] > 0 && smooth_px[3] < 255 {
+                    saw_soft_alpha = true;
+                }
+                let doom_px = eval_fire_pixel(&bgra, w, h, u, v, 0.78, false, true, seed);
+                assert!(
+                    doom_px[3] == 0 || doom_px[3] == 255,
+                    "doom-fire alpha above window must be binary, got {doom_px:?}"
+                );
             }
         }
-        assert!(saw_fire, "mid-progress close should draw fire pixels");
-
-        // Mid-progress open: bottom revealed green, top still transparent.
-        let open_top = eval_doom_fire_pixel(&bgra, w, h, 0.5, 0.05, 0.5, true, seed);
-        assert_eq!(open_top[3], 0, "open top not revealed yet, got {open_top:?}");
-        let open_bottom = eval_doom_fire_pixel(&bgra, w, h, 0.5, 0.95, 0.5, true, seed);
-        assert!(
-            open_bottom[1] > 200 && open_bottom[3] == 255,
-            "open bottom revealed green, got {open_bottom:?}"
-        );
-
-        // Near the end of close (burn front at top edge), flames lick above v < 0.0.
-        let mut saw_flame_above = false;
-        for xi in 0..w {
-            let u = (xi as f32 + 0.5) / w as f32;
-            let px = eval_doom_fire_pixel(&bgra, w, h, u, -0.05, 0.78, false, seed);
-            if px[3] > 20 && px[2] > px[0] {
-                saw_flame_above = true;
-                break;
-            }
-        }
-        assert!(saw_flame_above, "flames should lick above the top edge (v < 0.0)");
+        assert!(saw_soft_alpha, "smooth fire should emit semi-transparent alpha above the window");
     }
 }

@@ -98,7 +98,7 @@ Gefach вдохновлялся **Openbox** — лёгкий, быстрый и 
 - **Перетаскивание.** `<core><disableFloatingRender>yes</disableFloatingRender>` (по умолчанию `no`) рисует у окна, которое двигают мышью, только рамку. Буфер клиента скрыт, пока кнопка не отпущена. Окно без серверных декораций получает полую обводку цветом рамки. Изменение размера по-прежнему рисует содержимое.
 - **Предпросмотр прилипания.** По умолчанию рисуется поверх окон (`<placement>below</placement>` опускает его под окна). Появляется из половинного размера и нулевой прозрачности от середины края (или угла для углового snap) за `200` мс по кривой `cubic-bezier(0.5, 0.2, 0.8, 0.5)`. Отключается и настраивается через `<snapping><animation>` или `<snapping><overlay><animation>` (`enabled`, `duration`, `curve`). Окна при snap/maximize обрезаются по рабочей области целевого монитора, пока клиент не закоммитит новый буфер.
 - **Адаптивный синк.** `<core><adaptiveSync value="yes" notify="yes"/>` (оба по умолчанию `no`) включает DRM `VRR_ENABLED` только на выходе, который целиком закрывает видимое несвёрнутое полноэкранное окно, и может отправлять D-Bus уведомление при переключении.
-- **Burn-my-window.** Необязательный глобальный блок `<burnMyWindow>` (`<enable>no</enable>` по умолчанию) добавляет анимацию открытия и закрытия окон с `<theme>doom-fire</theme>` и длительностью `<duration>600</duration>` мс (максимум `10000`) в GLES2 и программном рендерерах.
+- **Burn-my-window.** Необязательный глобальный блок `<burnMyWindow>` (`<enable-on-open>no</enable-on-open>` и `<enable-on-close>no</enable-on-close>` по умолчанию) добавляет анимацию открытия и закрытия окон с `<theme>fire</theme>` (или пиксельной `doom-fire`) и длительностью `<duration>600</duration>` мс (максимум `10000`) в GLES2 и программном рендерерах.
 - **Бэкенды DRM/KMS, Winit и Headless**, серверные рамки (SSD), прилипание и правила окон, меню в стиле Openbox, утилита уведомлений `gefnag` и протоколы `zwlr_output_manager_v1` / `zwlr_screencopy_manager_v1` / `zwlr_layer_shell_v1`.
 
 ## Запуск Gefach
@@ -345,14 +345,16 @@ sudo ./install.sh          # или: ./install.sh --user-only
 
 | Опция | По умолчанию | Действие |
 | --- | --- | --- |
-| `enable` | `no` | Включение `yes`/`no` (алиас `enabled`). Также работает `<burnMyWindow>yes</burnMyWindow>`. |
-| `theme` | `doom-fire` | Название анимации. Сейчас реализована только `doom-fire` (алиасы `doom_fire`, `doomfire`). Неизвестное имя оставляет текущую тему и пишет предупреждение в лог. |
+| `enable-on-open` | `no` | Включение `yes`/`no` для анимации открытия окон (алиасы `enableOnOpen`, `enable_on_open`). |
+| `enable-on-close` | `no` | Включение `yes`/`no` для анимации закрытия окон (алиасы `enableOnClose`, `enable_on_close`). |
+| `theme` | `fire` | Название анимации. Поддерживаются `fire` (плавный огонь) и `doom-fire` (пиксельная версия `fire`; алиасы `doom_fire`, `doomfire`). Неизвестное имя оставляет текущую тему и пишет предупреждение в лог. |
 | `duration` | `600` | Длительность анимации в миллисекундах (допустим суффикс `ms`, максимум `10000`). `0` не запускает анимацию. |
 
 ```xml
 <burnMyWindow>
-  <enable>no</enable>
-  <theme>doom-fire</theme>
+  <enable-on-open>no</enable-on-open>
+  <enable-on-close>no</enable-on-close>
+  <theme>fire</theme>
   <duration>600</duration>
 </burnMyWindow>
 ```

@@ -12,8 +12,10 @@
   </core>
 
   <burnMyWindow>
-    <enable>no</enable>
-    <theme>doom-fire</theme>
+    <enable-on-open>no</enable-on-open>
+    <enable-on-close>no</enable-on-close>
+    <!-- fire | doom-fire -->
+    <theme>fire</theme>
     <duration>600</duration>
   </burnMyWindow>
 
