@@ -87,13 +87,6 @@ impl CubicBezier {
         3.0 * inv * inv * u * self.x1 + 3.0 * inv * u * u * self.x2 + u * u * u
     }
 
-    fn sample_x_deriv(self, u: f64) -> f64 {
-        let inv = 1.0 - u;
-        3.0 * inv * inv * self.x1
-            + 6.0 * inv * u * (self.x2 - self.x1)
-            + 3.0 * u * u * (1.0 - self.x2)
-    }
-
     fn sample_y(self, u: f64) -> f64 {
         let inv = 1.0 - u;
         3.0 * inv * inv * u * self.y1 + 3.0 * inv * u * u * self.y2 + u * u * u
@@ -107,38 +100,18 @@ impl CubicBezier {
         if t >= 1.0 {
             return 1.0;
         }
-        let mut u = t;
-        for _ in 0..8 {
-            let err = self.sample_x(u) - t;
-            if err.abs() < 1e-7 {
-                return self.sample_y(u);
-            }
-            let d = self.sample_x_deriv(u);
-            if d.abs() < 1e-7 {
-                break;
-            }
-            let next = u - err / d;
-            if !(0.0..=1.0).contains(&next) {
-                break;
-            }
-            u = next;
-        }
         let mut lo = 0.0;
         let mut hi = 1.0;
-        u = t;
-        for _ in 0..24 {
-            let x = self.sample_x(u);
-            if (x - t).abs() < 1e-7 {
-                break;
-            }
-            if x < t {
-                lo = u;
+        let mut mid = 0.5;
+        for _ in 0..32 {
+            if self.sample_x(mid) < t {
+                lo = mid;
             } else {
-                hi = u;
+                hi = mid;
             }
-            u = 0.5 * (lo + hi);
+            mid = 0.5 * (lo + hi);
         }
-        self.sample_y(u)
+        self.sample_y(mid)
     }
 }
 
@@ -728,17 +701,27 @@ mod tests {
             "cubic-bezier(0.5, 0.2, 1.1, 0.5)",
             "cubic-bezier(NaN, 0.2, 0.8, 0.5)",
             "cubic-bezier(0.5, inf, 0.8, 0.5)",
+            "cubic-bezier(0.5, 0.2, NaN, 0.5)",
+            "cubic-bezier(0.5, 0.2, 0.8, NaN)",
+            "cubic-bezier(0.5, 0.2, 0.8, -inf)",
         ] {
             assert_eq!(CubicBezier::parse(bad), None, "{bad:?}");
         }
 
-        // Default curve at u = 0.5: x(0.5) = 0.6125, y(0.5) = 0.3875.
+        // Default curve at u = 0.25, 0.5, 0.75:
+        // x(0.25)=0.3390625 -> y=0.1703125; x(0.5)=0.6125 -> y=0.3875; x(0.75)=0.8296875 -> y=0.6609375.
         let c = DEFAULT_SNAP_OVERLAY_CURVE;
         assert_eq!(c.eval(0.0), 0.0);
         assert_eq!(c.eval(-0.5), 0.0);
         assert_eq!(c.eval(1.0), 1.0);
         assert_eq!(c.eval(1.5), 1.0);
-        assert!((c.eval(0.6125) - 0.3875).abs() < 1e-5);
+        assert!((c.eval(0.3390625) - 0.1703125).abs() < 1e-7);
+        let mid_y = c.eval(0.6125);
+        assert!((mid_y - 0.3875).abs() < 1e-7);
+        // Exact midpoint u=0.5 hits `sample_x(mid) == t`, so `<` approaches from below (`< 0.3875`)
+        // while `<=` would approach from above (`> 0.3875`).
+        assert!(mid_y < 0.3875);
+        assert!((c.eval(0.8296875) - 0.6609375).abs() < 1e-7);
 
         let linear = CubicBezier::new(0.0, 0.0, 1.0, 1.0);
         for t in [0.1, 0.25, 0.5, 0.75, 0.9] {
@@ -801,5 +784,12 @@ mod tests {
         let p_zero = SnapPreview::start(SnapEdge::Left, target, start, &zero_dur);
         assert!(p_zero.animation_done);
         assert_eq!(p_zero.frame_at(start, &zero_dur), (target, 1.0, false));
+
+        assert!(!preview.animation_done);
+        assert_eq!(preview.frame_at(start, &disabled), (target, 1.0, false));
+        assert_eq!(preview.frame_at(start, &zero_dur), (target, 1.0, false));
+        let settled = SnapPreview::settled(SnapEdge::Left, target);
+        assert!(settled.animation_done);
+        assert_eq!(settled.frame_at(start, &rc), (target, 1.0, false));
     }
 }
