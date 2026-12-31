@@ -1,16 +1,24 @@
-# Gefach 1.0.19
+# Gefach 1.0.20
 
-1.0.19 changes how the dock shares the screen with windows. `<dockapps behavior>` is a word: `reserve` (the default), `below`, or `above`. A window stacked on one the dock moved now follows that window. Dockapp modules are unchanged.
+1.0.20 changes two dockapps. `gfsystemtray` uses the same face as the other tiles and shows at most four icons. `gfinfo` draws one metric, upward. Dock placement from 1.0.19 is unchanged. `Cargo.toml` stays 0.1.0.
 
-## Dock behavior and stacked windows
+## System tray
 
-- `behavior="reserve"` keeps the previous edge inset. The dock still reserves `size + resistance` on its edge, added to the normal screen-edge resistance. Dropping the dock on another edge moves that strip with it.
-- A floating window whose frame sat on the old usable edge follows that edge. A floating window stacked on a window that moved follows the same shift, including when its own frame is inset from the usable edge (a client-side window such as Firefox on a server-decorated window). An X11 client that reports the old position is held on the new one.
-- Maximized and tiled windows are reconfigured into the new usable area when the dock is dropped. Fullscreen windows are left where they are.
-- `behavior="below"` paints the dock under windows and does not reserve space. Windows cover the dock and keep their geometry. Clicks and scrolling go to the window on top. While the dock is being dragged it is drawn above windows so it can be placed.
-- `behavior="above"` paints the dock over windows and does not reserve space. The dock stays on top and takes pointer events. Window geometry is left alone.
-- The value is a word, as an attribute or as `<behavior>reserve</behavior>`. Also accepted: `resist`, `resize`, `windows`, and `default` for `reserve`; `under` and `bottom` for `below`; `over` and `top` for `above`. The numbers `1`, `2`, and `3` are not accepted.
-- The running compositor does not pick this up. Replace the binary and start a new session.
+- The hex-offset background is gone. `gradient-start-offset` and `gradient-end-offset` are ignored. The tile is `dockapp.bg` with the same inset bevel as `gfclock`.
+- At most four Status Notifier items are drawn, in a 2×2 grid from the top left. Further items are clipped. There is no page bar.
+- `Status=Passive` is hidden. `NeedsAttention` prefers the attention icon. An `IconName` is loaded as a file, then from `IconThemePath`, then from the icon theme. Otherwise the largest `IconPixmap` is used (ARGB bytes, then premultiplied RGBA). An overlay sits in the bottom-right corner.
+- A click still activates the icon under the pointer (left), the secondary action (middle), or the context menu (right).
+- An SVG named as a file by the item is not decoded. PNG files, theme names, and pixmaps are.
+
+## One metric
+
+- `<dockapp name="gfinfo" metric="net-load"/>` is the default. Also accepted: `cpu-temp`, `gpu-temp`, `cpu-load`, `gpu-load`, `ram-load`, `vram-load`. Underscores match hyphens. An unknown name stays `net-load`.
+- The trace rises from the bottom of the well. There is no RX-up / TX-down split.
+- `net-load` is receive plus transmit on one interface. `interface` still selects it, and a click still cycles interfaces. The scale follows the peak in the trace.
+- Temperatures and loads use a fixed 0–100 scale (degrees or percent). The header is a short name (`CPU°`, `GPU%`, `RAM`, `VRAM`, or the interface). The footer is one value.
+- A green mark means a reading is present. A missing sensor or a link that is down turns it red and the footer says `N/A`. The last trace stays.
+- CPU temperature comes from `coretemp`, `k10temp`, or `zenpower`. GPU temperature, GPU load, and VRAM come from the DRM card with the largest VRAM (`gpu_busy_percent`, `mem_info_vram_*`, hwmon). RAM comes from `MemAvailable`.
+- The running compositor does not pick this up. Replace the dockapp modules and start a new session. An old `rc.xml` still loads: the gradient attributes are ignored, and `gfinfo` without `metric` is `net-load`.
 
 ## Install
 

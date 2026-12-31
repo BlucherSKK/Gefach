@@ -105,7 +105,7 @@ Gefach ist inspiriert von **Openbox** — schlank, schnell und über klares XML 
 - **Adaptive Sync.** `<core><adaptiveSync value="yes" notify="yes"/>` (beide Vorgabe `no`) schaltet DRM `VRR_ENABLED` nur für einen Ausgang ein, den ein sichtbares, nicht eingerolltes Vollbildfenster bedeckt, und kann bei Statuswechsel eine D-Bus-Sitzungsmeldung senden.
 - **Burn-my-window.** Ein optionaler Top-Level-Block `<burnMyWindow>` mit unabhängigen Schaltern `<enable-on-open>` und `<enable-on-close>` (beide standardmäßig `no`) animiert das Öffnen und Schließen von Wayland- und Xwayland-Fenstern mit `<theme>` als `fire` (glattes Feuer, Standard), `doom-fire`, `rgbwarp`, `incinerate`, `matrix`, `glide`, `broken-glass`, `apparition` oder `aperture-panels` über `<duration>600</duration>` ms (bis `10000`) im GLES2- und Software-Renderer.
 - **Texturierte & seitenspezifische Fensterrahmen.** `window.active.border`, `window.inactive.border` und `dockapp.border` unterstützen `type="color|texture|sidecolor"`, PNG-Texturen (Unix-Pfad oder Base64-PNG) mit 3 Kachel-Regimen sowie separate Farben pro Seite (`color-up`, `color-down`, `color-left`, `color-right`).
-- **Window-Maker-Dockapps.** Ein optionaler Top-Level-Block `<dockapps>` lädt versionsgleiche `gefach-dockapp-<name>`-Module in derselben Laufzeit über einen gemeinsamen `mpsc`-Worker-Pool — mit 20 Positionen, Drag-and-Drop samt gemeinsamem `snap_overlay`, additiver Kantenresistenz und 6 Modulen (`gfclock`, `gfsystemtray`, `gfinfo`, `gfeyes`, `gfscreensaver`, `gfmix`). `<dockapps behavior>` ist ein Wort: `reserve` (Vorgabe) hält die Kante frei und verschiebt ein Fenster, das auf einem bereits verschobenen liegt; `below` zeichnet das Dock unter Fenstern ohne Reservierung; `above` zeichnet es über Fenstern ohne Reservierung.
+- **Window-Maker-Dockapps.** Ein optionaler Top-Level-Block `<dockapps>` lädt versionsgleiche `gefach-dockapp-<name>`-Module in derselben Laufzeit über einen gemeinsamen `mpsc`-Worker-Pool — mit 20 Positionen, Drag-and-Drop samt gemeinsamem `snap_overlay`, additiver Kantenresistenz und 6 Modulen (`gfclock`, `gfsystemtray`, `gfinfo`, `gfeyes`, `gfscreensaver`, `gfmix`). `gfsystemtray` hat dieselbe Fläche wie die anderen Kacheln und zeigt höchstens vier Icons wie Waybars Tray. `gfinfo` zeichnet eine Metrik nach oben (`net-load`, eine Temperatur oder eine Last). `<dockapps behavior>` ist ein Wort: `reserve` (Vorgabe) hält die Kante frei und verschiebt ein Fenster, das auf einem bereits verschobenen liegt; `below` zeichnet das Dock unter Fenstern ohne Reservierung; `above` zeichnet es über Fenstern ohne Reservierung.
 - **Boot-Splash.** Bis der erste Client nach dem Login einen Puffer überträgt, zeichnet Gefach einen rotierenden ASCII-Torus statt eines leeren Hintergrunds und beendet ihn beim ersten Client-Puffer dauerhaft.
 - **DRM/KMS-, Winit- und Headless-Backends**, serverseitige Fensterdekoration (SSD), Snapping und Fensterregeln, Openbox-kompatible Menüs, Benachrichtigungstool `gefnag` sowie moderne Wayland-Protokolle einschließlich `wp_viewport`, synchronisiertem `wl_subsurface` (`set_sync`/`set_desync`, `place_above`/`place_below`), `wp_fractional_scale_v1`, `wp_cursor_shape_v1`, `ext_session_lock_v1`, `ext_image_copy_capture_v1`, `ext_workspace_manager_v1`, `zwlr_foreign_toplevel_manager_v1`, `zwlr_data_control_v1` / `ext_data_control_v1`, `wp_tearing_control_v1`, `wp_drm_lease_device_v1`, `zwlr_gamma_control_manager_v1`, `zwlr_output_manager_v1`, `zwlr_screencopy_manager_v1` und `zwlr_layer_shell_v1`.
 
@@ -405,8 +405,8 @@ Das Dock lässt sich mit der linken Maustaste (ab der Ziehschwelle), der mittler
 Verfügbare Module:
 
 - `gfclock` — `wmclock`-artiges 7-Segment-LCD mit Kalenderkarte (`format="24h|12h"`, Klick schaltet um).
-- `gfsystemtray` — `wmsystemtray`-artiger SNI-Systemtray. Der Hintergrundverlauf speichert Hex-Offsets (`gradient-start-offset`, `gradient-end-offset`), die mit 24-Bit-Überlauf zu `dockapp.bg.color` addiert werden (`0xFFFFFE + 0x000002 -> 0x000000`).
-- `gfinfo` — `wmifinfo`-artiger Netzwerkmonitor mit Link-LED, RX/TX-Verlauf und Raten (`interface="..."`, Klick wechselt Interface).
+- `gfsystemtray` — `wmsystemtray`-artiger SNI-Systemtray auf demselben flachen Hintergrund und derselben eingelassenen Fase wie die anderen Dockapps. Höchstens vier Icons im 2×2-Raster, der Rest wird abgeschnitten. Icons wie in Waybars Tray: `IconName` (Datei, dann `IconThemePath`, dann das Thema), sonst die größte `IconPixmap`, plus Overlay in der Ecke. `Status=Passive` bleibt verborgen. Ein Klick aktiviert das Icon unter dem Zeiger.
+- `gfinfo` — eine nach oben laufende Kurve im `wmifinfo`-Feld. `metric` ist `net-load` (Vorgabe, Empfang plus Versand; `interface="..."` und ein Klick wechseln das Interface), `cpu-temp`, `gpu-temp`, `cpu-load`, `gpu-load`, `ram-load` oder `vram-load`. Last und Temperatur nutzen die Skala 0–100.
 - `gfeyes` — `wmeyes`-artige Augen, die dem Cursor folgen und gelegentlich blinzeln.
 - `gfscreensaver` (Alias `gfsreensaver`) — live gerenderter Mini-Bildschirmschoner (`style="gears|donut|snow"`, Linksklick wechselt Stil, Rechtsklick pausiert).
 - `gfmix` — `wmix`-artiger Drehregler mit LED-Pegelanzeige über `wpctl`/`pactl`/`amixer` (`step="5"`, Scrollen regelt Lautstärke, Rechtsklick oder Kopfzeile schaltet stumm).
@@ -414,8 +414,8 @@ Verfügbare Module:
 ```xml
 <dockapps enabled="yes" size="64" position="right-center" resistance="8" gap="2" behavior="reserve">
   <dockapp name="gfclock" format="24h" />
-  <dockapp name="gfsystemtray" gradient-start-offset="0x14161a" gradient-end-offset="0xf0eeea" />
-  <dockapp name="gfinfo" />
+  <dockapp name="gfsystemtray" />
+  <dockapp name="gfinfo" metric="net-load" />
   <dockapp name="gfeyes" />
   <dockapp name="gfscreensaver" style="gears" />
   <dockapp name="gfmix" step="5" />

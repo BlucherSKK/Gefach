@@ -98,7 +98,7 @@ fn rcxml_parses_border_overwrites_and_dockapps() {
       </theme>
       <dockapps enabled="yes" size="64" position="left-quarter" resistance="12" gap="4">
         <dockapp name="gfclock" format="12h" />
-        <dockapp name="gfsystemtray" gradient-start-offset="0x112233" gradient-end-offset="0x000001" />
+        <dockapp name="gfsystemtray" />
         <dockapp name="gfinfo" interface="lo" />
         <dockapp name="gfeyes" />
         <dockapp name="gfsreensaver" style="donut" />
@@ -186,7 +186,7 @@ fn all_six_dockapp_modules_load_render_run_mpsc_drag_and_shift_windows() {
       </resistance>
       <dockapps enabled="yes" size="64" position="right-center" resistance="16" gap="2">
         <dockapp name="gfclock" format="24h" />
-        <dockapp name="gfsystemtray" backend="dummy" gradient-start-offset="0x000002" gradient-end-offset="0x111111" />
+        <dockapp name="gfsystemtray" backend="dummy" />
         <dockapp name="gfinfo" interface="lo" />
         <dockapp name="gfeyes" />
         <dockapp name="gfscreensaver" style="gears" />

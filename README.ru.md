@@ -105,7 +105,7 @@ Gefach вдохновлялся **Openbox** — лёгкий, быстрый и 
 - **Адаптивный синк.** `<core><adaptiveSync value="yes" notify="yes"/>` (оба по умолчанию `no`) включает DRM `VRR_ENABLED` только на выходе, который целиком закрывает видимое несвёрнутое полноэкранное окно, и может отправлять D-Bus уведомление при переключении.
 - **Burn-my-window.** Необязательный глобальный блок `<burnMyWindow>` с независимыми переключателями `<enable-on-open>` и `<enable-on-close>` (оба по умолчанию `no`) анимирует открытие и закрытие окон Wayland и Xwayland с `<theme>`: `fire` (плавный огонь, по умолчанию), `doom-fire`, `rgbwarp`, `incinerate`, `matrix`, `glide`, `broken-glass`, `apparition` или `aperture-panels` за `<duration>600</duration>` мс (максимум `10000`) в GLES2 и программном рендерерах.
 - **Текстурные и посторонние рамки окон.** `window.active.border`, `window.inactive.border` и `dockapp.border` поддерживают `type="color|texture|sidecolor"`, PNG-текстуры (Unix-путь или base64 PNG) с 3 режимами заполнения и отдельные цвета для каждой стороны (`color-up`, `color-down`, `color-left`, `color-right`).
-- **Докапы в стиле Window Maker.** Необязательный глобальный блок `<dockapps>` подгружает модули `gefach-dockapp-<name>` той же версии в единый рантайм с общим пулом воркеров `mpsc`, поддерживает 20 стартовых позиций, перетаскивание с общим `snap_overlay`, суммарный `resistance` и 6 модулей (`gfclock`, `gfsystemtray`, `gfinfo`, `gfeyes`, `gfscreensaver`, `gfmix`). `<dockapps behavior>` задаётся словом: `reserve` (по умолчанию) освобождает край и сдвигает окно, лежащее на уже сдвинутом; `below` рисует док под окнами без резерва; `above` — над окнами без резерва.
+- **Докапы в стиле Window Maker.** Необязательный глобальный блок `<dockapps>` подгружает модули `gefach-dockapp-<name>` той же версии в единый рантайм с общим пулом воркеров `mpsc`, поддерживает 20 стартовых позиций, перетаскивание с общим `snap_overlay`, суммарный `resistance` и 6 модулей (`gfclock`, `gfsystemtray`, `gfinfo`, `gfeyes`, `gfscreensaver`, `gfmix`). `gfsystemtray` рисуется как остальные плитки и показывает не больше четырёх иконок в духе трея Waybar. `gfinfo` рисует одну метрику снизу вверх (`net-load`, температура или нагрузка). `<dockapps behavior>` задаётся словом: `reserve` (по умолчанию) освобождает край и сдвигает окно, лежащее на уже сдвинутом; `below` рисует док под окнами без резерва; `above` — над окнами без резерва.
 - **Заставка при входе.** Пока первый клиент не закоммитил буфер после входа, Gefach рисует вращающийся ASCII-пончик вместо пустого фона и навсегда отключает заставку после первого клиентского буфера.
 - **Бэкенды DRM/KMS, Winit и Headless**, серверные рамки (SSD), прилипание и правила окон, меню в стиле Openbox, утилита уведомлений `gefnag` и современные Wayland-протоколы: `wp_viewport`, синхронизируемый `wl_subsurface` (`set_sync`/`set_desync`, `place_above`/`place_below`), `wp_fractional_scale_v1`, `wp_cursor_shape_v1`, `ext_session_lock_v1`, `ext_image_copy_capture_v1`, `ext_workspace_manager_v1`, `zwlr_foreign_toplevel_manager_v1`, `zwlr_data_control_v1` / `ext_data_control_v1`, `wp_tearing_control_v1`, `wp_drm_lease_device_v1`, `zwlr_gamma_control_manager_v1`, `zwlr_output_manager_v1`, `zwlr_screencopy_manager_v1` и `zwlr_layer_shell_v1`.
 
@@ -405,8 +405,8 @@ sudo ./install.sh          # или: ./install.sh --user-only
 Доступные модули:
 
 - `gfclock` — часы с 7-сегментным LCD и календарём в духе `wmclock` (`format="24h|12h"`, клик переключает 24ч/12ч).
-- `gfsystemtray` — системный трей SNI в духе `wmsystemtray`. Градиент фона задаётся hex-оффсетами (`gradient-start-offset`, `gradient-end-offset`), которые прибавляются к `dockapp.bg.color` с 24-битным переполнением в начало (`0xFFFFFE + 0x000002 -> 0x000000`).
-- `gfinfo` — монитор сетевого интерфейса в духе `wmifinfo` (LED линка, график RX/TX и скорости; `interface="..."`, клик переключает интерфейсы).
+- `gfsystemtray` — системный трей SNI в духе `wmsystemtray` на том же плоском фоне и врезной фаске, что и остальные докапы. Не больше четырёх иконок сеткой 2×2, остальные обрезаются. Иконки берутся как в трее Waybar: `IconName` (файл, затем `IconThemePath`, затем тема), иначе самый крупный `IconPixmap`, плюс оверлей в углу. `Status=Passive` скрыт. Клик активирует иконку под курсором.
+- `gfinfo` — один график снизу вверх в колодце `wmifinfo`. `metric`: `net-load` (по умолчанию, приём плюс передача; `interface="..."` и клик переключают интерфейс), `cpu-temp`, `gpu-temp`, `cpu-load`, `gpu-load`, `ram-load`, `vram-load`. Нагрузка и температура идут по шкале 0–100.
 - `gfeyes` — глаза в духе `wmeyes`, следящие за курсором и периодически моргающие.
 - `gfscreensaver` (алиас `gfsreensaver`) — живой мини-скринсейвер в духе `wmxss`, рисуемый в рантайме (`style="gears|donut|snow"`: шестерёнки, ASCII-бублик, падающий снег; ЛКМ меняет стиль, ПКМ ставит на паузу).
 - `gfmix` — микшер громкости в духе `wmix` (ручка и LED-шкала через `wpctl`/`pactl`/`amixer`; `step="5"`, колесо меняет громкость, ПКМ или клик по заголовку переключает mute).
@@ -414,8 +414,8 @@ sudo ./install.sh          # или: ./install.sh --user-only
 ```xml
 <dockapps enabled="yes" size="64" position="right-center" resistance="8" gap="2" behavior="reserve">
   <dockapp name="gfclock" format="24h" />
-  <dockapp name="gfsystemtray" gradient-start-offset="0x14161a" gradient-end-offset="0xf0eeea" />
-  <dockapp name="gfinfo" />
+  <dockapp name="gfsystemtray" />
+  <dockapp name="gfinfo" metric="net-load" />
   <dockapp name="gfeyes" />
   <dockapp name="gfscreensaver" style="gears" />
   <dockapp name="gfmix" step="5" />
