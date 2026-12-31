@@ -19,6 +19,17 @@
     <duration>600</duration>
   </burnMyWindow>
 
+  <!-- Optional Window Maker-style dockapps (loaded as gefach-dockapp-<name>.so modules):
+  <dockapps enabled="yes" size="64" position="right-center" resistance="8" gap="2">
+    <dockapp name="gfclock" format="24h" />
+    <dockapp name="gfsystemtray" gradient-start-offset="0x14161a" gradient-end-offset="0xf0eeea" />
+    <dockapp name="gfinfo" />
+    <dockapp name="gfeyes" />
+    <dockapp name="gfscreensaver" style="gears" />
+    <dockapp name="gfmix" step="5" />
+  </dockapps>
+  -->
+
   <environment>
     <var name="XCURSOR_THEME" value="Adwaita" />
     <var name="XCURSOR_SIZE" value="24" />

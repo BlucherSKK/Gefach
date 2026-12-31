@@ -1,0 +1,16 @@
+[package]
+name = "gefach-dockapp-gfscreensaver"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+authors = ["BlucherSKK <rus.bondarenko2007@gmail.com>"]
+license = "GPL-3.0-only"
+description = "Window Maker-style runtime-rendered screensaver dockapp (gears, donut, snow) for Gefach"
+
+[lib]
+name = "gefach_dockapp_gfscreensaver"
+crate-type = ["cdylib", "rlib"]
+path = "src/lib.rs"
+
+[dependencies]
+gefach-dockapp-abi = { path = "../gefach-dockapp-abi" }

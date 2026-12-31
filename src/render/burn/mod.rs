@@ -237,6 +237,7 @@ pub struct BurnWindowSnapshot {
     pub stacking: StackingLayer,
     pub ssd_titlebar: Option<(PixelBuffer, Point<i32, Logical>, Size<i32, Logical>)>,
     pub ssd_borders: Vec<(Rectangle<i32, Logical>, Color32F)>,
+    pub ssd_border_pixels: Vec<(PixelBuffer, Point<i32, Logical>, Size<i32, Logical>)>,
     pub surfaces: Vec<BurnSurfacePart>,
 }
 

@@ -212,8 +212,17 @@ def main() -> int:
             src_page = man_dir / page
             write_gz(src_page.read_bytes(), stage / "usr/share/man/man1" / f"{page}.gz", 0o644)
 
+        # Optional dockapp cdylib modules built in the workspace
+        shlib_targets: list[Path] = [bin_gefach, bin_gefnag]
+        for dock_name in ("gfclock", "gfsystemtray", "gfinfo", "gfeyes", "gfscreensaver", "gfmix"):
+            src_so = bin_dir / f"libgefach_dockapp_{dock_name}.so"
+            if src_so.is_file():
+                dst_so = stage / "usr/lib/gefach/dockapps" / f"gefach-dockapp-{dock_name}.so"
+                copy_file(src_so, dst_so, 0o644)
+                shlib_targets.append(dst_so)
+
         # Runtime shared library dependencies
-        depends = compute_shlib_depends(arch, [bin_gefach, bin_gefnag])
+        depends = compute_shlib_depends(arch, shlib_targets)
         installed_size = compute_installed_size_kb(stage)
 
         # DEBIAN control metadata

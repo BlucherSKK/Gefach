@@ -16,10 +16,16 @@
 
 extern crate xkbcommon;
 
+pub const GEFACH_VERSION: &str = match option_env!("GEFACH_VERSION") {
+    Some(v) => v,
+    None => env!("CARGO_PKG_VERSION"),
+};
+
 pub mod actions;
 pub mod backend;
 pub mod config;
 pub mod cycle;
+pub mod dockapps;
 pub mod fuzz_hooks;
 pub mod icons;
 pub mod input;

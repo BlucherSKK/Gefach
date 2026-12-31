@@ -94,10 +94,7 @@ fn register_labwc_runtime<T: 'static>(
     Ok(())
 }
 
-const GEFACH_VERSION: &str = match option_env!("GEFACH_VERSION") {
-    Some(v) => v,
-    None => env!("CARGO_PKG_VERSION"),
-};
+use gefach::GEFACH_VERSION;
 
 const HELP_TEXT: &str = "\
 Gefach — lightweight pure-Rust Wayland stacking compositor

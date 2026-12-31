@@ -14,6 +14,7 @@
 // along with this program.  If not, see <https://www.gnu.org/licenses/>.
 //! Openbox/gefach `themerc` theme loader and defaults matching `docs/themerc`.
 
+pub mod border;
 pub mod color;
 pub mod font;
 pub mod render;
@@ -22,10 +23,11 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
-use tracing::debug;
+use tracing::{debug, warn};
 
-use crate::config::rcxml::TitlebarButton;
+use crate::config::rcxml::{ThemeBorderOverwrite, TitlebarButton};
 use crate::config::{data_dirs, find_config_file};
+use border::{BorderStyle, BorderTexture};
 use color::Rgba;
 use font::Justification;
 
@@ -48,13 +50,23 @@ pub struct TitleBg {
 
 #[derive(Debug, Clone)]
 pub struct WindowTheme {
-    pub border_color: Rgba,
+    pub border: BorderStyle,
     pub title_bg: TitleBg,
     pub label_text_color: Rgba,
     pub button_unpressed_color: Rgba,
     pub button_colors: HashMap<TitlebarButton, Rgba>,
     pub shadow_size: i32,
     pub shadow_color: Rgba,
+}
+
+#[derive(Debug, Clone)]
+pub struct DockappTheme {
+    pub border: BorderStyle,
+    pub border_width: i32,
+    pub bg_color: Rgba,
+    pub font_color: Rgba,
+    pub font_name: Option<String>,
+    pub font_size: Option<f32>,
 }
 
 #[derive(Debug, Clone)]
@@ -123,6 +135,10 @@ pub struct Theme {
     pub snap_overlay_edge_border_width: i32,
     pub snap_overlay_region_border_color: Rgba,
     pub snap_overlay_edge_border_color: Rgba,
+
+    // dockapps
+    pub dockapp: DockappTheme,
+    dockapp_set: DockappStyleSet,
 }
 
 impl Default for Theme {
@@ -141,7 +157,7 @@ impl Default for Theme {
             toggled_keybind_color: Rgba::rgb(0xff, 0x00, 0x00),
 
             active: WindowTheme {
-                border_color: Rgba::rgb(0xaa, 0xaa, 0xaa),
+                border: BorderStyle::Color(Rgba::rgb(0xaa, 0xaa, 0xaa)),
                 title_bg: TitleBg {
                     gradient: GradientKind::Solid,
                     color: Rgba::rgb(0xe1, 0xde, 0xdb),
@@ -156,7 +172,7 @@ impl Default for Theme {
                 shadow_color: Rgba::new(0x00, 0x00, 0x00, 0x60),
             },
             inactive: WindowTheme {
-                border_color: Rgba::rgb(0xaa, 0xaa, 0xaa),
+                border: BorderStyle::Color(Rgba::rgb(0xaa, 0xaa, 0xaa)),
                 title_bg: TitleBg {
                     gradient: GradientKind::Solid,
                     color: Rgba::rgb(0xf6, 0xf5, 0xf4),
@@ -215,6 +231,16 @@ impl Default for Theme {
             snap_overlay_edge_border_width: 1,
             snap_overlay_region_border_color: Rgba::rgb(0xdd, 0xdd, 0xa6),
             snap_overlay_edge_border_color: Rgba::rgb(0xdd, 0xdd, 0xa6),
+
+            dockapp: DockappTheme {
+                border: BorderStyle::Color(Rgba::rgb(0xaa, 0xaa, 0xaa)),
+                border_width: 1,
+                bg_color: Rgba::rgb(0xe1, 0xde, 0xdb),
+                font_color: Rgba::rgb(0x00, 0x00, 0x00),
+                font_name: None,
+                font_size: None,
+            },
+            dockapp_set: DockappStyleSet::default(),
         }
     }
 }
@@ -244,7 +270,7 @@ impl Theme {
                     if path.is_file() {
                         if let Ok(text) = fs::read_to_string(&path) {
                             debug!("Loading theme from {}", path.display());
-                            theme.apply_str(&text);
+                            theme.apply_str_with_base(&text, path.parent());
                             found = true;
                             break;
                         }
@@ -261,7 +287,7 @@ impl Theme {
         {
             if let Ok(text) = fs::read_to_string(&override_path) {
                 debug!("Applying theme override from {}", override_path.display());
-                theme.apply_str(&text);
+                theme.apply_str_with_base(&text, override_path.parent());
             }
         }
 
@@ -270,6 +296,10 @@ impl Theme {
     }
 
     pub fn apply_str(&mut self, text: &str) {
+        self.apply_str_with_base(text, None);
+    }
+
+    pub fn apply_str_with_base(&mut self, text: &str, base_dir: Option<&Path>) {
         for raw_line in text.lines() {
             let line = raw_line.trim();
             if line.is_empty() || line.starts_with('#') {
@@ -280,10 +310,11 @@ impl Theme {
             };
             let k = key.trim().to_ascii_lowercase();
             let v = val.trim();
-            self.apply_line(&k, v);
+            self.apply_line(&k, v, base_dir);
         }
         self.refresh_titlebar_height();
         self.finish_osd();
+        self.finish_dockapp();
     }
 
     pub fn button_color(&self, active: bool, btn: TitlebarButton) -> Rgba {
@@ -299,12 +330,51 @@ impl Theme {
     pub fn apply_overwrite(&mut self, items: &[(String, String)]) {
         for (name, value) in items {
             let k = name.trim().to_ascii_lowercase();
-            if self.apply_entry(&k, value.trim()) {
+            if self.apply_entry(&k, value.trim(), None) {
                 self.set_keys.insert(k);
             }
         }
         self.refresh_titlebar_height();
         self.finish_osd();
+        self.finish_dockapp();
+    }
+
+    /// Apply structured `<item name="..." type="color|texture|sidecolor" ... />` border overwrites.
+    pub fn apply_border_overwrites(
+        &mut self,
+        items: &[ThemeBorderOverwrite],
+        base_dir: Option<&Path>,
+    ) {
+        for item in items {
+            let key = item.name.trim().to_ascii_lowercase();
+            let fallback = match key.as_str() {
+                "window.active.border" => self.active.border.primary_color(),
+                "window.inactive.border" => self.inactive.border.primary_color(),
+                "dockapp.border" => self.dockapp.border.primary_color(),
+                _ => continue,
+            };
+            let Some(style) = build_border_style(item, base_dir, fallback) else {
+                continue;
+            };
+            match key.as_str() {
+                "window.active.border" => {
+                    self.active.border = style;
+                    self.set_keys.insert(key);
+                }
+                "window.inactive.border" => {
+                    self.inactive.border = style;
+                    self.set_keys.insert(key);
+                }
+                "dockapp.border" => {
+                    self.dockapp.border = style;
+                    self.dockapp_set.border = true;
+                    self.set_keys.insert(key);
+                }
+                _ => {}
+            }
+        }
+        self.finish_osd();
+        self.finish_dockapp();
     }
 
     fn refresh_titlebar_height(&mut self) {
@@ -312,21 +382,21 @@ impl Theme {
         self.titlebar_height = self.window_button_height.saturating_add(pad).max(18);
     }
 
-    fn apply_line(&mut self, k: &str, v: &str) {
-        if self.apply_entry(k, v) {
+    fn apply_line(&mut self, k: &str, v: &str, base_dir: Option<&Path>) {
+        if self.apply_entry(k, v, base_dir) {
             self.set_keys.insert(k.to_string());
         }
         for target in openbox_aliases(k) {
             if self.set_keys.contains(*target) {
                 continue;
             }
-            if self.apply_entry(target, v) {
+            if self.apply_entry(target, v, base_dir) {
                 self.set_keys.insert((*target).to_string());
             }
         }
     }
 
-    fn apply_entry(&mut self, k: &str, v: &str) -> bool {
+    fn apply_entry(&mut self, k: &str, v: &str, base_dir: Option<&Path>) -> bool {
         let parse_i = || v.parse::<i32>().ok();
         let parse_c = || {
             let first = v.split(',').next().unwrap_or(v);
@@ -359,14 +429,55 @@ impl Theme {
                     self.titlebar_padding_height = n.max(0);
                 }
             }
-            "window.active.border.color" => {
-                if let Some(c) = parse_c() {
-                    self.active.border_color = c;
+            "window.active.border" => {
+                let fallback = self.active.border.primary_color();
+                if let Some(b) = BorderStyle::parse_themerc(v, base_dir, fallback) {
+                    self.active.border = b;
                 }
             }
-            "window.inactive.border.color" => {
+            "window.inactive.border" => {
+                let fallback = self.inactive.border.primary_color();
+                if let Some(b) = BorderStyle::parse_themerc(v, base_dir, fallback) {
+                    self.inactive.border = b;
+                }
+            }
+            "dockapp.border" => {
+                let fallback = self.dockapp.border.primary_color();
+                if let Some(b) = BorderStyle::parse_themerc(v, base_dir, fallback) {
+                    self.dockapp.border = b;
+                    self.dockapp_set.border = true;
+                }
+            }
+            "dockapp.border.width" => {
+                if let Some(n) = parse_i() {
+                    self.dockapp.border_width = n.max(0);
+                    self.dockapp_set.border_width = true;
+                }
+            }
+            "dockapp.bg.color" => {
                 if let Some(c) = parse_c() {
-                    self.inactive.border_color = c;
+                    self.dockapp.bg_color = c;
+                    self.dockapp_set.bg = true;
+                }
+            }
+            "dockapp.font.color" | "dockapp.label.text.color" => {
+                if let Some(c) = parse_c() {
+                    self.dockapp.font_color = c;
+                    self.dockapp_set.font_color = true;
+                }
+            }
+            "dockapp.font.name" | "dockapp.font" => {
+                if !v.is_empty() {
+                    self.dockapp.font_name = Some(v.to_string());
+                    self.dockapp_set.font_name = true;
+                }
+            }
+            "dockapp.font.size" => {
+                if let Ok(sz) = v.parse::<f32>() {
+                    if sz.is_finite() {
+                        self.dockapp.font_size = Some(sz.clamp(6.0, 128.0));
+                        self.dockapp_set.font_size = true;
+                    }
                 }
             }
             "window.active.indicator.toggled-keybind.color" => {
@@ -725,6 +836,84 @@ impl Theme {
             self.osd_switcher_item_active_bg_color = self.osd_bg_color.over(tint);
         }
     }
+    /// Fill dockapp defaults from the Openbox-3 / window theme when not overridden.
+    fn finish_dockapp(&mut self) {
+        if !self.dockapp_set.border {
+            self.dockapp.border = self.active.border.clone();
+        }
+        if !self.dockapp_set.border_width {
+            self.dockapp.border_width = self.border_width;
+        }
+        if !self.dockapp_set.bg {
+            self.dockapp.bg_color = self.active.title_bg.color;
+        }
+        if !self.dockapp_set.font_color {
+            self.dockapp.font_color = self.active.label_text_color;
+        }
+    }
+}
+
+fn build_border_style(
+    item: &ThemeBorderOverwrite,
+    base_dir: Option<&Path>,
+    fallback: Rgba,
+) -> Option<BorderStyle> {
+    let inferred_kind = item
+        .kind
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if item.texture.is_some() {
+                "texture".to_string()
+            } else if item.color_up.is_some()
+                || item.color_down.is_some()
+                || item.color_left.is_some()
+                || item.color_right.is_some()
+            {
+                "sidecolor".to_string()
+            } else {
+                "color".to_string()
+            }
+        });
+
+    match inferred_kind.as_str() {
+        "color" => {
+            let raw = item.color.as_deref()?;
+            Rgba::parse(raw).map(BorderStyle::Color)
+        }
+        "texture" => {
+            // `color` attribute is intentionally ignored for type="texture".
+            let spec = item.texture.as_deref()?;
+            match BorderTexture::load(spec, base_dir) {
+                Some(texture) => Some(BorderStyle::Texture {
+                    texture,
+                    fallback,
+                }),
+                None => {
+                    warn!("Skipping invalid border texture for '{}'", item.name);
+                    None
+                }
+            }
+        }
+        "sidecolor" => {
+            let base = item.color.as_deref().and_then(Rgba::parse).unwrap_or(fallback);
+            let up = item.color_up.as_deref().and_then(Rgba::parse).unwrap_or(base);
+            let down = item.color_down.as_deref().and_then(Rgba::parse).unwrap_or(base);
+            let left = item.color_left.as_deref().and_then(Rgba::parse).unwrap_or(base);
+            let right = item.color_right.as_deref().and_then(Rgba::parse).unwrap_or(base);
+            Some(BorderStyle::SideColor {
+                up,
+                down,
+                left,
+                right,
+            })
+        }
+        other => {
+            warn!("Unknown border type '{}' for '{}'", other, item.name);
+            None
+        }
+    }
 }
 
 #[cfg(test)]
@@ -783,8 +972,8 @@ mod tests {
              borderWidth: 1\n\
              border.color: #000000\n",
         );
-        assert_eq!(theme.active.border_color, Rgba::rgb(0, 0, 0));
-        assert_eq!(theme.inactive.border_color, Rgba::rgb(0, 0, 0));
+        assert_eq!(theme.active.border, BorderStyle::Color(Rgba::rgb(0, 0, 0)));
+        assert_eq!(theme.inactive.border, BorderStyle::Color(Rgba::rgb(0, 0, 0)));
         assert_eq!(theme.menu_border_color, Rgba::rgb(0, 0, 0));
         assert_eq!(theme.border_width, 1);
         assert_eq!(theme.osd_bg_color, Rgba::rgb(0x2f, 0x30, 0x50));
@@ -804,7 +993,7 @@ mod tests {
              border.color: #000000\n",
         );
         assert_eq!(theme.osd_border_color, Rgba::rgb(0x11, 0x22, 0x33));
-        assert_eq!(theme.active.border_color, Rgba::rgb(0, 0, 0));
+        assert_eq!(theme.active.border, BorderStyle::Color(Rgba::rgb(0, 0, 0)));
     }
 
     #[test]
@@ -813,24 +1002,151 @@ mod tests {
         theme.apply_str("border.color: #000000\n");
         theme.apply_overwrite(&[("osd.border.color".to_string(), "#4b4c65".to_string())]);
         assert_eq!(theme.osd_border_color, Rgba::rgb(0x4b, 0x4c, 0x65));
-        assert_eq!(theme.active.border_color, Rgba::rgb(0, 0, 0));
+        assert_eq!(theme.active.border, BorderStyle::Color(Rgba::rgb(0, 0, 0)));
+    }
+
+    #[test]
+    fn legacy_border_color_keys_are_ignored_in_overwrite_and_dockapp_inherits_theme() {
+        let mut theme = Theme::default();
+        theme.apply_str(
+            "border.width: 3\n\
+             window.active.title.bg.color: #123456\n\
+             window.active.label.text.color: #fedcba\n\
+             window.active.border: #336699\n",
+        );
+        assert_eq!(theme.dockapp.border_width, 3);
+        assert_eq!(theme.dockapp.bg_color, Rgba::rgb(0x12, 0x34, 0x56));
+        assert_eq!(theme.dockapp.font_color, Rgba::rgb(0xfe, 0xdc, 0xba));
+        assert_eq!(theme.dockapp.border, BorderStyle::Color(Rgba::rgb(0x33, 0x66, 0x99)));
+
+        // Legacy canonical name is ignored in <overwrite>
+        theme.apply_overwrite(&[("window.active.border.color".to_string(), "#ff0000".to_string())]);
+        assert_eq!(theme.active.border, BorderStyle::Color(Rgba::rgb(0x33, 0x66, 0x99)));
+
+        // Explicit dockapp override wins
+        theme.apply_overwrite(&[
+            ("dockapp.bg.color".to_string(), "#111111".to_string()),
+            ("dockapp.font.color".to_string(), "#eeeeee".to_string()),
+            ("dockapp.font.name".to_string(), "DejaVu Sans Mono".to_string()),
+            ("dockapp.font.size".to_string(), "11".to_string()),
+            ("dockapp.border.width".to_string(), "2".to_string()),
+        ]);
+        assert_eq!(theme.dockapp.bg_color, Rgba::rgb(0x11, 0x11, 0x11));
+        assert_eq!(theme.dockapp.font_color, Rgba::rgb(0xee, 0xee, 0xee));
+        assert_eq!(theme.dockapp.font_name.as_deref(), Some("DejaVu Sans Mono"));
+        assert_eq!(theme.dockapp.font_size, Some(11.0));
+        assert_eq!(theme.dockapp.border_width, 2);
+    }
+
+    #[test]
+    fn border_overwrite_supports_color_sidecolor_and_texture_ignoring_color() {
+        let mut theme = Theme::default();
+        theme.apply_border_overwrites(
+            &[ThemeBorderOverwrite {
+                name: "window.active.border".to_string(),
+                kind: Some("sidecolor".to_string()),
+                color: None,
+                texture: None,
+                color_up: Some("#ff0000".to_string()),
+                color_down: Some("#00ff00".to_string()),
+                color_left: Some("#0000ff".to_string()),
+                color_right: Some("yellow".to_string()),
+            }],
+            None,
+        );
+        assert_eq!(
+            theme.active.border,
+            BorderStyle::SideColor {
+                up: Rgba::rgb(255, 0, 0),
+                down: Rgba::rgb(0, 255, 0),
+                left: Rgba::rgb(0, 0, 255),
+                right: Rgba::rgb(255, 255, 0),
+            }
+        );
+
+        let mut png_bytes = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut png_bytes, 1, 1);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut w = enc.write_header().unwrap();
+            w.write_image_data(&[10, 20, 30, 255]).unwrap();
+        }
+        const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut b64 = String::new();
+        for c in png_bytes.chunks(3) {
+            let b0 = c[0] as u32;
+            let b1 = if c.len() > 1 {
+                c[1] as u32
+            } else {
+                0
+            };
+            let b2 = if c.len() > 2 {
+                c[2] as u32
+            } else {
+                0
+            };
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            b64.push(T[((n >> 18) & 63) as usize] as char);
+            b64.push(T[((n >> 12) & 63) as usize] as char);
+            b64.push(if c.len() > 1 {
+                T[((n >> 6) & 63) as usize] as char
+            } else {
+                '='
+            });
+            b64.push(if c.len() > 2 {
+                T[(n & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+
+        theme.apply_border_overwrites(
+            &[ThemeBorderOverwrite {
+                name: "window.inactive.border".to_string(),
+                kind: Some("texture".to_string()),
+                color: Some("#ff00ff".to_string()),
+                texture: Some(format!("data:image/png;base64,{b64}")),
+                color_up: None,
+                color_down: None,
+                color_left: None,
+                color_right: None,
+            }],
+            None,
+        );
+        match &theme.inactive.border {
+            BorderStyle::Texture {
+                texture,
+                fallback,
+            } => {
+                assert_eq!((texture.width, texture.height), (1, 1));
+                assert_eq!(texture.pixel(0, 0), [10, 20, 30, 255]);
+                assert_ne!(*fallback, Rgba::rgb(255, 0, 255));
+            }
+            other => panic!("expected texture border, got {other:?}"),
+        }
     }
 }
 
 /// Openbox-3 keys that fill a Gefach style object when that object was not set by its own name.
 fn openbox_aliases(key: &str) -> &'static [&'static str] {
     match key {
-        "borderwidth" => &["border.width", "osd.border.width"],
-        "border.width" => &["osd.border.width"],
+        "borderwidth" => &["border.width", "osd.border.width", "dockapp.border.width"],
+        "border.width" => &["osd.border.width", "dockapp.border.width"],
         "border.color" => &[
-            "window.active.border.color",
-            "window.inactive.border.color",
+            "window.active.border",
+            "window.inactive.border",
             "osd.border.color",
             "menu.border.color",
+            "dockapp.border",
         ],
-        "window.active.border.color" => &["osd.border.color"],
-        "window.active.title.bg.color" => &["osd.bg.color"],
-        "window.active.label.text.color" => &["osd.label.text.color"],
+        "window.active.border.color" => {
+            &["window.active.border", "osd.border.color", "dockapp.border"]
+        }
+        "window.inactive.border.color" => &["window.inactive.border"],
+        "window.active.border" => &["osd.border.color", "dockapp.border"],
+        "window.active.title.bg.color" => &["osd.bg.color", "dockapp.bg.color"],
+        "window.active.label.text.color" => &["osd.label.text.color", "dockapp.font.color"],
         "menu.items.bg.color" => &["osd.unhilight.bg.color"],
         "menu.items.active.bg.color" => &["osd.hilight.bg.color"],
         "menu.items.active.bg.border.color" => {
@@ -850,4 +1166,14 @@ struct OsdSet {
     label: bool,
     item_active_bg: bool,
     item_active_border: bool,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct DockappStyleSet {
+    border: bool,
+    border_width: bool,
+    bg: bool,
+    font_color: bool,
+    font_name: bool,
+    font_size: bool,
 }

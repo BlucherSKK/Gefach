@@ -589,6 +589,7 @@ dependencies = [
  "drm",
  "drm-fourcc",
  "gbm",
+ "gefach-dockapp-abi",
  "glow",
  "input",
  "libc",
@@ -614,6 +615,53 @@ dependencies = [
  "x11rb 0.14.0",
  "xcursor",
  "xkbcommon",
+]
+
+[[package]]
+name = "gefach-dockapp-abi"
+version = "0.1.0"
+
+[[package]]
+name = "gefach-dockapp-gfclock"
+version = "0.1.0"
+dependencies = [
+ "gefach-dockapp-abi",
+ "libc",
+]
+
+[[package]]
+name = "gefach-dockapp-gfeyes"
+version = "0.1.0"
+dependencies = [
+ "gefach-dockapp-abi",
+]
+
+[[package]]
+name = "gefach-dockapp-gfinfo"
+version = "0.1.0"
+dependencies = [
+ "gefach-dockapp-abi",
+]
+
+[[package]]
+name = "gefach-dockapp-gfmix"
+version = "0.1.0"
+dependencies = [
+ "gefach-dockapp-abi",
+]
+
+[[package]]
+name = "gefach-dockapp-gfscreensaver"
+version = "0.1.0"
+dependencies = [
+ "gefach-dockapp-abi",
+]
+
+[[package]]
+name = "gefach-dockapp-gfsystemtray"
+version = "0.1.0"
+dependencies = [
+ "gefach-dockapp-abi",
 ]
 
 [[package]]

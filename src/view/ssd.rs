@@ -325,6 +325,7 @@ pub fn hit_test_ssd(
 #[derive(Clone)]
 pub struct CachedSsd {
     pub titlebar: Option<(PixelBuffer, Point<i32, Logical>, Size<i32, Logical>)>,
+    pub side_borders: Vec<(PixelBuffer, Point<i32, Logical>, Size<i32, Logical>)>,
 }
 
 /// Render the SSD titlebar into a cached zero-copy `PixelBuffer`.
@@ -345,6 +346,13 @@ pub fn render_ssd(
     let bw = metrics.border_width;
     let th = metrics.titlebar_height;
     let outer_w = (client_size.w + bw * 2).max(1);
+    let outer_h = (if shaded {
+        0
+    } else {
+        client_size.h
+    } + th
+        + bw * 2)
+        .max(1);
     let wt = if active {
         &theme.active
     } else {
@@ -370,19 +378,36 @@ pub fn render_ssd(
         };
 
         // Border background fill
-        let mut border_paint = tiny_skia::Paint::default();
-        border_paint.set_color(wt.border_color.to_tiny_skia());
-        border_paint.anti_alias = true;
-        fill_rounded_rect(
-            &mut pixmap,
-            0.0,
-            0.0,
-            outer_w as f32,
-            tb_h as f32,
-            radius,
-            !shaded,
-            &border_paint,
-        );
+        match &wt.border {
+            crate::theme::border::BorderStyle::Color(c) => {
+                let mut border_paint = tiny_skia::Paint::default();
+                border_paint.set_color(c.to_tiny_skia());
+                border_paint.anti_alias = true;
+                fill_rounded_rect(
+                    &mut pixmap,
+                    0.0,
+                    0.0,
+                    outer_w as f32,
+                    tb_h as f32,
+                    radius,
+                    !shaded,
+                    &border_paint,
+                );
+            }
+            style => {
+                crate::theme::border::paint_border_region(
+                    &mut pixmap,
+                    style,
+                    outer_w,
+                    outer_h,
+                    bw,
+                    0,
+                    0,
+                    radius,
+                    !shaded,
+                );
+            }
+        }
 
         if th > 0 {
             let inner_w = (outer_w - bw * 2).max(1) as f32;
@@ -401,13 +426,18 @@ pub fn render_ssd(
 
             // Subtle bottom separator line below titlebar
             if !shaded && bw > 0 {
+                let (sep_x, sep_w) = if wt.border.needs_pixel_sides() {
+                    (bw as f32, inner_w)
+                } else {
+                    (0.0, outer_w as f32)
+                };
                 fill_rect(
                     &mut pixmap,
-                    0.0,
+                    sep_x,
                     (bw + th - 1) as f32,
-                    outer_w as f32,
+                    sep_w,
                     1.0,
-                    wt.border_color,
+                    wt.border.primary_color(),
                 );
             }
 
@@ -466,8 +496,68 @@ pub fn render_ssd(
         None
     };
 
+    let mut side_borders = Vec::new();
+    if !shaded && bw > 0 && client_size.h > 0 && wt.border.needs_pixel_sides() {
+        let side_h = client_size.h;
+        if let Some(mut left_pm) = Pixmap::new(bw as u32, side_h as u32) {
+            crate::theme::border::paint_border_region(
+                &mut left_pm,
+                &wt.border,
+                outer_w,
+                outer_h,
+                bw,
+                0,
+                bw + th,
+                0.0,
+                false,
+            );
+            side_borders.push((
+                PixelBuffer::from_pixmap(left_pm),
+                Point::from((-bw, 0)),
+                Size::from((bw, side_h)),
+            ));
+        }
+        if let Some(mut right_pm) = Pixmap::new(bw as u32, side_h as u32) {
+            crate::theme::border::paint_border_region(
+                &mut right_pm,
+                &wt.border,
+                outer_w,
+                outer_h,
+                bw,
+                outer_w - bw,
+                bw + th,
+                0.0,
+                false,
+            );
+            side_borders.push((
+                PixelBuffer::from_pixmap(right_pm),
+                Point::from((client_size.w, 0)),
+                Size::from((bw, side_h)),
+            ));
+        }
+        if let Some(mut bot_pm) = Pixmap::new(outer_w as u32, bw as u32) {
+            crate::theme::border::paint_border_region(
+                &mut bot_pm,
+                &wt.border,
+                outer_w,
+                outer_h,
+                bw,
+                0,
+                outer_h - bw,
+                0.0,
+                false,
+            );
+            side_borders.push((
+                PixelBuffer::from_pixmap(bot_pm),
+                Point::from((-bw, client_size.h)),
+                Size::from((outer_w, bw)),
+            ));
+        }
+    }
+
     CachedSsd {
         titlebar,
+        side_borders,
     }
 }
 
@@ -504,14 +594,14 @@ mod tests {
         theme.window_button_hover_bg_color = Rgba::rgb(255, 255, 0);
         theme.window_button_hover_bg_corner_radius = 2;
 
-        theme.active.border_color = Rgba::rgb(255, 0, 0);
+        theme.active.border = crate::theme::border::BorderStyle::Color(Rgba::rgb(255, 0, 0));
         theme.active.title_bg.gradient = GradientKind::Solid;
         theme.active.title_bg.color = Rgba::rgb(0, 0, 255);
         theme.active.label_text_color = Rgba::rgb(255, 255, 255);
         theme.active.button_unpressed_color = Rgba::rgb(0, 255, 0);
         theme.active.button_colors.clear();
 
-        theme.inactive.border_color = Rgba::rgb(120, 40, 40);
+        theme.inactive.border = crate::theme::border::BorderStyle::Color(Rgba::rgb(120, 40, 40));
         theme.inactive.title_bg.gradient = GradientKind::Solid;
         theme.inactive.title_bg.color = Rgba::rgb(40, 40, 120);
         theme.inactive.label_text_color = Rgba::rgb(200, 200, 200);

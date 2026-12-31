@@ -1,0 +1,332 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 BlucherSKK <rus.bondarenko2007@gmail.com>
+//! End-to-end integration tests for textured/per-side borders and Window Maker-style dockapps.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use gefach::config::rcxml::RcXml;
+use gefach::dockapps::{
+    DockAnchor, DockEdge, DockPosition, dock_rect_for, reserve_dock_usable_area,
+};
+use gefach::output::{OutputModeInfo, OutputState};
+use gefach::render::collect_output_render_items;
+use gefach::state::GefachState;
+use gefach::theme::Theme;
+use gefach::theme::border::{BorderStyle, BorderTexture};
+use gefach::theme::color::Rgba;
+use gefach::theme::font::FontRenderer;
+use gefach::types::{Point, Rectangle, Size, Subpixel, Transform};
+use gefach::view::View;
+use gefach::view::snap::{EdgeResistance, apply_screen_edge_resistance_per_edge};
+use gefach::view::ssd::{SsdMetrics, render_ssd};
+use gefach::wayland::xdg_shell::ToplevelHandle;
+use wayland_server::Display;
+
+fn find_dockapp_dir() -> PathBuf {
+    let exe = std::env::current_exe().expect("current_exe");
+    // target/<profile>/deps/<test-bin> -> target/<profile>
+    exe.parent().unwrap().parent().unwrap().to_path_buf()
+}
+
+fn make_state_with_config(xml: &str) -> (Display<GefachState>, GefachState, tempfile::TempDir) {
+    let tmp = tempfile::tempdir().unwrap();
+    let rc_path = tmp.path().join("rc.xml");
+    std::fs::write(&rc_path, xml).unwrap();
+
+    let display: Display<GefachState> = Display::new().unwrap();
+    let dh = display.handle();
+    let mut state = GefachState::new(
+        dh.clone(),
+        "test-dockapps".to_string(),
+        Some(rc_path),
+        Some(tmp.path().to_path_buf()),
+        false,
+    );
+    let mode = OutputModeInfo {
+        width: 1280,
+        height: 720,
+        refresh_mhz: 60_000,
+        preferred: true,
+    };
+    let out = OutputState::new(
+        &dh,
+        "HEADLESS-1".to_string(),
+        "Test Output".to_string(),
+        (320, 180),
+        Subpixel::Unknown,
+        vec![mode],
+        mode,
+        Point::new(0, 0),
+        Transform::Normal,
+        1.0,
+        true,
+    );
+    state.outputs.push(out);
+    state.refresh_outputs_and_notify();
+    (display, state, tmp)
+}
+
+fn add_window(state: &mut GefachState, x: i32, y: i32, w: i32, h: i32) -> u64 {
+    let tl = ToplevelHandle::default();
+    tl.inner.lock().unwrap().geometry = Some(Rectangle::new(Point::new(0, 0), Size::new(w, h)));
+    let id = state.next_view_id;
+    state.next_view_id += 1;
+    let mut v = View::new(id, tl, 0, true);
+    v.location = Point::new(x, y);
+    v.placed = true;
+    state.views.push(v);
+    id
+}
+
+#[test]
+fn rcxml_parses_border_overwrites_and_dockapps() {
+    let xml = r##"
+    <gefach_config>
+      <theme>
+        <name>default</name>
+        <overwrite>
+          <item name="window.active.border" type="sidecolor" color-up="#ff0000" color-dowm="#00ff00" color-left="#0000ff" color-right="yellow" />
+          <item name="window.inactive.border" type="texture" color="#ff00ff" texture="/tmp/unused.png" />
+          <item name="dockapp.bg.color">#102030</item>
+          <item name="dockapp.font.color">#f0f0f0</item>
+          <item name="dockapp.font.size">9</item>
+          <item name="dockapp.border.width">2</item>
+        </overwrite>
+        <font place="DockApp"><name>DejaVu Sans</name><size>10</size></font>
+      </theme>
+      <dockapps enabled="yes" size="64" position="left-quarter" resistance="12" gap="4">
+        <dockapp name="gfclock" format="12h" />
+        <dockapp name="gfsystemtray" gradient-start-offset="0x112233" gradient-end-offset="0x000001" />
+        <dockapp name="gfinfo" interface="lo" />
+        <dockapp name="gfeyes" />
+        <dockapp name="gfsreensaver" style="donut" />
+        <dockapp name="gfmix" step="10" />
+      </dockapps>
+    </gefach_config>
+    "##;
+    let mut rc = RcXml::default();
+    rc.merge_xml(xml).unwrap();
+
+    assert_eq!(rc.theme_border_overwrites.len(), 2);
+    assert_eq!(rc.theme_border_overwrites[0].color_down.as_deref(), Some("#00ff00"));
+    assert_eq!(rc.theme_border_overwrites[1].kind.as_deref(), Some("texture"));
+    // color must be ignored for type="texture"
+    assert_eq!(rc.theme_border_overwrites[1].color, None);
+    assert_eq!(rc.font_dockapp.as_ref().map(|f| f.family.as_str()), Some("DejaVu Sans"));
+
+    assert!(rc.dockapps.enabled);
+    assert_eq!(rc.dockapps.size, 64);
+    assert_eq!(
+        rc.dockapps.position,
+        DockPosition {
+            edge: DockEdge::Left,
+            anchor: DockAnchor::Quarter,
+        }
+    );
+    assert_eq!(rc.dockapps.resistance, 12);
+    assert_eq!(rc.dockapps.gap, 4);
+    assert_eq!(rc.dockapps.items.len(), 6);
+    assert_eq!(rc.dockapps.items[4].name, "gfscreensaver");
+    assert_eq!(rc.dockapps.items[4].params, vec![("style".to_string(), "donut".to_string())]);
+
+    let mut theme = Theme::default();
+    theme.apply_overwrite(&rc.theme_overwrite);
+    theme.apply_border_overwrites(&rc.theme_border_overwrites[..1], None);
+    assert!(matches!(theme.active.border, BorderStyle::SideColor { .. }));
+    assert_eq!(theme.dockapp.bg_color, Rgba::rgb(0x10, 0x20, 0x30));
+    assert_eq!(theme.dockapp.font_color, Rgba::rgb(0xf0, 0xf0, 0xf0));
+    assert_eq!(theme.dockapp.font_size, Some(9.0));
+    assert_eq!(theme.dockapp.border_width, 2);
+}
+
+#[test]
+fn all_six_dockapp_modules_load_render_run_mpsc_drag_and_shift_windows() {
+    let dock_dir = find_dockapp_dir();
+    let all_present = ["gfclock", "gfsystemtray", "gfinfo", "gfeyes", "gfscreensaver", "gfmix"]
+        .iter()
+        .all(|n| dock_dir.join(format!("libgefach_dockapp_{n}.so")).is_file());
+    if !all_present {
+        eprintln!(
+            "Skipping dynamic dlopen test because dockapp .so files are not built yet in {}",
+            dock_dir.display()
+        );
+        return;
+    }
+
+    unsafe {
+        std::env::set_var("GEFACH_DOCKAPP_DIR", &dock_dir);
+    }
+
+    let xml = r#"
+    <gefach_config>
+      <resistance>
+        <screenEdgeStrength>20</screenEdgeStrength>
+      </resistance>
+      <dockapps enabled="yes" size="64" position="right-center" resistance="16" gap="2">
+        <dockapp name="gfclock" format="24h" />
+        <dockapp name="gfsystemtray" backend="dummy" gradient-start-offset="0x000002" gradient-end-offset="0x111111" />
+        <dockapp name="gfinfo" interface="lo" />
+        <dockapp name="gfeyes" />
+        <dockapp name="gfscreensaver" style="gears" />
+        <dockapp name="gfmix" backend="dummy" step="5" />
+      </dockapps>
+    </gefach_config>
+    "#;
+    let (_display, mut state, _tmp) = make_state_with_config(xml);
+    assert_eq!(state.dockapps.len(), 6, "all 6 dockapp modules should dlopen cleanly");
+    assert!(state.dockapps.is_visible());
+
+    // Output usable area reserves 64 (dock) + 16 (resistance) = 80 px on the right.
+    let expected_right = reserve_dock_usable_area(
+        Rectangle::new(Point::new(0, 0), Size::new(1280, 720)),
+        DockEdge::Right,
+        64,
+        16,
+    );
+    assert_eq!(state.outputs[0].usable_area, expected_right);
+
+    // Every tile produced non-empty rendered pixels.
+    for (buf, rect) in state.dockapps.tile_buffers() {
+        assert_eq!(rect.size, Size::new(64, 64));
+        assert!(buf.bytes.lock().iter().any(|&b| b != 0));
+    }
+
+    // Scene includes all 6 dockapp tiles.
+    let items = collect_output_render_items(&mut state, "HEADLESS-1", false);
+    let pixel_items = items
+        .iter()
+        .filter(|i| matches!(i, gefach::render::RenderItem::Pixel { size, .. } if *size == Size::new(64, 64)))
+        .count();
+    assert_eq!(pixel_items, 6);
+
+    // Pointer move notifies gfeyes and click/scroll interact with modules cleanly.
+    assert!(state.dockapps.on_pointer_move_global(Point::new(100.0, 100.0), &state.theme));
+    let screensaver_tile = 4;
+    assert!(state.dockapps.on_pointer_click(
+        screensaver_tile,
+        Point::new(20.0, 20.0),
+        Point::new(1236.0, 300.0),
+        gefach_dockapp_abi::DOCKAPP_BUTTON_LEFT,
+        &state.theme,
+    ));
+    let mix_tile = 5;
+    assert!(state.dockapps.on_pointer_scroll(
+        mix_tile,
+        Point::new(20.0, 20.0),
+        Point::new(1236.0, 400.0),
+        -15.0,
+        &state.theme,
+    ));
+
+    // Allow mpsc worker threads to deliver initial/triggered task results and tick cleanly.
+    std::thread::sleep(Duration::from_millis(80));
+    let _ = state.dockapps.tick(Instant::now() + Duration::from_secs(2), &state.theme);
+
+    // Place a floating window touching the left edge, then drag the dock to left-quarter.
+    let vid = add_window(&mut state, 10, 120, 300, 200);
+    state.start_dock_drag(Point::new(1248.0, 360.0));
+    state.update_dock_drag(Point::new(8.0, 180.0));
+    let expected_snap = dock_rect_for(
+        Rectangle::new(Point::new(0, 0), Size::new(1280, 720)),
+        DockPosition {
+            edge: DockEdge::Left,
+            anchor: DockAnchor::Quarter,
+        },
+        6,
+        64,
+        2,
+    );
+    assert_eq!(state.snap_preview.map(|p| p.target), Some(expected_snap));
+    state.finish_dock_drag();
+    assert!(state.snap_preview.is_none());
+    assert_eq!(state.dockapps.position.edge, DockEdge::Left);
+    assert_eq!(state.dockapps.position.anchor, DockAnchor::Quarter);
+
+    // Floating window must have been shifted rightward past dock (64) + resistance (16) = 80 px.
+    let v = state.views.iter().find(|v| v.id == vid).unwrap();
+    let outer = v.outer_geometry(&state.theme, &state.rc);
+    assert!(
+        outer.loc.x >= 80,
+        "expected window outer.x >= 80 after dock moved left, got {}",
+        outer.loc.x
+    );
+
+    // Clean teardown joins worker threads before dlclose.
+    state.dockapps.clear();
+    assert!(state.dockapps.is_empty());
+}
+
+#[test]
+fn ssd_renders_sidecolor_and_texture_borders_and_window_drag_uses_additive_dock_resistance() {
+    let rc = RcXml::default();
+    let font = FontRenderer::load(None);
+    let mut theme = Theme::default();
+    theme.border_width = 4;
+    theme.titlebar_height = 24;
+    let metrics = SsdMetrics::compute(true, true, &theme, &rc);
+    let client = Size::new(200, 120);
+
+    // Solid color border emits no side border pixel buffers (rendered as solid quads).
+    theme.active.border = BorderStyle::Color(Rgba::rgb(0x40, 0x50, 0x60));
+    let solid_ssd =
+        render_ssd(client, "Solid", true, false, false, None, metrics, &theme, &rc, &font);
+    assert!(solid_ssd.side_borders.is_empty());
+
+    // Per-side color border emits 3 side border pixel buffers (left, right, bottom).
+    theme.active.border = BorderStyle::SideColor {
+        up: Rgba::rgb(0xff, 0x00, 0x00),
+        down: Rgba::rgb(0x00, 0xff, 0x00),
+        left: Rgba::rgb(0x00, 0x00, 0xff),
+        right: Rgba::rgb(0xff, 0xff, 0x00),
+    };
+    let side_ssd =
+        render_ssd(client, "Sides", true, false, false, None, metrics, &theme, &rc, &font);
+    assert_eq!(side_ssd.side_borders.len(), 3);
+    for (buf, _, _) in &side_ssd.side_borders {
+        assert!(buf.bytes.lock().iter().any(|&b| b != 0));
+    }
+
+    // Textured border also emits 3 non-empty side border pixel buffers.
+    let mut tex_px = Vec::with_capacity(16 * 16 * 4);
+    for y in 0..16u8 {
+        for x in 0..16u8 {
+            tex_px.extend_from_slice(&[x * 16, y * 16, 0xaa, 0xff]);
+        }
+    }
+    let tex = Arc::new(BorderTexture::from_rgba(16, 16, tex_px).expect("valid texture"));
+    theme.active.border = BorderStyle::Texture {
+        texture: tex,
+        fallback: Rgba::rgb(0x22, 0x22, 0x22),
+    };
+    let tex_ssd = render_ssd(client, "Tex", true, false, false, None, metrics, &theme, &rc, &font);
+    assert_eq!(tex_ssd.side_borders.len(), 3);
+    for (buf, _, _) in &tex_ssd.side_borders {
+        assert!(buf.bytes.lock().iter().any(|&b| b != 0));
+    }
+
+    // Additive window edge resistance: screenEdgeStrength (20) + dock resistance (16) = 36 on Right.
+    let usable = reserve_dock_usable_area(
+        Rectangle::new(Point::new(0, 0), Size::new(1280, 720)),
+        DockEdge::Right,
+        64,
+        16,
+    );
+    assert_eq!(usable.size.w, 1200);
+    let base_only = EdgeResistance::uniform(20);
+    let mut combined = base_only;
+    combined.right += 16;
+
+    // 25 px overshoot past right edge (1200): resisted by combined (36), breaks through base (20).
+    let proposed_25 = Rectangle::new(Point::new(925, 100), Size::new(300, 200));
+    let res_base_25 = apply_screen_edge_resistance_per_edge(proposed_25, usable, base_only);
+    let res_comb_25 = apply_screen_edge_resistance_per_edge(proposed_25, usable, combined);
+    assert_eq!(res_base_25.x, 925);
+    assert_eq!(res_comb_25.x, 900);
+
+    // 40 px overshoot past right edge (1200): breaks through combined (36).
+    let proposed_40 = Rectangle::new(Point::new(940, 100), Size::new(300, 200));
+    let res_comb_40 = apply_screen_edge_resistance_per_edge(proposed_40, usable, combined);
+    assert_eq!(res_comb_40.x, 940);
+}

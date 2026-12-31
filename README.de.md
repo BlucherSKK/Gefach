@@ -40,6 +40,7 @@ Leichtgewichtiger Wayland-Stacking-Kompositor in reinem Rust auf einem **eigenen
   - [environment](#environment)
   - [autostart](#autostart)
   - [burnMyWindow](#burnmywindow)
+  - [dockapps](#dockapps)
 - [Thema](#thema)
 - [Fensterwechsler](#fensterwechsler)
 - [Actions](#actions)
@@ -103,6 +104,8 @@ Gefach ist inspiriert von **Openbox** — schlank, schnell und über klares XML 
 - **Einrast-Vorschau.** Wird standardmäßig über den Fenstern gezeichnet (`<placement>below</placement>` legt sie darunter). Sie blendet sich aus halber Zielgröße und Transparenz null an der Mitte der eingerasteten Kante (oder Ecke bei Eck-Snap) über `200` ms entlang `cubic-bezier(0.5, 0.2, 0.8, 0.5)` ein. Abschaltbar und anpassbar über `<snapping><animation>` oder `<snapping><overlay><animation>` (`enabled`, `duration`, `curve`). Eingerastete und maximierte Fenster bleiben auf den nutzbaren Bereich des Zielmonitors beschnitten, bis der Client seinen neuen Puffer überträgt.
 - **Adaptive Sync.** `<core><adaptiveSync value="yes" notify="yes"/>` (beide Vorgabe `no`) schaltet DRM `VRR_ENABLED` nur für einen Ausgang ein, den ein sichtbares, nicht eingerolltes Vollbildfenster bedeckt, und kann bei Statuswechsel eine D-Bus-Sitzungsmeldung senden.
 - **Burn-my-window.** Ein optionaler Top-Level-Block `<burnMyWindow>` mit unabhängigen Schaltern `<enable-on-open>` und `<enable-on-close>` (beide standardmäßig `no`) animiert das Öffnen und Schließen von Wayland- und Xwayland-Fenstern mit `<theme>` als `fire` (glattes Feuer, Standard), `doom-fire`, `rgbwarp`, `incinerate`, `matrix`, `glide`, `broken-glass`, `apparition` oder `aperture-panels` über `<duration>600</duration>` ms (bis `10000`) im GLES2- und Software-Renderer.
+- **Texturierte & seitenspezifische Fensterrahmen.** `window.active.border`, `window.inactive.border` und `dockapp.border` unterstützen `type="color|texture|sidecolor"`, PNG-Texturen (Unix-Pfad oder Base64-PNG) mit 3 Kachel-Regimen sowie separate Farben pro Seite (`color-up`, `color-down`, `color-left`, `color-right`).
+- **Window-Maker-Dockapps.** Ein optionaler Top-Level-Block `<dockapps>` lädt versionsgleiche `gefach-dockapp-<name>`-Module in derselben Laufzeit über einen gemeinsamen `mpsc`-Worker-Pool — mit 20 Positionen, Drag-and-Drop samt gemeinsamem `snap_overlay`, additiver Kantenresistenz und 6 Modulen (`gfclock`, `gfsystemtray`, `gfinfo`, `gfeyes`, `gfscreensaver`, `gfmix`).
 - **Boot-Splash.** Bis der erste Client nach dem Login einen Puffer überträgt, zeichnet Gefach einen rotierenden ASCII-Torus statt eines leeren Hintergrunds und beendet ihn beim ersten Client-Puffer dauerhaft.
 - **DRM/KMS-, Winit- und Headless-Backends**, serverseitige Fensterdekoration (SSD), Snapping und Fensterregeln, Openbox-kompatible Menüs, Benachrichtigungstool `gefnag` sowie moderne Wayland-Protokolle einschließlich `wp_viewport`, synchronisiertem `wl_subsurface` (`set_sync`/`set_desync`, `place_above`/`place_below`), `wp_fractional_scale_v1`, `wp_cursor_shape_v1`, `ext_session_lock_v1`, `ext_image_copy_capture_v1`, `ext_workspace_manager_v1`, `zwlr_foreign_toplevel_manager_v1`, `zwlr_data_control_v1` / `ext_data_control_v1`, `wp_tearing_control_v1`, `wp_drm_lease_device_v1`, `zwlr_gamma_control_manager_v1`, `zwlr_output_manager_v1`, `zwlr_screencopy_manager_v1` und `zwlr_layer_shell_v1`.
 
@@ -383,6 +386,41 @@ Top-Level-Block für Burn-my-window-Öffnungs- und Schließanimationen. Akzeptie
   </tr>
 </table>
 
+### dockapps
+
+Optionaler Top-Level-Block `<dockapps>` (auch `<dockApps>` und `<dock-apps>`), der quadratische Window-Maker-Module (`gefach-dockapp-<name>.so`) in Gefach über einen gemeinsamen `mpsc`-Worker-Pool lädt. Jedes Modul muss exakt zur Gefach-Version passen und wird zusätzlich als eigenes AUR-Paket (`gefach-dockapp-<name>`) bereitgestellt.
+
+| Option | Standard | Beschreibung |
+| --- | --- | --- |
+| `enabled` | `no` | Aktiviert Dockapps (automatisch `yes`, wenn `<dockapp>`-Einträge ohne explizites `enabled` angegeben sind). |
+| `size` | `64` | Seitenlänge der quadratischen Dockapp-Kachel in Pixeln (`24..=256`). |
+| `position` | `right-center` | Startposition (eine von 20: 4 Mitten `top-center`, `bottom-center`, `left-center`, `right-center`; 8 Viertel-/Dreiviertel-Punkte `{top,bottom,left,right}-{quarter,three-quarters}`; 8 Ecken `{top,bottom,left,right}-{start,end}`). |
+| `output` | primär | Name des Zielmonitors. |
+| `resistance` | `0` | Zusätzlicher Abstand hinter dem Dock: reserviert `size + resistance` und wird auf `screenEdgeStrength` dieser Kante addiert. |
+| `gap` | `0` | Abstand zwischen den Kacheln in Pixeln. |
+
+Das Dock lässt sich mit der linken Maustaste (ab der Ziehschwelle), der mittleren Maustaste oder `Alt`/`Super` + links auf jede Seite und jeden Monitor ziehen und nutzt dieselbe `snap_overlay`-Vorschau wie Fenster. Schwebende, gekachelte und maximierte Fenster werden dabei automatisch in den freien Bereich verschoben. Die neue Position wird nicht über Sitzungen hinweg gespeichert.
+
+Verfügbare Module:
+
+- `gfclock` — `wmclock`-artiges 7-Segment-LCD mit Kalenderkarte (`format="24h|12h"`, Klick schaltet um).
+- `gfsystemtray` — `wmsystemtray`-artiger SNI-Systemtray. Der Hintergrundverlauf speichert Hex-Offsets (`gradient-start-offset`, `gradient-end-offset`), die mit 24-Bit-Überlauf zu `dockapp.bg.color` addiert werden (`0xFFFFFE + 0x000002 -> 0x000000`).
+- `gfinfo` — `wmifinfo`-artiger Netzwerkmonitor mit Link-LED, RX/TX-Verlauf und Raten (`interface="..."`, Klick wechselt Interface).
+- `gfeyes` — `wmeyes`-artige Augen, die dem Cursor folgen und gelegentlich blinzeln.
+- `gfscreensaver` (Alias `gfsreensaver`) — live gerenderter Mini-Bildschirmschoner (`style="gears|donut|snow"`, Linksklick wechselt Stil, Rechtsklick pausiert).
+- `gfmix` — `wmix`-artiger Drehregler mit LED-Pegelanzeige über `wpctl`/`pactl`/`amixer` (`step="5"`, Scrollen regelt Lautstärke, Rechtsklick oder Kopfzeile schaltet stumm).
+
+```xml
+<dockapps enabled="yes" size="64" position="right-center" resistance="8" gap="2">
+  <dockapp name="gfclock" format="24h" />
+  <dockapp name="gfsystemtray" gradient-start-offset="0x14161a" gradient-end-offset="0xf0eeea" />
+  <dockapp name="gfinfo" />
+  <dockapp name="gfeyes" />
+  <dockapp name="gfscreensaver" style="gears" />
+  <dockapp name="gfmix" step="5" />
+</dockapps>
+```
+
 ## Thema
 
 Gefach liest `openbox-3/themerc` (oder `gefach/themerc`) für `<theme><name>`. Der Name `default` lädt keine Theme-Datei und kein `themerc-override`. Alle Werte bleiben die eingebauten, und nur `<overwrite>` ändert sie. Eine Zeile hat die Form `Name: Wert`. Ein Gefach-Name setzt dieses Objekt direkt. Ein Name, den es nur in Openbox gibt, füllt die Gefach-Objekte aus der Tabelle, und nur wenn dieser Gefach-Name noch nicht gesetzt ist. Der erste Openbox-Schlüssel, der einen Namen füllt, gewinnt. Eine spätere Zeile mit dem Gefach-Namen ersetzt den Wert.
@@ -393,19 +431,24 @@ Gefach liest `openbox-3/themerc` (oder `gefach/themerc`) für `<theme><name>`. D
 <theme>
   <name>default</name>
   <overwrite>
+    <item name="window.active.border" type="color" color="#5e81ac" />
+    <item name="window.inactive.border" type="sidecolor" color-up="#4c566a" color-down="#2e3440" color-left="#3b4252" color-right="#3b4252" />
+    <item name="dockapp.border" type="texture" texture="/path/to/border.png" />
     <item name="osd.border.color">#4b4c65</item>
     <item name="osd.border.width" value="1" />
   </overwrite>
 </theme>
 ```
 
+Für `window.active.border`, `window.inactive.border` und `dockapp.border` akzeptiert `<item>` die Attribute `type="color|texture|sidecolor"`, `color="hex|css-name"` (bei `type="texture"` ignoriert), `texture="unixpath|base64(png)"` sowie `color-up`/`color-down`/`color-left`/`color-right`. Bei Texturen: größer als `3 * border_width` in beiden Achsen nutzt die 4 Ecken und schneidet Kantenstreifen (mit Wiederholung); zwischen `border_width` und `3 * border_width` kachelt ein zentriertes `border_width × border_width`-Quadrat; kleiner als `border_width` beschneidet auf ein zentriertes Quadrat und kachelt deterministisch gemischt.
+
 Farbe: `#rgb`, `#rrggbb`, `#rrggbbaa`, `transparent` oder ein CSS-Farbname wie `red`, `blue`, `cyan`, `magenta`, `orange`, `purple`, `navy`, `teal`, `lime`, `gray`/`grey`. Großschreibung ist egal, Leerzeichen, Bindestriche und Unterstriche fallen weg (`dark cyan` und `dark-cyan` sind `darkcyan`). `green` ist `#008000` und `lime` ist `#00ff00`, wie in CSS. Eine Ganzzahl unter dem Minimum der Tabelle wird auf das Minimum angehoben. Textausrichtung: `left`, `center`, `right`. Ein Hintergrund mit `splitvertical` ist ein geteilter Verlauf, einer mit `vertical` ein senkrechter Verlauf, jeder andere Text eine feste Farbe.
 
 | Gefach-Name | Wert | Openbox-3-Quelle, wenn der Gefach-Name fehlt |
 | --- | --- | --- |
 | `border.width` | Ganzzahl ≥ 0 | `borderWidth` |
-| `window.active.border.color` | Farbe | `border.color` |
-| `window.inactive.border.color` | Farbe | `border.color` |
+| `window.active.border` | Farbe / Textur / sidecolor | `window.active.border.color`, danach `border.color` |
+| `window.inactive.border` | Farbe / Textur / sidecolor | `window.inactive.border.color`, danach `border.color` |
 | `window.active.title.bg.color` | Farbe | |
 | `window.inactive.title.bg.color` | Farbe | |
 | `window.active.title.bg` | Verlauf | |
@@ -475,6 +518,12 @@ Farbe: `#rgb`, `#rrggbb`, `#rrggbbaa`, `transparent` oder ein CSS-Farbname wie `
 | `snapping.overlay.edge.border.width` | Ganzzahl ≥ 0 | |
 | `snapping.overlay.region.border.color` | Farbe | |
 | `snapping.overlay.edge.border.color` | Farbe | |
+| `dockapp.border` | Farbe / Textur / sidecolor | `window.active.border`, `window.active.border.color`, `border.color` |
+| `dockapp.border.width` | Ganzzahl ≥ 0 | `border.width`, `borderWidth` |
+| `dockapp.bg.color` | Farbe | `window.active.title.bg.color` |
+| `dockapp.font.color` | Farbe | `window.active.label.text.color` |
+| `dockapp.font.name` | Schriftname | `<font place="DockApp">` / aktive Fensterschrift |
+| `dockapp.font.size` | Zahl `6..=128` | `<font place="DockApp">` / aktive Fensterschriftgröße |
 
 `osd.hilight.bg.color` und `osd.window-switcher.style-classic.item.active.bg.color` sind eine Farbe. In Breeze-Dark kommt der Rahmen des Wechslers aus `border.color` (`#000000`), der Rahmen der gewählten Zeile aus `menu.items.active.bg.border.color` (`#4b4c65`). Hat ein Thema weder eine OSD-Farbe noch eine dieser Quellen, fällt der OSD-Rahmen weiter auf die Textfarbe des aktiven Titels zurück.
 

@@ -53,6 +53,7 @@ impl MaximizeState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct SsdCacheKey {
     width: i32,
+    client_height: i32,
     title_serial: u64,
     active: bool,
     maximized: bool,
@@ -60,6 +61,7 @@ struct SsdCacheKey {
     hovered_button: Option<TitlebarButton>,
     border_width: i32,
     titlebar_height: i32,
+    border_tag: u64,
 }
 
 pub struct View {
@@ -259,8 +261,18 @@ impl View {
             return None;
         }
         let client_size = self.display_client_size(theme, rc);
+        let wt = if active {
+            &theme.active
+        } else {
+            &theme.inactive
+        };
         let key = SsdCacheKey {
             width: client_size.w,
+            client_height: if wt.border.needs_pixel_sides() && !self.shaded {
+                client_size.h
+            } else {
+                0
+            },
             title_serial: self.toplevel.title_serial(),
             active,
             maximized: self.maximized.is_both(),
@@ -268,6 +280,7 @@ impl View {
             hovered_button: self.hovered_button,
             border_width: metrics.border_width,
             titlebar_height: metrics.titlebar_height,
+            border_tag: wt.border.cache_tag(),
         };
         if !self.ssd_dirty && self.last_ssd_key == Some(key) && self.cached_ssd.is_some() {
             return self.cached_ssd.as_ref();

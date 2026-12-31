@@ -346,19 +346,31 @@ fn emit_view_items(
                 sz,
             );
         }
+        if !ssd.side_borders.is_empty() {
+            drew_frame = true;
+            for (buf, offset, sz) in &ssd.side_borders {
+                push_pixel_culled(
+                    items,
+                    viewport,
+                    buf.clone(),
+                    to_local(Point::new(view_loc.x + offset.x, view_loc.y + offset.y)),
+                    *sz,
+                );
+            }
+        }
     }
 
-    // Side and bottom borders are emitted as zero-texture Solid quads.
-    if !shaded && metrics.border_width > 0 && client_size.h > 0 {
+    // Side and bottom borders are emitted as zero-texture Solid quads for plain colors.
+    let wt = if is_active {
+        &theme.active
+    } else {
+        &theme.inactive
+    };
+    if !shaded && metrics.border_width > 0 && client_size.h > 0 && !wt.border.needs_pixel_sides() {
         drew_frame = true;
         let bw = metrics.border_width;
         let outer_w = (client_size.w + bw * 2).max(1);
-        let border_color = if is_active {
-            theme.active.border_color
-        } else {
-            theme.inactive.border_color
-        }
-        .to_color32f();
+        let border_color = wt.border.primary_color().to_color32f();
         push_solid_culled(
             items,
             viewport,
@@ -391,12 +403,7 @@ fn emit_view_items(
     // No server frame (client decorations or none): keep a hollow outline
     // so the dragged window does not disappear with its buffer.
     if hide_content && !drew_frame && !shaded && client_size.w > 0 && client_size.h > 0 {
-        let color = if is_active {
-            theme.active.border_color
-        } else {
-            theme.inactive.border_color
-        }
-        .to_color32f();
+        let color = wt.border.primary_color().to_color32f();
         push_rect_outline(
             items,
             viewport,
@@ -680,6 +687,29 @@ pub fn collect_output_render_items(
 
     // 6. Top layer-shell surfaces (e.g. Waybar)
     push_layers(&mut items, Layer::Top);
+
+    // 6b. Window Maker-style dockapps (skipped if occluded by fullscreen window)
+    if occluding.is_none() && state.dockapps.is_visible() {
+        let drag_offset = state.dock_drag.map(|d| {
+            let cur_x = state.cursor_pos.x.round() as i32;
+            let cur_y = state.cursor_pos.y.round() as i32;
+            (cur_x - d.start_cursor.x.round() as i32, cur_y - d.start_cursor.y.round() as i32)
+        });
+        for (buf, tile_rect) in state.dockapps.tile_buffers() {
+            let draw_loc = match drag_offset {
+                Some((dx, dy)) => Point::new(tile_rect.loc.x + dx, tile_rect.loc.y + dy),
+                None if state.dockapps.output_index == out_idx => tile_rect.loc,
+                None => continue,
+            };
+            push_pixel_culled(
+                &mut items,
+                viewport,
+                buf.clone(),
+                to_local(draw_loc),
+                tile_rect.size,
+            );
+        }
+    }
 
     // Override-redirect X windows (menus, tooltips) sit above panels.
     crate::xwayland::push_unmanaged(&mut items, state, out_loc);

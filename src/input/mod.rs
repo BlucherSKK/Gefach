@@ -529,6 +529,27 @@ fn handle_pointer_motion(state: &mut GefachState, pos: Point<f64, Logical>, time
     state.mark_cursor_dirty_at(old);
     state.mark_cursor_dirty_at(pos);
 
+    if state.dockapps.on_pointer_move_global(pos, &state.theme) {
+        state.mark_rect_dirty(state.dockapps.dock_rect);
+    }
+
+    if state.dock_drag.is_some() {
+        state.update_dock_drag(pos);
+        return;
+    }
+
+    if let Some(press) = state.pending_dock_press {
+        let dx = pos.x - press.press_pos.x;
+        let dy = pos.y - press.press_pos.y;
+        if dx * dx + dy * dy >= 25.0 {
+            state.pending_dock_press = None;
+            state.start_dock_drag(press.press_pos);
+            state.update_dock_drag(pos);
+            return;
+        }
+        return;
+    }
+
     if state.data_device_state.drag_grabbing() {
         state.sync_toplevel_drag_window();
         if state.interactive_move.is_some() || state.interactive_resize.is_some() {
@@ -623,6 +644,22 @@ fn handle_pointer_button(
     };
 
     if btn_state == ButtonState::Released {
+        if state.dock_drag.is_some() {
+            state.finish_dock_drag();
+            return;
+        }
+        if let Some(press) = state.pending_dock_press.take() {
+            if state.dockapps.on_pointer_click(
+                press.tile_idx,
+                press.local,
+                pos,
+                press.button,
+                &state.theme,
+            ) {
+                state.mark_rect_dirty(state.dockapps.dock_rect);
+            }
+            return;
+        }
         let mut ended_toplevel_drag = false;
         if state.data_device_state.drag_grabbing() && state.seat.pointer.buttons_down <= 1 {
             let mods = state.seat.keyboard.modifier_state();
@@ -759,6 +796,32 @@ fn handle_pointer_button(
         return;
     }
 
+    // Intercept clicks/drags on dockapps before routing to windows underneath.
+    if let Some((tile_idx, local)) = state.dockapps.hit_test(pos) {
+        state.dismiss_grabbed_popups();
+        let mods = Modifiers::from_state(&state.seat.keyboard.modifier_state());
+        if mouse_btn == MouseButton::Middle
+            || (mouse_btn == MouseButton::Left
+                && (mods.contains(Modifiers::ALT) || mods.contains(Modifiers::SUPER)))
+        {
+            state.start_dock_drag(pos);
+        } else {
+            let abi_btn = match mouse_btn {
+                MouseButton::Left => gefach_dockapp_abi::DOCKAPP_BUTTON_LEFT,
+                MouseButton::Right => gefach_dockapp_abi::DOCKAPP_BUTTON_RIGHT,
+                MouseButton::Middle => gefach_dockapp_abi::DOCKAPP_BUTTON_MIDDLE,
+                _ => 0,
+            };
+            state.pending_dock_press = Some(crate::dockapps::PendingDockPress {
+                tile_idx,
+                local,
+                press_pos: pos,
+                button: abi_btn,
+            });
+        }
+        return;
+    }
+
     // Route clicks directly to active XDG popups (menus, dropdowns, URL bar).
     if let Some((_root_vid, surf, local)) = state.popup_under(pos) {
         state.seat.pointer.motion(Some((surf, local)), serial, time);
@@ -864,6 +927,20 @@ fn handle_pointer_axis(
     };
     chord.on_pointer_activity();
     state.mod_chord_dirty = chord.dirty;
+
+    if let Some((tile_idx, local)) = state.dockapps.hit_test(state.cursor_pos) {
+        if state.dockapps.on_pointer_scroll(
+            tile_idx,
+            local,
+            state.cursor_pos,
+            vertical as f32,
+            &state.theme,
+        ) {
+            state.mark_rect_dirty(state.dockapps.dock_rect);
+        }
+        return;
+    }
+
     state.sync_pointer_focus();
 
     let mods = Modifiers::from_state(&state.seat.keyboard.modifier_state());

@@ -56,13 +56,23 @@ anyhow = "1"
 tempfile = "3"
 rustix = { version = "1", features = ["event", "fs", "mm", "process", "shm", "time"] }
 x11rb = { version = "0.14", features = ["composite", "xfixes"] }
+gefach-dockapp-abi = { path = "crates/gefach-dockapp-abi" }
 
 [dev-dependencies]
 proptest = "1"
 tempfile = "3"
 
 [workspace]
-members = ["."]
+members = [
+    ".",
+    "crates/gefach-dockapp-abi",
+    "crates/gefach-dockapp-gfclock",
+    "crates/gefach-dockapp-gfsystemtray",
+    "crates/gefach-dockapp-gfinfo",
+    "crates/gefach-dockapp-gfeyes",
+    "crates/gefach-dockapp-gfscreensaver",
+    "crates/gefach-dockapp-gfmix",
+]
 exclude = ["fuzz", "crates/xkbcommon"]
 
 [patch.crates-io]

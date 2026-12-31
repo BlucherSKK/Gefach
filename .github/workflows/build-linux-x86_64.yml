@@ -13,6 +13,11 @@ on:
         required: false
         default: true
         type: boolean
+      publish_dockapps_aur:
+        description: "Publish updated PKGBUILD/.SRCINFO to AUR for gefach-dockapp-* packages (requires AUR_SSH_PRIVATE_KEY secret)"
+        required: false
+        default: true
+        type: boolean
       overwrite_release_message:
         description: "Overwrite release message"
         required: false
@@ -143,7 +148,7 @@ jobs:
 
       - name: Unit tests
         run: |
-          cargo test --locked --target x86_64-unknown-linux-gnu --lib --bins --test core_tests --test lifecycle_leak_tests --test proptest_invariants
+          cargo test --locked --target x86_64-unknown-linux-gnu --workspace --lib --bins --test core_tests --test lifecycle_leak_tests --test proptest_invariants --test dockapps_and_borders_tests
           cargo check --locked --target x86_64-unknown-linux-gnu --features winit-backend
 
       - name: GLES surfaceless
@@ -157,7 +162,7 @@ jobs:
         run: cargo test --locked --target x86_64-unknown-linux-gnu --test protocol_fsm_tests
 
       - name: Build release binaries
-        run: cargo build --release --locked --target x86_64-unknown-linux-gnu --bins --no-default-features
+        run: cargo build --release --locked --target x86_64-unknown-linux-gnu --workspace --no-default-features
 
       - name: Verify version and zero libxkbcommon / pixman linkage
         run: |
@@ -172,6 +177,12 @@ jobs:
           ldd target/x86_64-unknown-linux-gnu/release/gefnag
           ! ldd "${BIN}" | grep -iE 'xkb|pixman'
           ! ldd target/x86_64-unknown-linux-gnu/release/gefnag | grep -iE 'xkb|pixman'
+          for so in target/x86_64-unknown-linux-gnu/release/libgefach_dockapp_*.so; do
+            echo "=== ldd ${so} ==="
+            ldd "${so}"
+            ! ldd "${so}" | grep -iE 'xkb|pixman'
+            nm -D "${so}" | grep -Fq 'gefach_dockapp_descriptor'
+          done
 
       - name: Package release archive
         run: |
@@ -194,6 +205,11 @@ jobs:
           install -m 0755 clients/gefach-sensible-terminal "${STAGE}/bin/gefach-sensible-terminal"
           install -m 0755 clients/gefach-config-wizard "${STAGE}/bin/gefach-config-wizard"
           install -m 0755 clients/gefach-update-wizard "${STAGE}/bin/gefach-update-wizard"
+          mkdir -p "${STAGE}/lib/gefach/dockapps"
+          for dock in gfclock gfsystemtray gfinfo gfeyes gfscreensaver gfmix; do
+            install -m 0644 "target/x86_64-unknown-linux-gnu/release/libgefach_dockapp_${dock}.so" \
+              "${STAGE}/lib/gefach/dockapps/gefach-dockapp-${dock}.so"
+          done
 
           install -m 0644 docs/rc.xml "${STAGE}/etc/xdg/gefach/rc.xml"
           install -m 0644 docs/menu.xml "${STAGE}/etc/xdg/gefach/menu.xml"
@@ -372,6 +388,74 @@ jobs:
           publish_aur_pkg "gefach" "source" "${SRC_SHA256}"
           publish_aur_pkg "gefach-bin" "bin" "${BIN_SHA256}"
 
+      - name: Publish dockapps to AUR (gefach-dockapp-*)
+        if: ${{ inputs.publish_dockapps_aur }}
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+          AUR_USERNAME: ${{ secrets.AUR_USERNAME }}
+          AUR_EMAIL: ${{ secrets.AUR_EMAIL }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${AUR_SSH_PRIVATE_KEY}" ]]; then
+            echo "::notice::Secret AUR_SSH_PRIVATE_KEY is not set — skipping dockapp AUR publish."
+            exit 0
+          fi
+
+          REPO_ROOT="$(pwd)"
+          PKGVER="${VERSION//-/.}"
+          SRC_TARBALL_URL="https://github.com/BlucherSKK/Gefach/archive/refs/tags/${TAG}.tar.gz"
+          SRC_TARBALL="/tmp/gefach-${TAG}.tar.gz"
+          trap 'rm -f "${HOME}/.ssh/aur_key" /tmp/gefach-*.tar.gz' EXIT
+
+          curl -fsSL --retry 5 -o "${SRC_TARBALL}" "${SRC_TARBALL_URL}"
+          SRC_SHA256="$(sha256sum "${SRC_TARBALL}" | awk '{print $1}')"
+
+          mkdir -p "${HOME}/.ssh"
+          chmod 700 "${HOME}/.ssh"
+          printf '%s\n' "${AUR_SSH_PRIVATE_KEY}" > "${HOME}/.ssh/aur_key"
+          chmod 600 "${HOME}/.ssh/aur_key"
+          ssh-keyscan -H aur.archlinux.org >> "${HOME}/.ssh/known_hosts" 2>/dev/null
+          export GIT_SSH_COMMAND="ssh -i ${HOME}/.ssh/aur_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
+
+          for DOCK in gfclock gfsystemtray gfinfo gfeyes gfscreensaver gfmix; do
+            PKGNAME="gefach-dockapp-${DOCK}"
+            AUR_DIR="/tmp/aur-${PKGNAME}"
+            rm -rf "${AUR_DIR}"
+            if ! git clone "ssh://aur@aur.archlinux.org/${PKGNAME}.git" "${AUR_DIR}"; then
+              echo "::warning::Could not clone AUR repo ${PKGNAME}; skipping."
+              continue
+            fi
+            PKGREL=1
+            if [[ -f "${AUR_DIR}/PKGBUILD" ]]; then
+              OLD_VER="$(sed -n 's/^pkgver=//p' "${AUR_DIR}/PKGBUILD" | head -n1)"
+              OLD_REL="$(sed -n 's/^pkgrel=//p' "${AUR_DIR}/PKGBUILD" | head -n1)"
+              if [[ "${OLD_VER}" == "${PKGVER}" && "${OLD_REL}" =~ ^[0-9]+$ ]]; then
+                PKGREL=$((OLD_REL + 1))
+              fi
+            fi
+            python3 "${REPO_ROOT}/packaging/aur/generate_dockapp_aur.py" \
+              --out-dir "${AUR_DIR}" \
+              --name "${DOCK}" \
+              --tag "${TAG}" \
+              --pkgver "${PKGVER}" \
+              --pkgrel "${PKGREL}" \
+              --sha256 "${SRC_SHA256}"
+            (
+              cd "${AUR_DIR}"
+              git checkout -B master
+              git config user.name "${AUR_USERNAME:-BlucherSKK}"
+              git config user.email "${AUR_EMAIL:-rus.bondarenko2007@gmail.com}"
+              git add PKGBUILD .SRCINFO
+              if git diff --cached --quiet; then
+                echo "AUR package ${PKGNAME} is already up to date at ${PKGVER}-${PKGREL}"
+              else
+                git commit -m "Update ${PKGNAME} to ${PKGVER}-${PKGREL}"
+                git push origin master
+                echo "Published ${PKGNAME} ${PKGVER}-${PKGREL} to AUR!"
+              fi
+            )
+          done
+
   build-linux-x86_64-musl:
     name: Build (x86_64-unknown-linux-musl)
     runs-on: ubuntu-latest
@@ -481,8 +565,8 @@ jobs:
                 mesa-dri-gallium
 
               echo "=== Unit tests ==="
-              cargo test --locked --no-default-features --lib --bins \
-                --test core_tests --test lifecycle_leak_tests --test proptest_invariants
+              cargo test --locked --no-default-features --workspace --lib --bins \
+                --test core_tests --test lifecycle_leak_tests --test proptest_invariants --test dockapps_and_borders_tests
 
               echo "=== GLES surfaceless ==="
               EGL_PLATFORM=surfaceless LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe \
@@ -492,7 +576,7 @@ jobs:
               cargo test --locked --no-default-features --test protocol_fsm_tests
 
               echo "=== Build release binaries ==="
-              cargo build --release --locked --bins --no-default-features
+              cargo build --release --locked --workspace --no-default-features
 
               echo "=== Verify version and linkage ==="
               BIN="/work/target-musl/release/gefach"
@@ -520,6 +604,11 @@ jobs:
           install -m 0755 install.sh "${STAGE}/install.sh"
           install -m 0755 target-musl/release/gefach "${STAGE}/bin/gefach"
           install -m 0755 target-musl/release/gefnag "${STAGE}/bin/gefnag"
+          mkdir -p "${STAGE}/lib/gefach/dockapps"
+          for dock in gfclock gfsystemtray gfinfo gfeyes gfscreensaver gfmix; do
+            install -m 0644 "target-musl/release/libgefach_dockapp_${dock}.so" \
+              "${STAGE}/lib/gefach/dockapps/gefach-dockapp-${dock}.so"
+          done
           install -m 0755 clients/gefach-sensible-terminal "${STAGE}/bin/gefach-sensible-terminal"
           install -m 0755 clients/gefach-config-wizard "${STAGE}/bin/gefach-config-wizard"
           install -m 0755 clients/gefach-update-wizard "${STAGE}/bin/gefach-update-wizard"
@@ -645,7 +734,7 @@ jobs:
           targets: aarch64-unknown-linux-gnu
       - uses: Swatinem/rust-cache@v2
       - name: Unit tests
-        run: cargo test --locked --target aarch64-unknown-linux-gnu --no-default-features --lib --bins --test core_tests --test lifecycle_leak_tests --test proptest_invariants
+        run: cargo test --locked --target aarch64-unknown-linux-gnu --no-default-features --workspace --lib --bins --test core_tests --test lifecycle_leak_tests --test proptest_invariants --test dockapps_and_borders_tests
 
       - name: GLES surfaceless
         env:
@@ -658,7 +747,7 @@ jobs:
         run: cargo test --locked --target aarch64-unknown-linux-gnu --no-default-features --test protocol_fsm_tests
 
       - name: Build release binaries
-        run: cargo build --release --locked --target aarch64-unknown-linux-gnu --bins --no-default-features
+        run: cargo build --release --locked --target aarch64-unknown-linux-gnu --workspace --no-default-features
       - name: Package release archive
         run: |
           set -euo pipefail
@@ -674,6 +763,11 @@ jobs:
           install -m 0755 install.sh "${STAGE}/install.sh"
           install -m 0755 "${BIN}" "${STAGE}/bin/gefach"
           install -m 0755 target/aarch64-unknown-linux-gnu/release/gefnag "${STAGE}/bin/gefnag"
+          mkdir -p "${STAGE}/lib/gefach/dockapps"
+          for dock in gfclock gfsystemtray gfinfo gfeyes gfscreensaver gfmix; do
+            install -m 0644 "target/aarch64-unknown-linux-gnu/release/libgefach_dockapp_${dock}.so" \
+              "${STAGE}/lib/gefach/dockapps/gefach-dockapp-${dock}.so"
+          done
           install -m 0755 clients/gefach-sensible-terminal "${STAGE}/bin/gefach-sensible-terminal"
           install -m 0755 clients/gefach-config-wizard "${STAGE}/bin/gefach-config-wizard"
           install -m 0755 clients/gefach-update-wizard "${STAGE}/bin/gefach-update-wizard"
@@ -830,8 +924,8 @@ jobs:
                 mesa-dri-gallium
 
               echo "=== Unit tests ==="
-              cargo test --locked --no-default-features --lib --bins \
-                --test core_tests --test lifecycle_leak_tests --test proptest_invariants
+              cargo test --locked --no-default-features --workspace --lib --bins \
+                --test core_tests --test lifecycle_leak_tests --test proptest_invariants --test dockapps_and_borders_tests
 
               echo "=== GLES surfaceless ==="
               EGL_PLATFORM=surfaceless LIBGL_ALWAYS_SOFTWARE=1 GALLIUM_DRIVER=llvmpipe \
@@ -841,7 +935,7 @@ jobs:
               cargo test --locked --no-default-features --test protocol_fsm_tests
 
               echo "=== Build release binaries ==="
-              cargo build --release --locked --bins --no-default-features
+              cargo build --release --locked --workspace --no-default-features
 
               echo "=== Verify version and linkage ==="
               BIN="/work/target-musl/release/gefach"
@@ -869,6 +963,11 @@ jobs:
           install -m 0755 install.sh "${STAGE}/install.sh"
           install -m 0755 target-musl/release/gefach "${STAGE}/bin/gefach"
           install -m 0755 target-musl/release/gefnag "${STAGE}/bin/gefnag"
+          mkdir -p "${STAGE}/lib/gefach/dockapps"
+          for dock in gfclock gfsystemtray gfinfo gfeyes gfscreensaver gfmix; do
+            install -m 0644 "target-musl/release/libgefach_dockapp_${dock}.so" \
+              "${STAGE}/lib/gefach/dockapps/gefach-dockapp-${dock}.so"
+          done
           install -m 0755 clients/gefach-sensible-terminal "${STAGE}/bin/gefach-sensible-terminal"
           install -m 0755 clients/gefach-config-wizard "${STAGE}/bin/gefach-config-wizard"
           install -m 0755 clients/gefach-update-wizard "${STAGE}/bin/gefach-update-wizard"
@@ -1029,7 +1128,7 @@ jobs:
                 libgles-dev
 
               echo "=== Build release binaries ==="
-              cargo build --release --locked --bins --no-default-features
+              cargo build --release --locked --workspace --no-default-features
 
               echo "=== Verify version and linkage ==="
               BIN="/work/target-deb-amd64/release/gefach"
@@ -1203,7 +1302,7 @@ jobs:
                 libgles-dev
 
               echo "=== Build release binaries ==="
-              cargo build --release --locked --bins --no-default-features
+              cargo build --release --locked --workspace --no-default-features
 
               echo "=== Verify version and linkage ==="
               BIN="/work/target-deb-arm64/release/gefach"

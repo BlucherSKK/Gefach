@@ -1,0 +1,327 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 BlucherSKK <rus.bondarenko2007@gmail.com>
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU General Public License as published by
+// the Free Software Foundation, version 3 of the License.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+// GNU General Public License for more details.
+//
+// You should have received a copy of the GNU General Public License
+// along with this program.  If not, see <https://www.gnu.org/licenses/>.
+//! Dock placement (20 anchor positions), snap detection, and window resistance shifting.
+
+use crate::dockapps::config::{DockAnchor, DockEdge, DockPosition};
+use crate::types::{Logical, Point, Rectangle, Size};
+use crate::view::snap::SnapEdge;
+
+/// Compute the outer rectangle of a dock with `tile_count` square tiles on `base_area`.
+pub fn dock_rect_for(
+    base_area: Rectangle<i32, Logical>,
+    pos: DockPosition,
+    tile_count: usize,
+    tile_size: i32,
+    gap: i32,
+) -> Rectangle<i32, Logical> {
+    if tile_count == 0 {
+        return Rectangle::new(base_area.loc, Size::new(0, 0));
+    }
+    let s = tile_size.max(1);
+    let g = gap.max(0);
+    let n = tile_count as i32;
+    let span = n * s + (n - 1) * g;
+
+    let (w, h) = if pos.edge.is_horizontal() {
+        (span, s)
+    } else {
+        (s, span)
+    };
+
+    let bx = base_area.loc.x;
+    let by = base_area.loc.y;
+    let bw = base_area.size.w.max(1);
+    let bh = base_area.size.h.max(1);
+
+    let place_along = |origin: i32, total: i32, len: i32, anchor: DockAnchor| -> i32 {
+        let max_off = (total - len).max(0);
+        let raw = match anchor {
+            DockAnchor::Start => 0,
+            DockAnchor::Quarter => total / 4 - len / 2,
+            DockAnchor::Center => (total - len) / 2,
+            DockAnchor::ThreeQuarters => (total * 3) / 4 - len / 2,
+            DockAnchor::End => total - len,
+        };
+        origin + raw.clamp(0, max_off)
+    };
+
+    let (x, y) = match pos.edge {
+        DockEdge::Top => (place_along(bx, bw, w, pos.anchor), by),
+        DockEdge::Bottom => (place_along(bx, bw, w, pos.anchor), by + (bh - h).max(0)),
+        DockEdge::Left => (bx, place_along(by, bh, h, pos.anchor)),
+        DockEdge::Right => (bx + (bw - w).max(0), place_along(by, bh, h, pos.anchor)),
+    };
+
+    Rectangle::new(Point::new(x, y), Size::new(w, h))
+}
+
+/// Compute the rectangle of tile `index` inside `dock_rect`.
+pub fn tile_rect_at(
+    dock_rect: Rectangle<i32, Logical>,
+    edge: DockEdge,
+    index: usize,
+    tile_size: i32,
+    gap: i32,
+) -> Rectangle<i32, Logical> {
+    let step = tile_size.max(1) + gap.max(0);
+    let offset = (index as i32) * step;
+    let loc = if edge.is_horizontal() {
+        Point::new(dock_rect.loc.x + offset, dock_rect.loc.y)
+    } else {
+        Point::new(dock_rect.loc.x, dock_rect.loc.y + offset)
+    };
+    Rectangle::new(loc, Size::new(tile_size.max(1), tile_size.max(1)))
+}
+
+/// Pick the nearest of the 20 dock positions to `cursor` on `base_area`.
+pub fn nearest_dock_position(
+    cursor: Point<f64, Logical>,
+    base_area: Rectangle<i32, Logical>,
+) -> DockPosition {
+    let left = base_area.loc.x as f64;
+    let top = base_area.loc.y as f64;
+    let w = base_area.size.w.max(1) as f64;
+    let h = base_area.size.h.max(1) as f64;
+    let right = left + w;
+    let bottom = top + h;
+
+    let d_top = (cursor.y - top).abs();
+    let d_bottom = (bottom - cursor.y).abs();
+    let d_left = (cursor.x - left).abs();
+    let d_right = (right - cursor.x).abs();
+
+    let mut edge = DockEdge::Right;
+    let mut best = d_right;
+    if d_left < best {
+        best = d_left;
+        edge = DockEdge::Left;
+    }
+    if d_top < best {
+        best = d_top;
+        edge = DockEdge::Top;
+    }
+    if d_bottom < best {
+        edge = DockEdge::Bottom;
+    }
+
+    let u = if edge.is_horizontal() {
+        ((cursor.x - left) / w).clamp(0.0, 1.0)
+    } else {
+        ((cursor.y - top) / h).clamp(0.0, 1.0)
+    };
+    let anchor = if u < 0.125 {
+        DockAnchor::Start
+    } else if u < 0.375 {
+        DockAnchor::Quarter
+    } else if u < 0.625 {
+        DockAnchor::Center
+    } else if u < 0.875 {
+        DockAnchor::ThreeQuarters
+    } else {
+        DockAnchor::End
+    };
+
+    DockPosition {
+        edge,
+        anchor,
+    }
+}
+
+/// Map a dock anchor position to a `SnapEdge` so it reuses `SnapPreview`'s animation.
+pub fn dock_snap_edge(pos: DockPosition) -> SnapEdge {
+    match (pos.edge, pos.anchor) {
+        (DockEdge::Top, DockAnchor::Start) => SnapEdge::TopLeft,
+        (DockEdge::Top, DockAnchor::End) => SnapEdge::TopRight,
+        (DockEdge::Top, _) => SnapEdge::Top,
+        (DockEdge::Bottom, DockAnchor::Start) => SnapEdge::BottomLeft,
+        (DockEdge::Bottom, DockAnchor::End) => SnapEdge::BottomRight,
+        (DockEdge::Bottom, _) => SnapEdge::Bottom,
+        (DockEdge::Left, DockAnchor::Start) => SnapEdge::TopLeft,
+        (DockEdge::Left, DockAnchor::End) => SnapEdge::BottomLeft,
+        (DockEdge::Left, _) => SnapEdge::Left,
+        (DockEdge::Right, DockAnchor::Start) => SnapEdge::TopRight,
+        (DockEdge::Right, DockAnchor::End) => SnapEdge::BottomRight,
+        (DockEdge::Right, _) => SnapEdge::Right,
+    }
+}
+
+/// Shrink `base_area` along the dock's edge by `tile_size + resistance`.
+pub fn reserve_dock_usable_area(
+    base_area: Rectangle<i32, Logical>,
+    edge: DockEdge,
+    tile_size: i32,
+    resistance: i32,
+) -> Rectangle<i32, Logical> {
+    let inset = tile_size.max(0).saturating_add(resistance.max(0));
+    if inset == 0 {
+        return base_area;
+    }
+    let mut r = base_area;
+    match edge {
+        DockEdge::Top => {
+            let max_in = (r.size.h - 1).max(0);
+            let d = inset.min(max_in);
+            r.loc.y += d;
+            r.size.h = (r.size.h - d).max(1);
+        }
+        DockEdge::Bottom => {
+            r.size.h = (r.size.h - inset).max(1);
+        }
+        DockEdge::Left => {
+            let max_in = (r.size.w - 1).max(0);
+            let d = inset.min(max_in);
+            r.loc.x += d;
+            r.size.w = (r.size.w - d).max(1);
+        }
+        DockEdge::Right => {
+            r.size.w = (r.size.w - inset).max(1);
+        }
+    }
+    r
+}
+
+/// Shift a floating window outer rectangle inward when it intrudes into the dock's reserved edge.
+/// Returns `Some(new_outer_loc)` when adjusted, or `None` if already clear.
+pub fn shift_rect_into_usable(
+    outer: Rectangle<i32, Logical>,
+    new_usable: Rectangle<i32, Logical>,
+    edge: DockEdge,
+) -> Option<Point<i32, Logical>> {
+    let mut x = outer.loc.x;
+    let mut y = outer.loc.y;
+    let u_left = new_usable.loc.x;
+    let u_top = new_usable.loc.y;
+    let u_right = u_left + new_usable.size.w;
+    let u_bottom = u_top + new_usable.size.h;
+
+    match edge {
+        DockEdge::Left => {
+            if x < u_left {
+                x = u_left;
+            }
+        }
+        DockEdge::Right => {
+            let right = x + outer.size.w;
+            if right > u_right {
+                x = (u_right - outer.size.w).max(u_left);
+            }
+        }
+        DockEdge::Top => {
+            if y < u_top {
+                y = u_top;
+            }
+        }
+        DockEdge::Bottom => {
+            let bottom = y + outer.size.h;
+            if bottom > u_bottom {
+                y = (u_bottom - outer.size.h).max(u_top);
+            }
+        }
+    }
+
+    if x != outer.loc.x || y != outer.loc.y {
+        Some(Point::new(x, y))
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(x: i32, y: i32, w: i32, h: i32) -> Rectangle<i32, Logical> {
+        Rectangle::new(Point::new(x, y), Size::new(w, h))
+    }
+
+    #[test]
+    fn all_20_positions_layout_inside_base_area_and_round_trip() {
+        let base = rect(100, 50, 1000, 600);
+        let mut seen = std::collections::HashSet::new();
+        for pos in DockPosition::ALL {
+            let dr = dock_rect_for(base, pos, 3, 64, 0);
+            assert!(dr.loc.x >= base.loc.x);
+            assert!(dr.loc.y >= base.loc.y);
+            assert!(dr.loc.x + dr.size.w <= base.loc.x + base.size.w);
+            assert!(dr.loc.y + dr.size.h <= base.loc.y + base.size.h);
+            assert!(seen.insert((dr.loc.x, dr.loc.y, dr.size.w, dr.size.h)), "duplicate {pos:?}");
+
+            // Round-trip via canonical string name
+            assert_eq!(DockPosition::parse(pos.as_str()), Some(pos));
+            // Round-trip via nearest_dock_position at the edge anchor coordinate
+            let u = match pos.anchor {
+                DockAnchor::Start => 0.02,
+                DockAnchor::Quarter => 0.25,
+                DockAnchor::Center => 0.50,
+                DockAnchor::ThreeQuarters => 0.75,
+                DockAnchor::End => 0.98,
+            };
+            let pt = match pos.edge {
+                DockEdge::Top => {
+                    Point::new(base.loc.x as f64 + base.size.w as f64 * u, base.loc.y as f64 + 4.0)
+                }
+                DockEdge::Bottom => Point::new(
+                    base.loc.x as f64 + base.size.w as f64 * u,
+                    (base.loc.y + base.size.h) as f64 - 4.0,
+                ),
+                DockEdge::Left => {
+                    Point::new(base.loc.x as f64 + 4.0, base.loc.y as f64 + base.size.h as f64 * u)
+                }
+                DockEdge::Right => Point::new(
+                    (base.loc.x + base.size.w) as f64 - 4.0,
+                    base.loc.y as f64 + base.size.h as f64 * u,
+                ),
+            };
+            assert_eq!(nearest_dock_position(pt, base), pos, "nearest for {pos:?}");
+        }
+        assert_eq!(seen.len(), 20);
+    }
+
+    #[test]
+    fn dock_reserve_and_shift_respect_size_plus_resistance() {
+        let base = rect(0, 0, 1000, 600);
+        let right_u = reserve_dock_usable_area(base, DockEdge::Right, 64, 16);
+        assert_eq!(right_u, rect(0, 0, 920, 600));
+        assert_eq!(
+            shift_rect_into_usable(rect(700, 100, 300, 200), right_u, DockEdge::Right),
+            Some(Point::new(620, 100))
+        );
+        assert_eq!(
+            shift_rect_into_usable(rect(100, 100, 300, 200), right_u, DockEdge::Right),
+            None
+        );
+
+        let left_u = reserve_dock_usable_area(base, DockEdge::Left, 64, 16);
+        assert_eq!(left_u, rect(80, 0, 920, 600));
+        assert_eq!(
+            shift_rect_into_usable(rect(10, 100, 300, 200), left_u, DockEdge::Left),
+            Some(Point::new(80, 100))
+        );
+
+        let top_u = reserve_dock_usable_area(base, DockEdge::Top, 64, 10);
+        assert_eq!(top_u, rect(0, 74, 1000, 526));
+        assert_eq!(
+            shift_rect_into_usable(rect(100, 20, 200, 200), top_u, DockEdge::Top),
+            Some(Point::new(100, 74))
+        );
+
+        let bot_u = reserve_dock_usable_area(base, DockEdge::Bottom, 64, 10);
+        assert_eq!(bot_u, rect(0, 0, 1000, 526));
+        assert_eq!(
+            shift_rect_into_usable(rect(100, 400, 200, 200), bot_u, DockEdge::Bottom),
+            Some(Point::new(100, 326))
+        );
+    }
+}

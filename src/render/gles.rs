@@ -800,6 +800,17 @@ impl GlesRenderer {
                 sz.h as f32,
             );
         }
+        for (buf, pos, sz) in &snapshot.ssd_border_pixels {
+            self.draw_pixel_buffer(
+                &fbo_proj,
+                &mut active_program,
+                buf,
+                pos.x as f32,
+                pos.y as f32,
+                sz.w as f32,
+                sz.h as f32,
+            );
+        }
         for &(rect, color) in &snapshot.ssd_borders {
             push_solid_quad(
                 &mut self.solid_batch,

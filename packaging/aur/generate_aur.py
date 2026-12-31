@@ -47,6 +47,12 @@ OPTDEPENDS = [
     "socat: stream $GEFACH_LAYOUT_SOCKET to waybar",
     "xdg-desktop-portal-wlr: screen sharing and desktop portals",
     "xorg-xwayland: X11 application support",
+    "gefach-dockapp-gfclock: Window Maker-style clock dockapp module",
+    "gefach-dockapp-gfsystemtray: Window Maker-style system tray dockapp module",
+    "gefach-dockapp-gfinfo: Window Maker-style network info dockapp module",
+    "gefach-dockapp-gfeyes: Window Maker-style cursor-tracking eyes dockapp module",
+    "gefach-dockapp-gfscreensaver: Window Maker-style mini screensaver dockapp module",
+    "gefach-dockapp-gfmix: Window Maker-style audio mixer dockapp module",
 ]
 OPTIONS = ["!lto"]
 OPTIONS_BIN = ["!strip"]

@@ -652,9 +652,10 @@ fn decode_png(path: &Path, size: u32) -> Option<Pixmap> {
     decode_png_bytes(&data, size)
 }
 
-/// Decode a PNG into a square pixmap. A huge or corrupt file is `None`.
-pub fn decode_png_bytes(data: &[u8], size: u32) -> Option<Pixmap> {
-    if data.is_empty() || data.len() > 8 * 1024 * 1024 || !(1..=256).contains(&size) {
+/// Decode a PNG into premultiplied RGBA8 pixels `(width, height, rgba)`.
+/// A huge or corrupt file returns `None`.
+pub fn decode_png_rgba(data: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
+    if data.is_empty() || data.len() > 8 * 1024 * 1024 {
         return None;
     }
     let mut decoder = png::Decoder::new(std::io::Cursor::new(data));
@@ -686,18 +687,15 @@ pub fn decode_png_bytes(data: &[u8], size: u32) -> Option<Pixmap> {
         _ => return None,
     };
     let row_bytes = (sw as usize).checked_mul(bpp)?;
+    let pixel_count = (sw as usize).checked_mul(sh as usize)?;
     if bytes.len() < row_bytes.checked_mul(sh as usize)? {
         return None;
     }
-    let mut dst = Pixmap::new(size, size)?;
-    let pixels = dst.pixels_mut();
-    for y in 0..size {
-        let sy = (u64::from(y) * u64::from(sh) / u64::from(size)).min(u64::from(sh - 1)) as usize;
-        let row = sy * row_bytes;
-        for x in 0..size {
-            let sx =
-                (u64::from(x) * u64::from(sw) / u64::from(size)).min(u64::from(sw - 1)) as usize;
-            let o = row + sx * bpp;
+    let mut out = Vec::with_capacity(pixel_count.checked_mul(4)?);
+    for y in 0..sh as usize {
+        let row = y * row_bytes;
+        for x in 0..sw as usize {
+            let o = row + x * bpp;
             let (r, g, b, a) = match info.color_type {
                 png::ColorType::Rgba => (bytes[o], bytes[o + 1], bytes[o + 2], bytes[o + 3]),
                 png::ColorType::Rgb => (bytes[o], bytes[o + 1], bytes[o + 2], 255),
@@ -705,13 +703,32 @@ pub fn decode_png_bytes(data: &[u8], size: u32) -> Option<Pixmap> {
                 png::ColorType::Grayscale => (bytes[o], bytes[o], bytes[o], 255),
                 _ => return None,
             };
-            pixels[(y * size + x) as usize] = PremultipliedColorU8::from_rgba(
-                premultiply(r, a),
-                premultiply(g, a),
-                premultiply(b, a),
-                a,
-            )
-            .unwrap_or(PremultipliedColorU8::TRANSPARENT);
+            out.push(premultiply(r, a));
+            out.push(premultiply(g, a));
+            out.push(premultiply(b, a));
+            out.push(a);
+        }
+    }
+    Some((sw, sh, out))
+}
+
+/// Decode a PNG into a square pixmap. A huge or corrupt file is `None`.
+pub fn decode_png_bytes(data: &[u8], size: u32) -> Option<Pixmap> {
+    if !(1..=256).contains(&size) {
+        return None;
+    }
+    let (sw, sh, rgba) = decode_png_rgba(data)?;
+    let mut dst = Pixmap::new(size, size)?;
+    let pixels = dst.pixels_mut();
+    for y in 0..size {
+        let sy = (u64::from(y) * u64::from(sh) / u64::from(size)).min(u64::from(sh - 1)) as usize;
+        for x in 0..size {
+            let sx =
+                (u64::from(x) * u64::from(sw) / u64::from(size)).min(u64::from(sw - 1)) as usize;
+            let o = (sy * sw as usize + sx) * 4;
+            pixels[(y * size + x) as usize] =
+                PremultipliedColorU8::from_rgba(rgba[o], rgba[o + 1], rgba[o + 2], rgba[o + 3])
+                    .unwrap_or(PremultipliedColorU8::TRANSPARENT);
         }
     }
     fit_visible(dst, size)

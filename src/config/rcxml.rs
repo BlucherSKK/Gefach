@@ -25,6 +25,10 @@ use crate::actions::Action;
 use crate::config::keybind::{Keybind, KeybindTrigger, default_keybinds};
 use crate::config::mousebind::{MouseAction, MouseBind, MouseContext, default_mousebinds};
 use crate::config::window_rules::WindowRule;
+use crate::dockapps::{
+    DockPosition, DockappEntryConfig, DockappsConfig, MAX_DOCKAPP_SIZE, MIN_DOCKAPP_SIZE,
+    normalize_dockapp_name,
+};
 use crate::render::burn::{BurnMyWindowTheme, DEFAULT_BURN_DURATION_MS, MAX_BURN_DURATION_MS};
 use crate::view::snap::{
     CubicBezier, DEFAULT_SNAP_OVERLAY_ANIMATION_MS, DEFAULT_SNAP_OVERLAY_CURVE,
@@ -325,6 +329,18 @@ pub struct AutostartEntry {
     pub delay_ms: u64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ThemeBorderOverwrite {
+    pub name: String,
+    pub kind: Option<String>,
+    pub color: Option<String>,
+    pub texture: Option<String>,
+    pub color_up: Option<String>,
+    pub color_down: Option<String>,
+    pub color_left: Option<String>,
+    pub color_right: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct FontConfig {
     pub family: String,
@@ -428,6 +444,8 @@ pub struct RcXml {
     pub fallback_app_icon: String,
     /// `<theme><overwrite><item name="...">value</item>` pairs. Applied after the themerc.
     pub theme_overwrite: Vec<(String, String)>,
+    /// `<theme><overwrite><item name="..." type="color|texture|sidecolor" ... />` entries.
+    pub theme_border_overwrites: Vec<ThemeBorderOverwrite>,
     pub corner_radius: i32,
     pub show_title: bool,
     pub keep_border: bool,
@@ -440,6 +458,7 @@ pub struct RcXml {
     pub font_menu_header: FontConfig,
     pub font_menu_item: FontConfig,
     pub font_osd: FontConfig,
+    pub font_dockapp: Option<FontConfig>,
 
     // keyboard & mouse
     pub keyboard_layouts: Vec<KeyboardLayoutConfig>,
@@ -513,6 +532,9 @@ pub struct RcXml {
     pub burn_my_window_enable_on_close: bool,
     pub burn_my_window_theme: BurnMyWindowTheme,
     pub burn_my_window_duration_ms: u64,
+
+    // dockapps
+    pub dockapps: DockappsConfig,
 }
 
 impl Default for RcXml {
@@ -543,6 +565,7 @@ impl Default for RcXml {
             icon_theme_name: None,
             fallback_app_icon: "gefach".to_string(),
             theme_overwrite: Vec::new(),
+            theme_border_overwrites: Vec::new(),
             corner_radius: 8,
             show_title: true,
             keep_border: true,
@@ -559,6 +582,7 @@ impl Default for RcXml {
             font_menu_header: FontConfig::default(),
             font_menu_item: FontConfig::default(),
             font_osd: FontConfig::default(),
+            font_dockapp: None,
 
             keyboard_layouts: vec![
                 KeyboardLayoutConfig::from_code("us"),
@@ -622,6 +646,8 @@ impl Default for RcXml {
             burn_my_window_enable_on_close: false,
             burn_my_window_theme: BurnMyWindowTheme::Fire,
             burn_my_window_duration_ms: DEFAULT_BURN_DURATION_MS,
+
+            dockapps: DockappsConfig::default(),
         }
     }
 }
@@ -671,6 +697,7 @@ impl RcXml {
                 "burnMyWindow" | "burnMyWindows" | "burn-my-window" | "burn-my-windows" => {
                     self.parse_burn_my_window(child)
                 }
+                "dockapps" | "dockApps" | "dock-apps" => self.parse_dockapps(child),
                 _ => {}
             }
         }
@@ -782,6 +809,59 @@ impl RcXml {
                         if name.is_empty() {
                             continue;
                         }
+                        let attr_ci = |wanted: &[&str]| -> Option<String> {
+                            item.attributes()
+                                .find(|a| {
+                                    let n = a.name().to_ascii_lowercase();
+                                    wanted.iter().any(|w| n == *w)
+                                })
+                                .map(|a| a.value().trim().to_string())
+                                .filter(|s| !s.is_empty())
+                        };
+                        let kind = attr_ci(&["type"]);
+                        let texture = attr_ci(&["texture"]);
+                        let color_attr = attr_ci(&["color"]);
+                        let color_up = attr_ci(&["color-up", "color-top"]);
+                        let color_down = attr_ci(&["color-down", "color-dowm", "color-bottom"]);
+                        let color_left = attr_ci(&["color-left"]);
+                        let color_right = attr_ci(&["color-right"]);
+                        let is_border_spec = kind.is_some()
+                            || texture.is_some()
+                            || color_attr.is_some()
+                            || color_up.is_some()
+                            || color_down.is_some()
+                            || color_left.is_some()
+                            || color_right.is_some();
+                        if is_border_spec {
+                            let is_tex =
+                                kind.as_deref().is_some_and(|k| k.eq_ignore_ascii_case("texture"));
+                            let fallback_val = item
+                                .attribute("value")
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .or_else(|| {
+                                    let t = item.text().unwrap_or("").trim();
+                                    (!t.is_empty()).then_some(t)
+                                })
+                                .map(str::to_string);
+                            // `color` is intentionally skipped when type="texture".
+                            let color = if is_tex {
+                                None
+                            } else {
+                                color_attr.or(fallback_val)
+                            };
+                            self.theme_border_overwrites.push(ThemeBorderOverwrite {
+                                name: name.to_string(),
+                                kind,
+                                color,
+                                texture,
+                                color_up,
+                                color_down,
+                                color_left,
+                                color_right,
+                            });
+                            continue;
+                        }
                         let value = item
                             .attribute("value")
                             .map(str::trim)
@@ -847,6 +927,7 @@ impl RcXml {
                         "menuheader" => self.font_menu_header = fc,
                         "menuitem" => self.font_menu_item = fc,
                         "onscreendisplay" | "osd" => self.font_osd = fc,
+                        "dockapp" | "dockapps" => self.font_dockapp = Some(fc),
                         "" => {
                             self.font_active_window = fc.clone();
                             self.font_inactive_window = fc.clone();
@@ -1613,6 +1694,136 @@ impl RcXml {
                     }
                 }
                 _ => {}
+            }
+        }
+    }
+
+    fn parse_dockapps(&mut self, node: Node) {
+        let mut saw_enabled = false;
+        let mut items = Vec::new();
+        for attr in node.attributes() {
+            let val = attr.value().trim();
+            match attr.name().to_ascii_lowercase().as_str() {
+                "enabled" | "enable" => {
+                    self.dockapps.enabled = parse_bool(val, false);
+                    saw_enabled = true;
+                }
+                "size" => {
+                    if let Ok(sz) = val.parse::<i32>() {
+                        self.dockapps.size = sz.clamp(MIN_DOCKAPP_SIZE, MAX_DOCKAPP_SIZE);
+                    }
+                }
+                "position" | "pos" | "anchor" => {
+                    if let Some(pos) = DockPosition::parse(val) {
+                        self.dockapps.position = pos;
+                    } else {
+                        warn!("Unknown dockapps position: {}", val);
+                    }
+                }
+                "output" | "monitor" => {
+                    self.dockapps.output = (!val.is_empty()).then(|| val.to_string());
+                }
+                "resistance" => {
+                    if let Ok(r) = val.parse::<i32>() {
+                        self.dockapps.resistance = r.max(0);
+                    }
+                }
+                "gap" | "spacing" => {
+                    if let Ok(g) = val.parse::<i32>() {
+                        self.dockapps.gap = g.max(0);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for c in node.children().filter(|n| n.is_element()) {
+            let tag = c.tag_name().name().to_ascii_lowercase();
+            let raw_text = c.text().unwrap_or("").trim();
+            let val_attr = c.attribute("value").map(str::trim).filter(|s| !s.is_empty());
+            let text = val_attr.unwrap_or(raw_text);
+            match tag.as_str() {
+                "enabled" | "enable" => {
+                    self.dockapps.enabled = parse_bool(text, false);
+                    saw_enabled = true;
+                }
+                "size" => {
+                    if let Ok(sz) = text.parse::<i32>() {
+                        self.dockapps.size = sz.clamp(MIN_DOCKAPP_SIZE, MAX_DOCKAPP_SIZE);
+                    }
+                }
+                "position" | "pos" | "anchor" => {
+                    if let Some(pos) = DockPosition::parse(text) {
+                        self.dockapps.position = pos;
+                    } else {
+                        warn!("Unknown dockapps position: {}", text);
+                    }
+                }
+                "output" | "monitor" => {
+                    self.dockapps.output = (!text.is_empty()).then(|| text.to_string());
+                }
+                "resistance" => {
+                    if let Ok(r) = text.parse::<i32>() {
+                        self.dockapps.resistance = r.max(0);
+                    }
+                }
+                "gap" | "spacing" => {
+                    if let Ok(g) = text.parse::<i32>() {
+                        self.dockapps.gap = g.max(0);
+                    }
+                }
+                "dockapp" | "app" | "item" => {
+                    let raw_name = c
+                        .attribute("name")
+                        .or_else(|| c.attribute("id"))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(raw_text);
+                    if raw_name.is_empty() {
+                        continue;
+                    }
+                    let mut params = Vec::new();
+                    for attr in c.attributes() {
+                        let an = attr.name().to_ascii_lowercase();
+                        if matches!(an.as_str(), "name" | "id") {
+                            continue;
+                        }
+                        params.push((an, attr.value().trim().to_string()));
+                    }
+                    for pc in c.children().filter(|n| n.is_element()) {
+                        let ptag = pc.tag_name().name().to_ascii_lowercase();
+                        if ptag == "param" {
+                            if let Some(pk) =
+                                pc.attribute("name").map(str::trim).filter(|s| !s.is_empty())
+                            {
+                                let pv = pc
+                                    .attribute("value")
+                                    .map(str::trim)
+                                    .unwrap_or_else(|| pc.text().unwrap_or("").trim());
+                                params.push((pk.to_ascii_lowercase(), pv.to_string()));
+                            }
+                        } else {
+                            let pv = pc
+                                .attribute("value")
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| pc.text().unwrap_or("").trim());
+                            if !pv.is_empty() {
+                                params.push((ptag, pv.to_string()));
+                            }
+                        }
+                    }
+                    items.push(DockappEntryConfig {
+                        name: normalize_dockapp_name(raw_name),
+                        params,
+                    });
+                }
+                _ => {}
+            }
+        }
+        if !items.is_empty() {
+            self.dockapps.items = items;
+            if !saw_enabled {
+                self.dockapps.enabled = true;
             }
         }
     }

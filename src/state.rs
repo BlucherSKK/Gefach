@@ -46,6 +46,10 @@ use crate::config::rcxml::{
 use crate::config::session::{apply_environment, spawn_async};
 use crate::config::{ensure_user_config_initialized, find_config_file};
 use crate::cycle::{CycleEntry, CycleState, SwitcherRestore, classic_icon_px};
+use crate::dockapps::{
+    DockDragState, DockEdge, DockappManager, PendingDockPress, dock_rect_for, dock_snap_edge,
+    nearest_dock_position, reserve_dock_usable_area, shift_rect_into_usable,
+};
 use crate::icons::AppIconCache;
 use crate::input::cursor::CursorManager;
 use crate::ipc::{LayoutIpcServer, LayoutSnapshot};
@@ -65,8 +69,8 @@ use crate::theme::Theme;
 use crate::theme::font::FontRenderer;
 use crate::view::placement::place_window;
 use crate::view::snap::{
-    SnapEdge, SnapPreview, apply_screen_edge_resistance, detect_snap_edge, outer_to_client_rect,
-    region_outer_geometry, snap_outer_geometry,
+    EdgeResistance, SnapEdge, SnapPreview, apply_screen_edge_resistance_per_edge, detect_snap_edge,
+    outer_to_client_rect, region_outer_geometry, snap_outer_geometry,
 };
 use crate::view::ssd::{ResizeEdge, SsdPart, hit_test_ssd};
 use crate::view::{MaximizeState, StackingLayer, View};
@@ -204,6 +208,9 @@ pub struct GefachState {
     pub workspaces: WorkspaceManager,
     pub open_menu: Option<OpenMenu>,
     pub cycle: Option<CycleState>,
+    pub dockapps: DockappManager,
+    pub dock_drag: Option<DockDragState>,
+    pub pending_dock_press: Option<PendingDockPress>,
     pub burn_animations: Vec<BurnAnimation>,
     pub keybinds_inhibited: bool,
     pub cascade_counter: usize,
@@ -316,9 +323,12 @@ impl GefachState {
 
         let mut theme = Theme::load(rc.theme_name.as_deref(), config_dir.as_deref(), merge_config);
         theme.apply_overwrite(&rc.theme_overwrite);
+        theme.apply_border_overwrites(&rc.theme_border_overwrites, config_dir.as_deref());
         let menu_path = find_config_file("menu.xml", config_dir.as_deref(), merge_config);
         let menu_config = MenuConfig::load_from_path(menu_path.as_deref());
         let font = FontRenderer::load(Some(&rc.font_active_window.family));
+        let mut dockapps = DockappManager::new();
+        dockapps.load_from_config(&rc, &theme, &font);
         let workspaces = WorkspaceManager::new(&rc);
 
         let compositor_state = CompositorState::new(&display_handle);
@@ -364,6 +374,9 @@ impl GefachState {
             workspaces,
             open_menu: None,
             cycle: None,
+            dockapps,
+            dock_drag: None,
+            pending_dock_press: None,
             burn_animations: Vec::new(),
             keybinds_inhibited: false,
             cascade_counter: 0,
@@ -548,6 +561,9 @@ impl GefachState {
             let rem =
                 delay.saturating_sub(now.saturating_duration_since(self.cursor_last_activity));
             wait = Some(wait.map_or(rem, |cur| cur.min(rem)));
+        }
+        if let Some(d) = self.dockapps.next_tick_wait(now) {
+            wait = Some(wait.map_or(d, |cur| cur.min(d)));
         }
         wait
     }
@@ -822,8 +838,9 @@ impl GefachState {
 
     /// Recompute layout bounds & usable area for all outputs, and notify `zwlr_output_manager_v1`.
     pub fn refresh_outputs_and_notify(&mut self) {
-        let mut changed_outputs: Vec<(usize, Rectangle<i32, Logical>, Rectangle<i32, Logical>)> =
-            Vec::new();
+        let mut base_areas: Vec<(String, bool, bool, Rectangle<i32, Logical>)> =
+            Vec::with_capacity(self.outputs.len());
+        let mut out_geos: Vec<Rectangle<i32, Logical>> = Vec::with_capacity(self.outputs.len());
         {
             let GefachState {
                 outputs,
@@ -831,14 +848,14 @@ impl GefachState {
                 ..
             } = self;
             let margins = &rc.margins;
-            for (oi, out) in outputs.iter_mut().enumerate() {
+            for out in outputs.iter_mut() {
                 out.apply_state_to_wayland();
                 let out_geo = out.logical_geometry();
                 let out_sz = out_geo.size;
                 out.layer_map.arrange(out_sz);
                 let non_excl = out.layer_map.non_exclusive_zone();
 
-                let mut usable = if non_excl.size.w > 0 && non_excl.size.h > 0 {
+                let mut base_usable = if non_excl.size.w > 0 && non_excl.size.h > 0 {
                     Rectangle::new(
                         Point::from((
                             out.position.x + non_excl.loc.x,
@@ -855,17 +872,29 @@ impl GefachState {
                         Some(target) => target.eq_ignore_ascii_case(&out.name),
                     };
                     if applies {
-                        usable.loc.x += m.left;
-                        usable.loc.y += m.top;
-                        usable.size.w = (usable.size.w - m.left - m.right).max(1);
-                        usable.size.h = (usable.size.h - m.top - m.bottom).max(1);
+                        base_usable.loc.x += m.left;
+                        base_usable.loc.y += m.top;
+                        base_usable.size.w = (base_usable.size.w - m.left - m.right).max(1);
+                        base_usable.size.h = (base_usable.size.h - m.top - m.bottom).max(1);
                     }
                 }
-                if out.usable_area != usable {
-                    changed_outputs.push((oi, usable, out_geo));
-                }
-                out.usable_area = usable;
+                base_areas.push((out.name.clone(), out.enabled, out.primary, base_usable));
+                out_geos.push(out_geo);
             }
+        }
+        self.dockapps.recompute_layout(&base_areas);
+        let mut changed_outputs: Vec<(usize, Rectangle<i32, Logical>, Rectangle<i32, Logical>)> =
+            Vec::new();
+        for (oi, out) in self.outputs.iter_mut().enumerate() {
+            let mut usable = base_areas[oi].3;
+            if let Some((edge, tile_size, resistance)) = self.dockapps.reserved_edge_for_output(oi)
+            {
+                usable = reserve_dock_usable_area(usable, edge, tile_size, resistance);
+            }
+            if out.usable_area != usable {
+                changed_outputs.push((oi, usable, out_geos[oi]));
+            }
+            out.usable_area = usable;
         }
         if !changed_outputs.is_empty() {
             let active_id = self.active_view_id;
@@ -970,9 +999,14 @@ impl GefachState {
             self.merge_config,
         );
         self.theme.apply_overwrite(&self.rc.theme_overwrite);
+        self.theme
+            .apply_border_overwrites(&self.rc.theme_border_overwrites, self.config_dir.as_deref());
         let menu_path = find_config_file("menu.xml", self.config_dir.as_deref(), self.merge_config);
         self.menu_config = MenuConfig::load_from_path(menu_path.as_deref());
         self.font = FontRenderer::load(Some(&self.rc.font_active_window.family));
+        self.dock_drag = None;
+        self.pending_dock_press = None;
+        self.dockapps.load_from_config(&self.rc, &self.theme, &self.font);
         self.cursor_manager.reload();
         self.workspaces.reconfigure(&self.rc);
         self.dismiss_menu();
@@ -1043,6 +1077,7 @@ impl GefachState {
             self.pending_output_reconfig = true;
         }
         self.refresh_outputs_and_notify();
+        self.shift_views_for_dock_resistance();
         self.icons.release_session_cache();
         crate::runtime::trim_heap();
         self.reconfigure_notify_at = Some(Instant::now() + Duration::from_secs(1));
@@ -1295,36 +1330,56 @@ impl GefachState {
         });
 
         let mut ssd_borders = Vec::new();
+        let mut ssd_border_pixels = Vec::new();
         if !shaded && metrics.border_width > 0 && client_size.h > 0 {
-            let bw = metrics.border_width;
-            let outer_w = (client_size.w + bw * 2).max(1);
-            let border_color = if is_active {
-                theme.active.border_color
-            } else {
-                theme.inactive.border_color
+            if let Some(ssd) = view.cached_ssd.as_ref() {
+                if !ssd.side_borders.is_empty() {
+                    for (buf, offset, sz) in &ssd.side_borders {
+                        ssd_border_pixels.push((
+                            buf.clone(),
+                            Point::new(
+                                view_loc.x + offset.x - cap_loc.x,
+                                view_loc.y + offset.y - cap_loc.y,
+                            ),
+                            *sz,
+                        ));
+                    }
+                }
             }
-            .to_color32f();
-            ssd_borders.push((
-                Rectangle::new(
-                    Point::new(view_loc.x - bw - cap_loc.x, view_loc.y - cap_loc.y),
-                    Size::new(bw, client_size.h),
-                ),
-                border_color,
-            ));
-            ssd_borders.push((
-                Rectangle::new(
-                    Point::new(view_loc.x + client_size.w - cap_loc.x, view_loc.y - cap_loc.y),
-                    Size::new(bw, client_size.h),
-                ),
-                border_color,
-            ));
-            ssd_borders.push((
-                Rectangle::new(
-                    Point::new(view_loc.x - bw - cap_loc.x, view_loc.y + client_size.h - cap_loc.y),
-                    Size::new(outer_w, bw),
-                ),
-                border_color,
-            ));
+            if ssd_border_pixels.is_empty() {
+                let bw = metrics.border_width;
+                let outer_w = (client_size.w + bw * 2).max(1);
+                let border_color = if is_active {
+                    theme.active.border.primary_color()
+                } else {
+                    theme.inactive.border.primary_color()
+                }
+                .to_color32f();
+                ssd_borders.push((
+                    Rectangle::new(
+                        Point::new(view_loc.x - bw - cap_loc.x, view_loc.y - cap_loc.y),
+                        Size::new(bw, client_size.h),
+                    ),
+                    border_color,
+                ));
+                ssd_borders.push((
+                    Rectangle::new(
+                        Point::new(view_loc.x + client_size.w - cap_loc.x, view_loc.y - cap_loc.y),
+                        Size::new(bw, client_size.h),
+                    ),
+                    border_color,
+                ));
+                ssd_borders.push((
+                    Rectangle::new(
+                        Point::new(
+                            view_loc.x - bw - cap_loc.x,
+                            view_loc.y + client_size.h - cap_loc.y,
+                        ),
+                        Size::new(outer_w, bw),
+                    ),
+                    border_color,
+                ));
+            }
         }
 
         let mut surfaces = Vec::new();
@@ -1345,7 +1400,11 @@ impl GefachState {
             }
         }
 
-        if ssd_titlebar.is_none() && ssd_borders.is_empty() && surfaces.is_empty() {
+        if ssd_titlebar.is_none()
+            && ssd_borders.is_empty()
+            && ssd_border_pixels.is_empty()
+            && surfaces.is_empty()
+        {
             return None;
         }
         Some(BurnWindowSnapshot {
@@ -1355,6 +1414,7 @@ impl GefachState {
             stacking: view.stacking,
             ssd_titlebar,
             ssd_borders,
+            ssd_border_pixels,
             surfaces,
         })
     }
@@ -2225,10 +2285,23 @@ impl GefachState {
                     let metrics = self.views[idx].ssd_metrics(&self.theme, &self.rc);
                     let size = self.views[idx].client_geometry().size;
                     let proposed_outer = metrics.outer_rect(Rectangle::new(proposed_client, size));
-                    let resisted_outer = apply_screen_edge_resistance(
+                    let mut edge_strength = EdgeResistance::uniform(self.rc.screen_edge_strength);
+                    if let Some(oi) = self.output_index_at_point(cursor) {
+                        if let Some((edge, _, dock_res)) =
+                            self.dockapps.reserved_edge_for_output(oi)
+                        {
+                            match edge {
+                                DockEdge::Left => edge_strength.left += dock_res,
+                                DockEdge::Right => edge_strength.right += dock_res,
+                                DockEdge::Top => edge_strength.top += dock_res,
+                                DockEdge::Bottom => edge_strength.bottom += dock_res,
+                            }
+                        }
+                    }
+                    let resisted_outer = apply_screen_edge_resistance_per_edge(
                         proposed_outer,
                         usable,
-                        self.rc.screen_edge_strength,
+                        edge_strength,
                     );
                     self.views[idx].location = Point::from((
                         resisted_outer.x + metrics.border_width,
@@ -2500,6 +2573,136 @@ impl GefachState {
         }
         if id.is_some() && self.toplevel_drag_view == id {
             self.settle_toplevel_drag(false);
+        }
+    }
+
+    pub fn start_dock_drag(&mut self, cursor: Point<f64, Logical>) {
+        if !self.dockapps.is_visible() {
+            return;
+        }
+        self.dock_drag = Some(DockDragState {
+            start_cursor: cursor,
+            start_dock_loc: self.dockapps.dock_rect.loc,
+            candidate_output: self.dockapps.output_index,
+            candidate_pos: self.dockapps.position,
+            target_rect: self.dockapps.dock_rect,
+        });
+        self.cursor_from_client = false;
+        self.cursor_icon = CursorIcon::Grabbing;
+        self.mark_all_outputs_dirty();
+    }
+
+    fn output_base_usable(&self, output_index: usize) -> Rectangle<i32, Logical> {
+        let Some(out) = self.outputs.get(output_index) else {
+            return Rectangle::new(Point::from((0, 0)), Size::from((1280, 720)));
+        };
+        let out_geo = out.logical_geometry();
+        let non_excl = out.layer_map.non_exclusive_zone();
+        let mut base = if non_excl.size.w > 0 && non_excl.size.h > 0 {
+            Rectangle::new(
+                Point::from((out.position.x + non_excl.loc.x, out.position.y + non_excl.loc.y)),
+                non_excl.size,
+            )
+        } else {
+            out_geo
+        };
+        for m in &self.rc.margins {
+            let applies = match &m.output {
+                None => true,
+                Some(target) => target.eq_ignore_ascii_case(&out.name),
+            };
+            if applies {
+                base.loc.x += m.left;
+                base.loc.y += m.top;
+                base.size.w = (base.size.w - m.left - m.right).max(1);
+                base.size.h = (base.size.h - m.top - m.bottom).max(1);
+            }
+        }
+        base
+    }
+
+    pub fn update_dock_drag(&mut self, cursor: Point<f64, Logical>) {
+        let Some(mut drag) = self.dock_drag.take() else {
+            return;
+        };
+        let target_oi = self
+            .output_index_at_point(cursor)
+            .or_else(|| self.primary_output_index())
+            .unwrap_or(drag.candidate_output);
+        let base_area = self.output_base_usable(target_oi);
+        let candidate_pos = nearest_dock_position(cursor, base_area);
+        let target_rect = dock_rect_for(
+            base_area,
+            candidate_pos,
+            self.dockapps.len(),
+            self.dockapps.config.size,
+            self.dockapps.config.gap,
+        );
+        drag.candidate_output = target_oi;
+        drag.candidate_pos = candidate_pos;
+        drag.target_rect = target_rect;
+
+        let edge = dock_snap_edge(candidate_pos);
+        self.snap_preview = match self.snap_preview {
+            Some(prev) if prev.edge == edge && prev.target == target_rect => Some(prev),
+            _ => Some(SnapPreview::start(edge, target_rect, Instant::now(), &self.rc)),
+        };
+        self.dock_drag = Some(drag);
+        self.cursor_from_client = false;
+        self.cursor_icon = CursorIcon::Grabbing;
+        self.mark_all_outputs_dirty();
+    }
+
+    pub fn finish_dock_drag(&mut self) {
+        let Some(drag) = self.dock_drag.take() else {
+            return;
+        };
+        self.snap_preview = None;
+        self.assign_compositor_cursor(CursorIcon::Default);
+        self.dockapps.set_runtime_placement(drag.candidate_output, drag.candidate_pos);
+        self.refresh_outputs_and_notify();
+        self.shift_views_for_dock_resistance();
+        self.mark_desktop_dirty();
+    }
+
+    /// Shift floating windows inward when they intersect the dock's reserved edge zone.
+    pub fn shift_views_for_dock_resistance(&mut self) {
+        if !self.dockapps.is_visible() {
+            return;
+        }
+        let dock_oi = self.dockapps.output_index;
+        let dock_edge = self.dockapps.position.edge;
+        let Some(usable) = self.outputs.get(dock_oi).map(|o| o.usable_area) else {
+            return;
+        };
+        for idx in 0..self.views.len() {
+            if self.views[idx].fullscreen
+                || self.views[idx].maximized.is_any()
+                || self.views[idx].tiled.is_some()
+                || !self.views[idx].placed
+                || self.views[idx].minimized
+            {
+                continue;
+            }
+            let outer = self.views[idx].outer_geometry(&self.theme, &self.rc);
+            let center = Point::from((
+                outer.loc.x as f64 + outer.size.w as f64 * 0.5,
+                outer.loc.y as f64 + outer.size.h as f64 * 0.5,
+            ));
+            if self.output_index_at_point(center) != Some(dock_oi) {
+                continue;
+            }
+            if let Some(new_outer_loc) = shift_rect_into_usable(outer, usable, dock_edge) {
+                let dx = new_outer_loc.x - outer.loc.x;
+                let dy = new_outer_loc.y - outer.loc.y;
+                let old_dmg = self.views[idx].damage_bounds(&self.theme, &self.rc);
+                self.views[idx].location =
+                    Point::from((self.views[idx].location.x + dx, self.views[idx].location.y + dy));
+                let new_dmg = self.views[idx].damage_bounds(&self.theme, &self.rc);
+                self.views[idx].last_damage_bounds = Some(new_dmg);
+                self.mark_rect_dirty(old_dmg);
+                self.mark_rect_dirty(new_dmg);
+            }
         }
     }
 
@@ -3827,6 +4030,7 @@ impl GefachState {
         let mut redraw = self.workspaces.clear_expired_osd();
         redraw |= self.prune_dead_views();
         redraw |= self.tick_burn_animations(Instant::now());
+        redraw |= self.dockapps.tick(Instant::now(), &self.theme);
         let mut any_layer_pruned = false;
         for out in &mut self.outputs {
             if out.layer_map.prune_dead() {

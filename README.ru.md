@@ -40,6 +40,7 @@
   - [environment](#environment)
   - [autostart](#autostart)
   - [burnMyWindow](#burnmywindow)
+  - [dockapps](#dockapps)
 - [Тема](#тема)
 - [Переключатель окон](#переключатель-окон)
 - [Actions](#actions)
@@ -103,6 +104,8 @@ Gefach вдохновлялся **Openbox** — лёгкий, быстрый и 
 - **Предпросмотр прилипания.** По умолчанию рисуется поверх окон (`<placement>below</placement>` опускает его под окна). Появляется из половинного размера и нулевой прозрачности от середины края (или угла для углового snap) за `200` мс по кривой `cubic-bezier(0.5, 0.2, 0.8, 0.5)`. Отключается и настраивается через `<snapping><animation>` или `<snapping><overlay><animation>` (`enabled`, `duration`, `curve`). Окна при snap/maximize обрезаются по рабочей области целевого монитора, пока клиент не закоммитит новый буфер.
 - **Адаптивный синк.** `<core><adaptiveSync value="yes" notify="yes"/>` (оба по умолчанию `no`) включает DRM `VRR_ENABLED` только на выходе, который целиком закрывает видимое несвёрнутое полноэкранное окно, и может отправлять D-Bus уведомление при переключении.
 - **Burn-my-window.** Необязательный глобальный блок `<burnMyWindow>` с независимыми переключателями `<enable-on-open>` и `<enable-on-close>` (оба по умолчанию `no`) анимирует открытие и закрытие окон Wayland и Xwayland с `<theme>`: `fire` (плавный огонь, по умолчанию), `doom-fire`, `rgbwarp`, `incinerate`, `matrix`, `glide`, `broken-glass`, `apparition` или `aperture-panels` за `<duration>600</duration>` мс (максимум `10000`) в GLES2 и программном рендерерах.
+- **Текстурные и посторонние рамки окон.** `window.active.border`, `window.inactive.border` и `dockapp.border` поддерживают `type="color|texture|sidecolor"`, PNG-текстуры (Unix-путь или base64 PNG) с 3 режимами заполнения и отдельные цвета для каждой стороны (`color-up`, `color-down`, `color-left`, `color-right`).
+- **Докапы в стиле Window Maker.** Необязательный глобальный блок `<dockapps>` подгружает модули `gefach-dockapp-<name>` той же версии в единый рантайм с общим пулом воркеров `mpsc`, поддерживает 20 стартовых позиций, перетаскивание с общим `snap_overlay`, суммарный `resistance` и 6 модулей (`gfclock`, `gfsystemtray`, `gfinfo`, `gfeyes`, `gfscreensaver`, `gfmix`).
 - **Заставка при входе.** Пока первый клиент не закоммитил буфер после входа, Gefach рисует вращающийся ASCII-пончик вместо пустого фона и навсегда отключает заставку после первого клиентского буфера.
 - **Бэкенды DRM/KMS, Winit и Headless**, серверные рамки (SSD), прилипание и правила окон, меню в стиле Openbox, утилита уведомлений `gefnag` и современные Wayland-протоколы: `wp_viewport`, синхронизируемый `wl_subsurface` (`set_sync`/`set_desync`, `place_above`/`place_below`), `wp_fractional_scale_v1`, `wp_cursor_shape_v1`, `ext_session_lock_v1`, `ext_image_copy_capture_v1`, `ext_workspace_manager_v1`, `zwlr_foreign_toplevel_manager_v1`, `zwlr_data_control_v1` / `ext_data_control_v1`, `wp_tearing_control_v1`, `wp_drm_lease_device_v1`, `zwlr_gamma_control_manager_v1`, `zwlr_output_manager_v1`, `zwlr_screencopy_manager_v1` и `zwlr_layer_shell_v1`.
 
@@ -383,6 +386,41 @@ sudo ./install.sh          # или: ./install.sh --user-only
   </tr>
 </table>
 
+### dockapps
+
+Необязательный глобальный блок `<dockapps>` (также `<dockApps>` и `<dock-apps>`) загружает квадратные модули в стиле Window Maker (`gefach-dockapp-<name>.so`) в процесс Gefach на общий пул воркеров `mpsc`. Каждый модуль должен совпадать по версии с Gefach и распространяется отдельным пакетом в AUR (`gefach-dockapp-<name>`).
+
+| Параметр | По умолчанию | Описание |
+| --- | --- | --- |
+| `enabled` | `no` | Включает докапы (автоматически `yes`, если указаны `<dockapp>` без явного `enabled`). |
+| `size` | `64` | Размер стороны квадратного докапа в пикселях (`24..=256`). |
+| `position` | `right-center` | Стартовое положение дока — одно из 20 (4 середины: `top-center`, `bottom-center`, `left-center`, `right-center`; 8 на 1/4 и 3/4: `{top,bottom,left,right}-{quarter,three-quarters}`; 8 по краям: `{top,bottom,left,right}-{start,end}`). |
+| `output` | основной | Имя целевого монитора. |
+| `resistance` | `0` | Дополнительный отступ от дока: резервирует `size + resistance` у края дока и суммируется с обычным `screenEdgeStrength` окон. |
+| `gap` | `0` | Зазор между докапами в пикселях. |
+
+Док можно перетаскивать ЛКМ (после порога смещения), средней кнопкой мыши или `Alt`/`Super` + ЛКМ на любую сторону и монитор — используется тот же `snap_overlay`, что и для окон. После переноса плавающие, тайловые и максимизированные окна смещаются под новый отступ. Положение после перетаскивания не сохраняется на следующую сессию.
+
+Доступные модули:
+
+- `gfclock` — часы с 7-сегментным LCD и календарём в духе `wmclock` (`format="24h|12h"`, клик переключает 24ч/12ч).
+- `gfsystemtray` — системный трей SNI в духе `wmsystemtray`. Градиент фона задаётся hex-оффсетами (`gradient-start-offset`, `gradient-end-offset`), которые прибавляются к `dockapp.bg.color` с 24-битным переполнением в начало (`0xFFFFFE + 0x000002 -> 0x000000`).
+- `gfinfo` — монитор сетевого интерфейса в духе `wmifinfo` (LED линка, график RX/TX и скорости; `interface="..."`, клик переключает интерфейсы).
+- `gfeyes` — глаза в духе `wmeyes`, следящие за курсором и периодически моргающие.
+- `gfscreensaver` (алиас `gfsreensaver`) — живой мини-скринсейвер в духе `wmxss`, рисуемый в рантайме (`style="gears|donut|snow"`: шестерёнки, ASCII-бублик, падающий снег; ЛКМ меняет стиль, ПКМ ставит на паузу).
+- `gfmix` — микшер громкости в духе `wmix` (ручка и LED-шкала через `wpctl`/`pactl`/`amixer`; `step="5"`, колесо меняет громкость, ПКМ или клик по заголовку переключает mute).
+
+```xml
+<dockapps enabled="yes" size="64" position="right-center" resistance="8" gap="2">
+  <dockapp name="gfclock" format="24h" />
+  <dockapp name="gfsystemtray" gradient-start-offset="0x14161a" gradient-end-offset="0xf0eeea" />
+  <dockapp name="gfinfo" />
+  <dockapp name="gfeyes" />
+  <dockapp name="gfscreensaver" style="gears" />
+  <dockapp name="gfmix" step="5" />
+</dockapps>
+```
+
 ## Тема
 
 Gefach читает `openbox-3/themerc` (или `gefach/themerc`) для `<theme><name>`. Имя `default` не загружает файл темы и `themerc-override`. Все значения остаются встроенными, меняет их только `<overwrite>`. Строка имеет вид `имя: значение`. Имя Gefach задаёт этот объект напрямую. Имя, которое есть только в Openbox, заполняет объекты Gefach из таблицы ниже, и только если это имя Gefach ещё не задано. Побеждает первый ключ Openbox, который заполнил имя. Более поздняя строка с именем Gefach заменяет значение.
@@ -393,19 +431,24 @@ Gefach читает `openbox-3/themerc` (или `gefach/themerc`) для `<theme
 <theme>
   <name>default</name>
   <overwrite>
+    <item name="window.active.border" type="color" color="#5e81ac" />
+    <item name="window.inactive.border" type="sidecolor" color-up="#4c566a" color-down="#2e3440" color-left="#3b4252" color-right="#3b4252" />
+    <item name="dockapp.border" type="texture" texture="/path/to/border.png" />
     <item name="osd.border.color">#4b4c65</item>
     <item name="osd.border.width" value="1" />
   </overwrite>
 </theme>
 ```
 
+Для `window.active.border`, `window.inactive.border` и `dockapp.border` элемент `<item>` поддерживает `type="color|texture|sidecolor"`, `color="hex|css-name"` (игнорируется при `type="texture"`), `texture="unixpath|base64(png)"` и `color-up`/`color-down`/`color-left`/`color-right`. Для текстур: если изображение больше `3 * border_width` по обеим сторонам — берутся 4 угла и полосы для прямых участков с повтором копии при исчерпании; если между `border_width` и `3 * border_width` — берётся центральный квадрат шириной `border_width` и тайлится; если меньше `border_width` — обрезается до центрального квадрата и заполняется детерминированно вразнобой.
+
 Цвет: `#rgb`, `#rrggbb`, `#rrggbbaa`, `transparent` или имя цвета CSS, например `red`, `blue`, `cyan`, `magenta`, `orange`, `purple`, `navy`, `teal`, `lime`, `gray`/`grey`. Регистр не важен, пробелы, дефисы и подчёркивания отбрасываются (`dark cyan` и `dark-cyan` — это `darkcyan`). `green` — `#008000`, `lime` — `#00ff00`, как в CSS. Целое меньше минимума из таблицы поднимается до минимума. Выравнивание текста: `left`, `center`, `right`. Фон со словом `splitvertical` — разрезной градиент, со словом `vertical` — вертикальный, любой другой текст — сплошной цвет.
 
 | Имя Gefach | Значение | Источник Openbox-3, если имени Gefach нет |
 | --- | --- | --- |
 | `border.width` | целое ≥ 0 | `borderWidth` |
-| `window.active.border.color` | цвет | `border.color` |
-| `window.inactive.border.color` | цвет | `border.color` |
+| `window.active.border` | цвет / текстура / sidecolor | `window.active.border.color`, затем `border.color` |
+| `window.inactive.border` | цвет / текстура / sidecolor | `window.inactive.border.color`, затем `border.color` |
 | `window.active.title.bg.color` | цвет | |
 | `window.inactive.title.bg.color` | цвет | |
 | `window.active.title.bg` | градиент | |
@@ -475,6 +518,12 @@ Gefach читает `openbox-3/themerc` (или `gefach/themerc`) для `<theme
 | `snapping.overlay.edge.border.width` | целое ≥ 0 | |
 | `snapping.overlay.region.border.color` | цвет | |
 | `snapping.overlay.edge.border.color` | цвет | |
+| `dockapp.border` | цвет / текстура / sidecolor | `window.active.border`, `window.active.border.color`, `border.color` |
+| `dockapp.border.width` | целое ≥ 0 | `border.width`, `borderWidth` |
+| `dockapp.bg.color` | цвет | `window.active.title.bg.color` |
+| `dockapp.font.color` | цвет | `window.active.label.text.color` |
+| `dockapp.font.name` | имя шрифта | `<font place="DockApp">` / шрифт активного окна |
+| `dockapp.font.size` | число `6..=128` | `<font place="DockApp">` / размер шрифта активного окна |
 
 `osd.hilight.bg.color` и `osd.window-switcher.style-classic.item.active.bg.color` — один цвет. В Breeze-Dark рамка переключателя берётся из `border.color` (`#000000`), рамка выбранной строки — из `menu.items.active.bg.border.color` (`#4b4c65`). Если в теме нет ни цвета OSD, ни этих источников, рамка OSD по-прежнему берётся из цвета текста активного заголовка.
 

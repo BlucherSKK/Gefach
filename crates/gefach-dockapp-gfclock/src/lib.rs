@@ -1,0 +1,342 @@
+// SPDX-License-Identifier: GPL-3.0-only
+// Copyright (C) 2026 BlucherSKK <rus.bondarenko2007@gmail.com>
+//! `gfclock` — Window Maker `wmclock`-inspired digital LCD + calendar dockapp.
+
+use std::ffi::c_void;
+
+use gefach_dockapp_abi::canvas::Canvas;
+use gefach_dockapp_abi::{
+    DOCKAPP_BUTTON_LEFT, DOCKAPP_JUSTIFY_CENTER, DOCKAPP_POINTER_CLICK, DockappDescriptor,
+    DockappParam, DockappPointerEvent, DockappRgba, DockappStyle, GEFACH_DOCKAPP_ABI_VERSION,
+    HostApi, find_param,
+};
+
+const MOD_NAME: &[u8] = b"gfclock";
+const MOD_VERSION: &[u8] = match option_env!("GEFACH_VERSION") {
+    Some(v) => v.as_bytes(),
+    None => env!("CARGO_PKG_VERSION").as_bytes(),
+};
+
+const DAYS: [&str; 7] = ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"];
+const MONTHS: [&str; 12] =
+    ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TimeSnap {
+    hour: u8,
+    min: u8,
+    sec: u8,
+    wday: u8,
+    mday: u8,
+    mon: u8,
+}
+
+impl Default for TimeSnap {
+    fn default() -> Self {
+        Self {
+            hour: 0,
+            min: 0,
+            sec: 0,
+            wday: 0,
+            mday: 1,
+            mon: 0,
+        }
+    }
+}
+
+fn read_local_time() -> TimeSnap {
+    let mut now: libc::time_t = 0;
+    let mut tm = unsafe { std::mem::zeroed::<libc::tm>() };
+    unsafe {
+        libc::time(&mut now);
+        libc::localtime_r(&now, &mut tm);
+    }
+    TimeSnap {
+        hour: tm.tm_hour.clamp(0, 23) as u8,
+        min: tm.tm_min.clamp(0, 59) as u8,
+        sec: tm.tm_sec.clamp(0, 59) as u8,
+        wday: tm.tm_wday.clamp(0, 6) as u8,
+        mday: tm.tm_mday.clamp(1, 31) as u8,
+        mon: tm.tm_mon.clamp(0, 11) as u8,
+    }
+}
+
+struct GfClock {
+    host: HostApi,
+    style: DockappStyle,
+    use_12h: bool,
+    time: TimeSnap,
+    in_flight: bool,
+}
+
+impl GfClock {
+    fn submit_poll(&mut self) {
+        if self.in_flight {
+            return;
+        }
+        self.in_flight = true;
+        let ok = self.host.submit_boxed_task::<(), _>(1, |emit| {
+            let t = read_local_time();
+            emit(&[t.hour, t.min, t.sec, t.wday, t.mday, t.mon]);
+        });
+        if !ok {
+            self.in_flight = false;
+        }
+    }
+
+    fn render_into(&self, buf: &mut [u8], w: u32, h: u32) {
+        let wi = w as i32;
+        let hi = h as i32;
+        let bg = self.style.bg_color;
+        let fg = self.style.font_color;
+        let lcd_bg = DockappRgba::rgb(0x14, 0x1b, 0x16);
+        let lcd_on = DockappRgba::rgb(0x63, 0xe6, 0xbe);
+        let lcd_dim = DockappRgba::rgb(0x21, 0x33, 0x29);
+
+        let mut c = Canvas::new(buf, w, h);
+        c.clear(bg);
+        c.draw_bevel_inset(0, 0, wi, hi, bg.lighten(42), bg.darken(42));
+
+        let pad = (wi / 16).max(2);
+        let lcd_h = ((hi - pad * 3) * 42 / 100).max(16);
+        let lcd_y = pad;
+        let lcd_w = (wi - pad * 2).max(10);
+        c.fill_rect(pad, lcd_y, lcd_w, lcd_h, lcd_bg);
+        c.draw_bevel_inset(
+            pad,
+            lcd_y,
+            lcd_w,
+            lcd_h,
+            bg.lighten(32),
+            DockappRgba::rgb(0x05, 0x05, 0x05),
+        );
+
+        let display_hour = if self.use_12h {
+            let h12 = self.time.hour % 12;
+            if h12 == 0 {
+                12
+            } else {
+                h12
+            }
+        } else {
+            self.time.hour
+        };
+        let d0 = display_hour / 10;
+        let d1 = display_hour % 10;
+        let d2 = self.time.min / 10;
+        let d3 = self.time.min % 10;
+
+        let inner_w = (lcd_w - 6).max(8);
+        let dw = ((inner_w - 7) / 4).clamp(4, 12);
+        let dh = (lcd_h - 6).clamp(8, 22);
+        let colon_w = 3;
+        let total_w = dw * 4 + 2 + colon_w + 2;
+        let start_x = pad + (lcd_w - total_w) / 2;
+        let dy = lcd_y + (lcd_h - dh) / 2;
+
+        c.draw_7seg_digit(
+            start_x,
+            dy,
+            dw,
+            dh,
+            d0,
+            if self.use_12h && d0 == 0 {
+                lcd_dim
+            } else {
+                lcd_on
+            },
+        );
+        c.draw_7seg_digit(start_x + dw + 1, dy, dw, dh, d1, lcd_on);
+        let colon_col = if self.time.sec % 2 == 0 {
+            lcd_on
+        } else {
+            lcd_dim
+        };
+        let cx = start_x + dw * 2 + 3;
+        c.fill_rect(cx, dy + dh / 3 - 1, 2, 2, colon_col);
+        c.fill_rect(cx, dy + (dh * 2) / 3, 2, 2, colon_col);
+        c.draw_7seg_digit(cx + colon_w + 1, dy, dw, dh, d2, lcd_on);
+        c.draw_7seg_digit(cx + colon_w + dw + 2, dy, dw, dh, d3, lcd_on);
+
+        // Lower calendar card
+        let cal_y = lcd_y + lcd_h + pad;
+        let cal_h = (hi - cal_y - pad).max(12);
+        let cal_bg = bg.lighten(12);
+        c.fill_rect(pad, cal_y, lcd_w, cal_h, cal_bg);
+        c.draw_bevel_inset(pad, cal_y, lcd_w, cal_h, bg.lighten(45), bg.darken(40));
+
+        let day_name = DAYS[self.time.wday as usize % 7];
+        let mon_name = MONTHS[self.time.mon as usize % 12];
+        let day_num = format!("{}", self.time.mday);
+
+        let top_h = (cal_h * 30 / 100).max(7) as f32;
+        let mid_h = (cal_h * 42 / 100).max(9) as f32;
+        let bot_h = (cal_h as f32 - top_h - mid_h).max(6.0);
+        let small_px = (self.style.font_size * 0.72).clamp(6.0, 14.0);
+        let big_px = (mid_h * 0.92).clamp(8.0, 26.0);
+        let accent = DockappRgba::rgb(0xbf, 0x61, 0x6a);
+
+        self.host.draw_text_str(
+            buf,
+            w,
+            h,
+            day_name,
+            pad as f32,
+            cal_y as f32,
+            lcd_w as f32,
+            top_h,
+            small_px,
+            accent,
+            DOCKAPP_JUSTIFY_CENTER,
+        );
+        self.host.draw_text_str(
+            buf,
+            w,
+            h,
+            &day_num,
+            pad as f32,
+            cal_y as f32 + top_h,
+            lcd_w as f32,
+            mid_h,
+            big_px,
+            fg,
+            DOCKAPP_JUSTIFY_CENTER,
+        );
+        self.host.draw_text_str(
+            buf,
+            w,
+            h,
+            mon_name,
+            pad as f32,
+            cal_y as f32 + top_h + mid_h,
+            lcd_w as f32,
+            bot_h,
+            small_px,
+            fg,
+            DOCKAPP_JUSTIFY_CENTER,
+        );
+    }
+}
+
+extern "C" fn create(
+    host: HostApi,
+    style: DockappStyle,
+    params_ptr: *const DockappParam,
+    params_len: usize,
+) -> *mut c_void {
+    let params = if params_ptr.is_null() || params_len == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(params_ptr, params_len) }
+    };
+    let use_12h = unsafe { find_param(params, "format") }
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("12h") || v.trim() == "12");
+    let mut inst = Box::new(GfClock {
+        host,
+        style,
+        use_12h,
+        time: read_local_time(),
+        in_flight: false,
+    });
+    inst.submit_poll();
+    Box::into_raw(inst).cast()
+}
+
+extern "C" fn destroy(instance: *mut c_void) {
+    if !instance.is_null() {
+        unsafe {
+            drop(Box::from_raw(instance as *mut GfClock));
+        }
+    }
+}
+
+extern "C" fn update_style(instance: *mut c_void, style: DockappStyle) {
+    if !instance.is_null() {
+        unsafe {
+            (*(instance as *mut GfClock)).style = style;
+        }
+    }
+}
+
+extern "C" fn tick(instance: *mut c_void, _now_ms: u64) -> bool {
+    if instance.is_null() {
+        return false;
+    }
+    let inst = unsafe { &mut *(instance as *mut GfClock) };
+    inst.submit_poll();
+    false
+}
+
+extern "C" fn on_task_result(
+    instance: *mut c_void,
+    task_id: u64,
+    data_ptr: *const u8,
+    data_len: usize,
+) -> bool {
+    if instance.is_null() || task_id != 1 {
+        return false;
+    }
+    let inst = unsafe { &mut *(instance as *mut GfClock) };
+    inst.in_flight = false;
+    if data_ptr.is_null() || data_len < 6 {
+        return false;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(data_ptr, data_len) };
+    let next = TimeSnap {
+        hour: bytes[0].min(23),
+        min: bytes[1].min(59),
+        sec: bytes[2].min(59),
+        wday: bytes[3].min(6),
+        mday: bytes[4].clamp(1, 31),
+        mon: bytes[5].min(11),
+    };
+    if next != inst.time {
+        inst.time = next;
+        true
+    } else {
+        false
+    }
+}
+
+extern "C" fn on_pointer(instance: *mut c_void, event: DockappPointerEvent) -> bool {
+    if instance.is_null() {
+        return false;
+    }
+    if event.kind == DOCKAPP_POINTER_CLICK && event.button == DOCKAPP_BUTTON_LEFT {
+        let inst = unsafe { &mut *(instance as *mut GfClock) };
+        inst.use_12h = !inst.use_12h;
+        return true;
+    }
+    false
+}
+
+extern "C" fn render(instance: *mut c_void, out_rgba: *mut u8, width: u32, height: u32) {
+    if instance.is_null() || out_rgba.is_null() || width == 0 || height == 0 {
+        return;
+    }
+    let len = (width as usize).saturating_mul(height as usize).saturating_mul(4);
+    let buf = unsafe { std::slice::from_raw_parts_mut(out_rgba, len) };
+    let inst = unsafe { &*(instance as *const GfClock) };
+    inst.render_into(buf, width, height);
+}
+
+static DESCRIPTOR: DockappDescriptor = DockappDescriptor {
+    abi_version: GEFACH_DOCKAPP_ABI_VERSION,
+    name_ptr: MOD_NAME.as_ptr(),
+    name_len: MOD_NAME.len(),
+    version_ptr: MOD_VERSION.as_ptr(),
+    version_len: MOD_VERSION.len(),
+    tick_interval_ms: 500,
+    create,
+    destroy,
+    update_style,
+    tick,
+    on_task_result,
+    on_pointer,
+    render,
+};
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gefach_dockapp_descriptor() -> *const DockappDescriptor {
+    &DESCRIPTOR
+}

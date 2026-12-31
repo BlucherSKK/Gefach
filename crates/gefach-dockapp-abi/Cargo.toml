@@ -1,0 +1,12 @@
+[package]
+name = "gefach-dockapp-abi"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+authors = ["BlucherSKK <rus.bondarenko2007@gmail.com>"]
+license = "GPL-3.0-only"
+description = "C ABI and tiny zero-dependency canvas helpers for Gefach dockapp modules"
+
+[lib]
+name = "gefach_dockapp_abi"
+path = "src/lib.rs"

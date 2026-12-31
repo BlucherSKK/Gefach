@@ -355,15 +355,32 @@ pub fn detect_snap_edge(
     None
 }
 
-/// Apply screen-edge magnetic resistance when moving a window outer rect.
-pub fn apply_screen_edge_resistance(
+/// Per-edge magnetic screen resistance strengths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct EdgeResistance {
+    pub left: i32,
+    pub right: i32,
+    pub top: i32,
+    pub bottom: i32,
+}
+
+impl EdgeResistance {
+    pub const fn uniform(strength: i32) -> Self {
+        Self {
+            left: strength,
+            right: strength,
+            top: strength,
+            bottom: strength,
+        }
+    }
+}
+
+/// Apply per-edge screen-edge magnetic resistance when moving a window outer rect.
+pub fn apply_screen_edge_resistance_per_edge(
     proposed_outer: Rectangle<i32, Logical>,
     usable: Rectangle<i32, Logical>,
-    strength: i32,
+    strength: EdgeResistance,
 ) -> Point<i32, Logical> {
-    if strength <= 0 {
-        return proposed_outer.loc;
-    }
     let mut x = proposed_outer.loc.x;
     let mut y = proposed_outer.loc.y;
     let right = x + proposed_outer.size.w;
@@ -373,19 +390,28 @@ pub fn apply_screen_edge_resistance(
     let u_right = u_left + usable.size.w;
     let u_bottom = u_top + usable.size.h;
 
-    if (x - u_left).abs() <= strength {
+    if strength.left > 0 && (x - u_left).abs() <= strength.left {
         x = u_left;
-    } else if (right - u_right).abs() <= strength {
+    } else if strength.right > 0 && (right - u_right).abs() <= strength.right {
         x = u_right - proposed_outer.size.w;
     }
 
-    if (y - u_top).abs() <= strength {
+    if strength.top > 0 && (y - u_top).abs() <= strength.top {
         y = u_top;
-    } else if (bottom - u_bottom).abs() <= strength {
+    } else if strength.bottom > 0 && (bottom - u_bottom).abs() <= strength.bottom {
         y = u_bottom - proposed_outer.size.h;
     }
 
     Point::from((x, y))
+}
+
+/// Apply screen-edge magnetic resistance when moving a window outer rect.
+pub fn apply_screen_edge_resistance(
+    proposed_outer: Rectangle<i32, Logical>,
+    usable: Rectangle<i32, Logical>,
+    strength: i32,
+) -> Point<i32, Logical> {
+    apply_screen_edge_resistance_per_edge(proposed_outer, usable, EdgeResistance::uniform(strength))
 }
 
 #[cfg(test)]

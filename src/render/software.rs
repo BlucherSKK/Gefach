@@ -192,6 +192,25 @@ impl SoftwareRenderer {
                                 None,
                             );
                         }
+                        for (buf, pos, _) in &snap.ssd_border_pixels {
+                            let swizzle_rb =
+                                matches!(buf.format, Fourcc::ABGR8888 | Fourcc::XBGR8888);
+                            let force_opaque =
+                                matches!(buf.format, Fourcc::XRGB8888 | Fourcc::XBGR8888);
+                            let pixels = buf.bytes.lock();
+                            scratch.blit_bgra(
+                                &pixels,
+                                buf.width,
+                                buf.height,
+                                buf.width * 4,
+                                pos.x,
+                                pos.y,
+                                swizzle_rb,
+                                force_opaque,
+                                1.0,
+                                None,
+                            );
+                        }
                         for &(rect, color) in &snap.ssd_borders {
                             scratch.blend_solid(
                                 rect.loc.x,

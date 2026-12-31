@@ -190,6 +190,19 @@ install -Dm644 "${CFG_RC}" "${PREFIX}/share/doc/gefach/examples/rc.xml"
 install -Dm644 "${CFG_MENU}" "${PREFIX}/share/doc/gefach/examples/menu.xml"
 install -Dm644 "${CFG_THEME}" "${PREFIX}/share/doc/gefach/examples/themerc"
 
+# Install optional dockapp cdylib modules when present in the archive or target dir.
+for dock_name in gfclock gfsystemtray gfinfo gfeyes gfscreensaver gfmix; do
+  if DOCK_SO="$(pick_first \
+    "${SCRIPT_DIR}/lib/gefach/dockapps/gefach-dockapp-${dock_name}.so" \
+    "${SCRIPT_DIR}/target/release/libgefach_dockapp_${dock_name}.so" \
+    "${SCRIPT_DIR}/target/x86_64-unknown-linux-gnu/release/libgefach_dockapp_${dock_name}.so" \
+    "${SCRIPT_DIR}/target/x86_64-unknown-linux-musl/release/libgefach_dockapp_${dock_name}.so" \
+    "${SCRIPT_DIR}/target/aarch64-unknown-linux-gnu/release/libgefach_dockapp_${dock_name}.so" \
+    "${SCRIPT_DIR}/target/aarch64-unknown-linux-musl/release/libgefach_dockapp_${dock_name}.so" 2>/dev/null)"; then
+    install -Dm644 "${DOCK_SO}" "${PREFIX}/lib/gefach/dockapps/gefach-dockapp-${dock_name}.so"
+  fi
+done
+
 # Ensure Display Managers (sddm, gdm, greetd, ly) discover Gefach automatically on system installs.
 if [[ "${USER_ONLY}" -eq 0 && -z "${EXPLICIT_PREFIX}" && "${EUID}" -eq 0 ]]; then
   if [[ "${PREFIX}/share/wayland-sessions/gefach.desktop" != "/usr/share/wayland-sessions/gefach.desktop" ]]; then
