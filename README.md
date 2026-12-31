@@ -365,6 +365,25 @@ Top-level block enabling burn-my-window open/close animations. Also accepts `<bu
 </burnMyWindow>
 ```
 
+<table>
+  <tr>
+    <td align="center" width="50%"><img src="docs/animations/fire.gif" alt="fire" width="100%" /><br /><code>fire</code></td>
+    <td align="center" width="50%"><img src="docs/animations/doom-fire.gif" alt="doom-fire" width="100%" /><br /><code>doom-fire</code></td>
+  </tr>
+  <tr>
+    <td align="center" width="50%"><img src="docs/animations/rgbwarp.gif" alt="rgbwarp" width="100%" /><br /><code>rgbwarp</code></td>
+    <td align="center" width="50%"><img src="docs/animations/incinerate.gif" alt="incinerate" width="100%" /><br /><code>incinerate</code></td>
+  </tr>
+  <tr>
+    <td align="center" width="50%"><img src="docs/animations/glide.gif" alt="glide" width="100%" /><br /><code>glide</code></td>
+    <td align="center" width="50%"><img src="docs/animations/broken-glass.gif" alt="broken-glass" width="100%" /><br /><code>broken-glass</code></td>
+  </tr>
+  <tr>
+    <td align="center" width="50%"><img src="docs/animations/apparition.gif" alt="apparition" width="100%" /><br /><code>apparition</code></td>
+    <td align="center" width="50%"><img src="docs/animations/aperture-panels.gif" alt="aperture-panels" width="100%" /><br /><code>aperture-panels</code></td>
+  </tr>
+</table>
+
 ## Theme
 
 Gefach reads `openbox-3/themerc` (or `gefach/themerc`) for `<theme><name>`. The name `default` loads no theme file and no `themerc-override`. Every value stays at the built-in default, and `<overwrite>` is what changes them. Each line is `name: value`. A Gefach name sets that object directly. An Openbox-only name fills the Gefach objects in the table below, and only when that Gefach name is not already set. The first Openbox key that fills a name wins. A later line that uses the Gefach name replaces it.
