@@ -1,17 +1,16 @@
-# Gefach 1.0.13
+# Gefach 1.0.14
 
-1.0.13 fixes a severe VRAM/GTT leak, frame freezes, and scanout flicker when capturing the screen via `zwlr_export_dmabuf_v1` (such as OBS with `wlrobs-dmabuf`) by switching DRM/GBM capture to zero-copy `gbm::BufferObject` export and destroying fallback dumb buffers. An `rc.xml` from 1.0.0 through 1.0.12 still loads. A compositor that is already running does not pick this up until it is replaced.
+1.0.14 expands `<burnMyWindow>` with 7 new Burn-My-Windows open/close animations (`rgbwarp`, `incinerate`, `matrix`, `glide`, `broken-glass`, `apparition`, and `aperture-panels`) in both the GLES2 and CPU software renderers, alongside `fire` and `doom-fire`. An `rc.xml` from 1.0.0 through 1.0.13 still loads. A compositor that is already running does not pick this up until it is replaced.
 
-## Screen capture and DRM page-flips
+## Burn-my-window animations
 
-- Fixed a VRAM/GTT leak in `zwlr_export_dmabuf_v1` (`send_dmabuf`) where every captured frame allocated a DRM dumb buffer without calling `destroy_dumb_buffer`, exhausting GPU memory under continuous capture (e.g., OBS `wlrobs-dmabuf`). Fallback dumb buffers are now always destroyed via an RAII guard immediately after PRIME fd export.
-- Switched `zwlr_export_dmabuf_v1` on the DRM/GBM backend (`finish_exports_from_gbm`) to zero-copy export of the committed scanout `gbm::BufferObject` (preserving DRM format modifiers, multi-plane layouts, `lseek` DMA-BUF sizes, and `Flags::Transient`), removing the per-frame synchronous `glReadPixels` stall and CPU copy.
-- Changed `zwlr_export_dmabuf_manager_v1.capture_output` to mark only the targeted output dirty (`mark_output_named_dirty`) instead of redrawing every monitor, and added `Dispatch::destroyed` cleanup for abruptly disconnected capture clients.
-- Drained already-ready DRM page-flip events non-blockingly (`drain_drm_events`) before checking `page_flip_deadline` so a slow frame on one monitor cannot prematurely release a live scanout front buffer on another, and marked outputs dirty to retry after a failed `page_flip`.
+- Added 7 new `<burnMyWindow><theme>` effects (`rgbwarp` with aliases `rgb-warp`/`rgb_warp`, `incinerate`, `matrix`, `glide`, `broken-glass` with aliases `broken_glass`/`brokenglass`, `apparition`, and `aperture-panels` with aliases `aperture_panels`/`aperturepanels`) implemented as GLSL ES 1.00 fragment shaders in `GlesRenderer` (`BurnPrograms`) with matching pure-Rust CPU fallbacks (`eval_burn_pixel`) in `SoftwareRenderer`.
+- Split `src/render/burn.rs` into `src/render/burn/{mod,shaders,cpu}.rs`, added per-theme `BurnPadding` expansion for effects that extend past window bounds, and passed cursor-relative `origin` (`normalized_origin`) into open/close animations so `incinerate` and `broken-glass` originate from the pointer when inside the window.
+- Added unit tests for all 9 themes/aliases/padding/CPU pixel evaluation, `rc.xml` parsing tests, and a Mesa surfaceless GLES2 test verifying compilation, endpoints, distinct mid-frames, FBO restoration, and texture cache cleanup across all 9 themes.
 
-## Snap preview curve
+## Documentation
 
-- Simplified `CubicBezier::eval` in `src/view/snap.rs` to a 32-step bisection solver (removing the redundant derivative/Newton path) and expanded unit test coverage for non-finite curve parameters and live `SnapPreview::frame_at` transitions.
+- Added an animated demo (`demo.webp`) and documented all 9 `<burnMyWindow>` themes and aliases in `docs/rc.xml`, `README.md`, `README.ru.md`, and `README.de.md`.
 
 ## Install
 

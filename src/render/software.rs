@@ -160,6 +160,7 @@ impl SoftwareRenderer {
                     direction,
                     progress,
                     seed,
+                    origin,
                     window_rect,
                     effect_rect,
                     live_items,
@@ -252,34 +253,18 @@ impl SoftwareRenderer {
                         let d_row = py as usize * dst_stride;
                         for px in x0..x1 {
                             let u = ((px - window_rect.loc.x) as f32 + 0.5) / ww;
-                            let out = match theme {
-                                crate::render::burn::BurnMyWindowTheme::Fire => {
-                                    crate::render::burn::eval_fire_pixel(
-                                        &scratch.pixels,
-                                        scratch.width,
-                                        scratch.height,
-                                        u,
-                                        v,
-                                        *progress,
-                                        opening,
-                                        false,
-                                        *seed,
-                                    )
-                                }
-                                crate::render::burn::BurnMyWindowTheme::DoomFire => {
-                                    crate::render::burn::eval_fire_pixel(
-                                        &scratch.pixels,
-                                        scratch.width,
-                                        scratch.height,
-                                        u,
-                                        v,
-                                        *progress,
-                                        opening,
-                                        true,
-                                        *seed,
-                                    )
-                                }
-                            };
+                            let out = crate::render::burn::eval_burn_pixel(
+                                *theme,
+                                &scratch.pixels,
+                                scratch.width,
+                                scratch.height,
+                                u,
+                                v,
+                                *progress,
+                                opening,
+                                *seed,
+                                *origin,
+                            );
                             let sa = out[3] as u32;
                             if sa == 0 {
                                 continue;

@@ -30,7 +30,9 @@ use wayland_server::protocol::wl_surface::WlSurface;
 
 use crate::render::RenderItem;
 use crate::render::burn::{
-    BurnAnimation, BurnDirection, BurnMyWindowTheme, BurnSource, BurnWindowSnapshot, FIRE_FRAG_SRC,
+    APERTURE_PANELS_FRAG_SRC, APPARITION_FRAG_SRC, BROKEN_GLASS_FRAG_SRC, BurnAnimation,
+    BurnDirection, BurnMyWindowTheme, BurnSource, BurnWindowSnapshot, FIRE_FRAG_SRC,
+    GLIDE_FRAG_SRC, INCINERATE_FRAG_SRC, MATRIX_FRAG_SRC, RGBWARP_FRAG_SRC,
 };
 use crate::render::egl::{EGLImageKHR, EglDevice, create_glow_context};
 use crate::types::{Color32F, Fourcc, Logical, PixelBuffer, Rectangle, Transform};
@@ -133,11 +135,99 @@ struct CachedBurnTex {
     baked_static: bool,
 }
 
+struct BurnProgram {
+    program: glow::Program,
+    u_proj: glow::UniformLocation,
+    u_tex: glow::UniformLocation,
+    u_progress: glow::UniformLocation,
+    u_opening: Option<glow::UniformLocation>,
+    u_seed: Option<glow::UniformLocation>,
+    u_win_size: Option<glow::UniformLocation>,
+    u_origin: Option<glow::UniformLocation>,
+    u_pixelated: Option<glow::UniformLocation>,
+}
+
+struct BurnPrograms {
+    fire: BurnProgram,
+    rgbwarp: BurnProgram,
+    incinerate: BurnProgram,
+    matrix: BurnProgram,
+    glide: BurnProgram,
+    broken_glass: BurnProgram,
+    apparition: BurnProgram,
+    aperture_panels: BurnProgram,
+}
+
+impl BurnPrograms {
+    unsafe fn compile(gl: &glow::Context) -> Result<Self> {
+        unsafe {
+            Ok(Self {
+                fire: compile_burn_program(gl, "fire", FIRE_FRAG_SRC)?,
+                rgbwarp: compile_burn_program(gl, "rgbwarp", RGBWARP_FRAG_SRC)?,
+                incinerate: compile_burn_program(gl, "incinerate", INCINERATE_FRAG_SRC)?,
+                matrix: compile_burn_program(gl, "matrix", MATRIX_FRAG_SRC)?,
+                glide: compile_burn_program(gl, "glide", GLIDE_FRAG_SRC)?,
+                broken_glass: compile_burn_program(gl, "broken-glass", BROKEN_GLASS_FRAG_SRC)?,
+                apparition: compile_burn_program(gl, "apparition", APPARITION_FRAG_SRC)?,
+                aperture_panels: compile_burn_program(
+                    gl,
+                    "aperture-panels",
+                    APERTURE_PANELS_FRAG_SRC,
+                )?,
+            })
+        }
+    }
+
+    fn for_theme(&self, theme: BurnMyWindowTheme) -> &BurnProgram {
+        match theme {
+            BurnMyWindowTheme::Fire | BurnMyWindowTheme::DoomFire => &self.fire,
+            BurnMyWindowTheme::RgbWarp => &self.rgbwarp,
+            BurnMyWindowTheme::Incinerate => &self.incinerate,
+            BurnMyWindowTheme::Matrix => &self.matrix,
+            BurnMyWindowTheme::Glide => &self.glide,
+            BurnMyWindowTheme::BrokenGlass => &self.broken_glass,
+            BurnMyWindowTheme::Apparition => &self.apparition,
+            BurnMyWindowTheme::AperturePanels => &self.aperture_panels,
+        }
+    }
+}
+
+unsafe fn compile_burn_program(
+    gl: &glow::Context,
+    name: &str,
+    frag_src: &str,
+) -> Result<BurnProgram> {
+    let program =
+        unsafe { compile_program(gl, QUAD_VERT_SRC, frag_src, &[(0, "a_pos"), (1, "a_uv")])? };
+    let u_proj = unsafe { gl.get_uniform_location(program, "u_proj") }
+        .ok_or_else(|| anyhow!("missing {name} u_proj"))?;
+    let u_tex = unsafe { gl.get_uniform_location(program, "u_tex") }
+        .ok_or_else(|| anyhow!("missing {name} u_tex"))?;
+    let u_progress = unsafe { gl.get_uniform_location(program, "u_progress") }
+        .ok_or_else(|| anyhow!("missing {name} u_progress"))?;
+    let u_opening = unsafe { gl.get_uniform_location(program, "u_opening") };
+    let u_seed = unsafe { gl.get_uniform_location(program, "u_seed") };
+    let u_win_size = unsafe { gl.get_uniform_location(program, "u_win_size") };
+    let u_origin = unsafe { gl.get_uniform_location(program, "u_origin") };
+    let u_pixelated = unsafe { gl.get_uniform_location(program, "u_pixelated") };
+    Ok(BurnProgram {
+        program,
+        u_proj,
+        u_tex,
+        u_progress,
+        u_opening,
+        u_seed,
+        u_win_size,
+        u_origin,
+        u_pixelated,
+    })
+}
+
 pub struct GlesRenderer {
     gl: glow::Context,
     tex_program: glow::Program,
     solid_program: glow::Program,
-    fire_program: glow::Program,
+    burn_programs: BurnPrograms,
     vbo: glow::Buffer,
     vbo_capacity: usize,
     solid_batch: Vec<f32>,
@@ -157,13 +247,6 @@ pub struct GlesRenderer {
     u_tex_opaque: glow::UniformLocation,
     u_tex_alpha: glow::UniformLocation,
     u_solid_proj: glow::UniformLocation,
-    u_fire_proj: glow::UniformLocation,
-    u_fire_tex: glow::UniformLocation,
-    u_fire_progress: glow::UniformLocation,
-    u_fire_opening: glow::UniformLocation,
-    u_fire_seed: glow::UniformLocation,
-    u_fire_pixelated: glow::UniformLocation,
-    u_fire_win_size: glow::UniformLocation,
     /// Reused `glReadPixels` storage. Capture used to allocate two full-frame
     /// buffers on every screencopy. Both are dropped after a few frames with
     /// no capture session.
@@ -187,8 +270,7 @@ impl GlesRenderer {
                 SOLID_FRAG_SRC,
                 &[(0, "a_pos"), (1, "a_color")],
             )?;
-            let fire_program =
-                compile_program(&gl, QUAD_VERT_SRC, FIRE_FRAG_SRC, &[(0, "a_pos"), (1, "a_uv")])?;
+            let burn_programs = BurnPrograms::compile(&gl)?;
             let max_tex_size = gl.get_parameter_i32(glow::MAX_TEXTURE_SIZE).clamp(1024, 8192);
             let vbo = gl.create_buffer().map_err(|e| anyhow!("create_buffer: {e}"))?;
             gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
@@ -219,33 +301,11 @@ impl GlesRenderer {
                 .get_uniform_location(solid_program, "u_proj")
                 .ok_or_else(|| anyhow!("missing solid u_proj"))?;
 
-            let u_fire_proj = gl
-                .get_uniform_location(fire_program, "u_proj")
-                .ok_or_else(|| anyhow!("missing fire u_proj"))?;
-            let u_fire_tex = gl
-                .get_uniform_location(fire_program, "u_tex")
-                .ok_or_else(|| anyhow!("missing fire u_tex"))?;
-            let u_fire_progress = gl
-                .get_uniform_location(fire_program, "u_progress")
-                .ok_or_else(|| anyhow!("missing fire u_progress"))?;
-            let u_fire_opening = gl
-                .get_uniform_location(fire_program, "u_opening")
-                .ok_or_else(|| anyhow!("missing fire u_opening"))?;
-            let u_fire_seed = gl
-                .get_uniform_location(fire_program, "u_seed")
-                .ok_or_else(|| anyhow!("missing fire u_seed"))?;
-            let u_fire_pixelated = gl
-                .get_uniform_location(fire_program, "u_pixelated")
-                .ok_or_else(|| anyhow!("missing fire u_pixelated"))?;
-            let u_fire_win_size = gl
-                .get_uniform_location(fire_program, "u_win_size")
-                .ok_or_else(|| anyhow!("missing fire u_win_size"))?;
-
             Ok(Self {
                 gl,
                 tex_program,
                 solid_program,
-                fire_program,
+                burn_programs,
                 vbo,
                 vbo_capacity: INITIAL_VBO_BYTES as usize,
                 solid_batch: Vec::with_capacity(64 * 6 * 6),
@@ -265,13 +325,6 @@ impl GlesRenderer {
                 u_tex_opaque,
                 u_tex_alpha,
                 u_solid_proj,
-                u_fire_proj,
-                u_fire_tex,
-                u_fire_progress,
-                u_fire_opening,
-                u_fire_seed,
-                u_fire_pixelated,
-                u_fire_win_size,
                 readback_src: Vec::new(),
                 readback_dst: Vec::new(),
                 capture_idle: 0,
@@ -390,6 +443,7 @@ impl GlesRenderer {
                     direction,
                     progress,
                     seed,
+                    origin,
                     window_rect,
                     effect_rect,
                     live_items,
@@ -431,35 +485,27 @@ impl GlesRenderer {
                             as f32
                             / wh;
                         let uv = [(u0, v0), (u1, v0), (u1, v1), (u0, v1)];
-                        match theme {
-                            BurnMyWindowTheme::Fire | BurnMyWindowTheme::DoomFire => {
-                                let opening = if matches!(direction, BurnDirection::Open) {
-                                    1.0
-                                } else {
-                                    0.0
-                                };
-                                let pixelated = if matches!(theme, BurnMyWindowTheme::DoomFire) {
-                                    1.0
-                                } else {
-                                    0.0
-                                };
-                                self.draw_fire_quad(
-                                    &proj,
-                                    &mut active_program,
-                                    tex,
-                                    effect_rect.loc.x as f32,
-                                    effect_rect.loc.y as f32,
-                                    effect_rect.size.w as f32,
-                                    effect_rect.size.h as f32,
-                                    *progress,
-                                    opening,
-                                    *seed,
-                                    pixelated,
-                                    (ww, wh),
-                                    uv,
-                                );
-                            }
-                        }
+                        let opening = if matches!(direction, BurnDirection::Open) {
+                            1.0
+                        } else {
+                            0.0
+                        };
+                        self.draw_burn_quad(
+                            *theme,
+                            &proj,
+                            &mut active_program,
+                            tex,
+                            effect_rect.loc.x as f32,
+                            effect_rect.loc.y as f32,
+                            effect_rect.size.w as f32,
+                            effect_rect.size.h as f32,
+                            *progress,
+                            opening,
+                            *seed,
+                            (ww, wh),
+                            *origin,
+                            uv,
+                        );
                     }
                 }
                 other => self.render_basic_item(egl, &proj, &mut active_program, other),
@@ -878,8 +924,9 @@ impl GlesRenderer {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn draw_fire_quad(
+    fn draw_burn_quad(
         &self,
+        theme: BurnMyWindowTheme,
         proj: &[f32; 9],
         active_program: &mut Option<glow::Program>,
         tex: glow::Texture,
@@ -890,25 +937,42 @@ impl GlesRenderer {
         progress: f32,
         opening: f32,
         seed: f32,
-        pixelated: f32,
         win_size: (f32, f32),
+        origin: (f32, f32),
         uv: [(f32, f32); 4],
     ) {
+        let bp = self.burn_programs.for_theme(theme);
+        let pixelated = if matches!(theme, BurnMyWindowTheme::DoomFire) {
+            1.0
+        } else {
+            0.0
+        };
         let verts = quad_vertices(x, y, w, h, uv);
         unsafe {
-            if *active_program != Some(self.fire_program) {
-                self.gl.use_program(Some(self.fire_program));
+            if *active_program != Some(bp.program) {
+                self.gl.use_program(Some(bp.program));
                 self.gl.active_texture(glow::TEXTURE0);
-                self.gl.uniform_1_i32(Some(&self.u_fire_tex), 0);
-                self.gl.uniform_matrix_3_f32_slice(Some(&self.u_fire_proj), false, proj);
-                *active_program = Some(self.fire_program);
+                self.gl.uniform_1_i32(Some(&bp.u_tex), 0);
+                self.gl.uniform_matrix_3_f32_slice(Some(&bp.u_proj), false, proj);
+                *active_program = Some(bp.program);
             }
             self.gl.bind_texture(glow::TEXTURE_2D, Some(tex));
-            self.gl.uniform_1_f32(Some(&self.u_fire_progress), progress);
-            self.gl.uniform_1_f32(Some(&self.u_fire_opening), opening);
-            self.gl.uniform_1_f32(Some(&self.u_fire_seed), seed);
-            self.gl.uniform_1_f32(Some(&self.u_fire_pixelated), pixelated);
-            self.gl.uniform_2_f32(Some(&self.u_fire_win_size), win_size.0, win_size.1);
+            self.gl.uniform_1_f32(Some(&bp.u_progress), progress);
+            if let Some(ref loc) = bp.u_opening {
+                self.gl.uniform_1_f32(Some(loc), opening);
+            }
+            if let Some(ref loc) = bp.u_seed {
+                self.gl.uniform_1_f32(Some(loc), seed);
+            }
+            if let Some(ref loc) = bp.u_win_size {
+                self.gl.uniform_2_f32(Some(loc), win_size.0, win_size.1);
+            }
+            if let Some(ref loc) = bp.u_origin {
+                self.gl.uniform_2_f32(Some(loc), origin.0, origin.1);
+            }
+            if let Some(ref loc) = bp.u_pixelated {
+                self.gl.uniform_1_f32(Some(loc), pixelated);
+            }
             self.upload_and_draw_tex_quad(&verts);
         }
     }

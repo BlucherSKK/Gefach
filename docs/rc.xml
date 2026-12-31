@@ -14,7 +14,7 @@
   <burnMyWindow>
     <enable-on-open>no</enable-on-open>
     <enable-on-close>no</enable-on-close>
-    <!-- fire | doom-fire -->
+    <!-- fire | doom-fire | rgbwarp | incinerate | matrix | glide | broken-glass | apparition | aperture-panels -->
     <theme>fire</theme>
     <duration>600</duration>
   </burnMyWindow>

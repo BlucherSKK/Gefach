@@ -1021,6 +1021,7 @@ fn fire_and_doom_fire_gles_shader_burn_and_reveal() {
             direction: dir,
             progress: prog,
             seed,
+            origin: close_anim.origin,
             window_rect: win_rect,
             effect_rect: eff_rect,
             live_items: Vec::new(),
@@ -1124,6 +1125,159 @@ fn fire_and_doom_fire_gles_shader_burn_and_reveal() {
     assert_ne!(mid_close_frames[0], mid_close_frames[1], "fire and doom-fire frames must differ");
 
     // Dropping the BurnAnimation releases the cached burn texture on the next prune.
+    assert_eq!(gl.renderer.cached_burn_count(), 1);
+    drop(owner);
+    drop(close_anim);
+    gl.render(Transform::Normal, clear, &[]);
+    assert_eq!(gl.renderer.cached_burn_count(), 0);
+}
+
+#[test]
+fn all_burn_my_window_themes_gles_render_and_differ() {
+    use gefach::render::burn::{BurnAnimation, BurnDirection, BurnMyWindowTheme, BurnPadding};
+    use gefach::types::Rectangle;
+    use std::time::Instant;
+
+    let _gl_guard = gl_lock();
+    let (mut display, mut state, _tmp) = fresh("gles-all-burn-themes");
+    state.rc.burn_my_window_enable_on_open = true;
+    state.rc.burn_my_window_enable_on_close = true;
+    state.rc.burn_my_window_duration_ms = 600;
+    add_output(&display, &mut state, "OUT", 200, 200, 0);
+    let mut link = connect(&mut display, &mut state);
+    let qh = link.eq.handle();
+    let win_s = link.app.compositor.as_ref().unwrap().create_surface(&qh, ());
+
+    let mut px = Vec::with_capacity(80 * 80 * 4);
+    for y in 0..80 {
+        for _ in 0..80 {
+            if y < 40 {
+                px.extend_from_slice(&xrgb(0, 0, 255));
+            } else {
+                px.extend_from_slice(&xrgb(0, 255, 0));
+            }
+        }
+    }
+    commit_shm(&mut link, &win_s, &px, 80, 80, wl_shm::Format::Xrgb8888);
+    pump(&mut display, &mut state, &mut link);
+    let srv_win = server_surface(&display, &link, &win_s);
+
+    let tl = gefach::wayland::xdg_shell::ToplevelHandle::default();
+    {
+        let mut inner = tl.inner.lock().unwrap();
+        inner.wl_surface = Some(srv_win.clone());
+        inner.geometry = Some(Rectangle::from_size(Size::new(80, 80)));
+    }
+    let vid = state.register_new_view(tl, false);
+    let idx = state.view_index_by_id(vid).unwrap();
+    state.views[idx].location = Point::new(60, 50);
+    state.views[idx].placed = true;
+    state.views[idx].burn_opened = true;
+    state.views[idx].ssd_enabled = false;
+    state.burn_animations.clear();
+
+    let mut gl = Gl::new(200, 200);
+    let clear = Color32F::new(0.0, 0.0, 0.0, 1.0);
+    gl.render(
+        Transform::Normal,
+        clear,
+        &[RenderItem::Surface {
+            surface: srv_win.clone(),
+            pos: Point::new(60, 50),
+            size: Size::new(80, 80),
+            clip: None,
+        }],
+    );
+
+    let snap = state.capture_view_burn_snapshot(idx).expect("snapshot");
+    let close_anim = BurnAnimation::close(BurnMyWindowTheme::Fire, 600, snap, Instant::now())
+        .with_origin((0.85, 0.15));
+    let win_rect = close_anim.rect;
+    let owner = close_anim.owner_token();
+    let burn_id = close_anim.id;
+    let seed = close_anim.seed;
+    let origin = close_anim.origin;
+    let snap_arc = match close_anim.source {
+        gefach::render::burn::BurnSource::ClosedSnapshot(ref s) => s.clone(),
+        _ => unreachable!(),
+    };
+
+    win_s.destroy();
+    pump(&mut display, &mut state, &mut link);
+
+    gl.bind();
+    gl.renderer.bake_pending_burns(&gl.egl, std::slice::from_ref(&close_anim));
+    let bound_after_bake = unsafe { gl.gl.get_parameter_i32(glow::FRAMEBUFFER_BINDING) };
+    assert_eq!(bound_after_bake, gl.fbo.0.get() as i32, "bake must restore bound FBO");
+
+    let mut mid_close_frames: Vec<(BurnMyWindowTheme, Vec<u8>)> = Vec::new();
+    for theme in BurnMyWindowTheme::ALL {
+        let eff_rect = BurnPadding::for_window(theme, win_rect.size).expand(win_rect);
+        let make_item = |dir: BurnDirection, prog: f32| RenderItem::BurnWindow {
+            burn_id,
+            owner: owner.clone(),
+            theme,
+            direction: dir,
+            progress: prog,
+            seed,
+            origin,
+            window_rect: win_rect,
+            effect_rect: eff_rect,
+            live_items: Vec::new(),
+            snapshot: Some(snap_arc.clone()),
+        };
+
+        // Close endpoints
+        gl.render(Transform::Normal, clear, &[make_item(BurnDirection::Close, 0.0)]);
+        assert_eq!(
+            unsafe { gl.gl.get_parameter_i32(glow::FRAMEBUFFER_BINDING) },
+            gl.fbo.0.get() as i32,
+            "render must restore bound FBO ({theme:?})"
+        );
+        let (c0, w, _) = gl.pixels(Transform::Normal);
+        assert!(near(sample(&c0, w, 100, 65), [0, 0, 255]), "close 0.0 top blue ({theme:?})");
+        assert!(near(sample(&c0, w, 100, 115), [0, 255, 0]), "close 0.0 bottom green ({theme:?})");
+
+        gl.render(Transform::Normal, clear, &[make_item(BurnDirection::Close, 1.0)]);
+        let (c1, w, _) = gl.pixels(Transform::Normal);
+        assert!(near(sample(&c1, w, 100, 65), [0, 0, 0]), "close 1.0 top clear ({theme:?})");
+        assert!(near(sample(&c1, w, 100, 115), [0, 0, 0]), "close 1.0 bottom clear ({theme:?})");
+
+        // Open endpoints
+        gl.render(Transform::Normal, clear, &[make_item(BurnDirection::Open, 0.0)]);
+        let (o0, w, _) = gl.pixels(Transform::Normal);
+        assert!(near(sample(&o0, w, 100, 65), [0, 0, 0]), "open 0.0 top clear ({theme:?})");
+        assert!(near(sample(&o0, w, 100, 115), [0, 0, 0]), "open 0.0 bottom clear ({theme:?})");
+
+        gl.render(Transform::Normal, clear, &[make_item(BurnDirection::Open, 1.0)]);
+        let (o1, w, _) = gl.pixels(Transform::Normal);
+        assert!(near(sample(&o1, w, 100, 65), [0, 0, 255]), "open 1.0 top blue ({theme:?})");
+        assert!(near(sample(&o1, w, 100, 115), [0, 255, 0]), "open 1.0 bottom green ({theme:?})");
+
+        // Mid-close and mid-open frames must be visible and differ from both endpoints.
+        gl.render(Transform::Normal, clear, &[make_item(BurnDirection::Close, 0.48)]);
+        let (cm, _, _) = gl.pixels(Transform::Normal);
+        assert_ne!(cm, c0, "mid-close must differ from start ({theme:?})");
+        assert_ne!(cm, c1, "mid-close must differ from end ({theme:?})");
+
+        gl.render(Transform::Normal, clear, &[make_item(BurnDirection::Open, 0.48)]);
+        let (om, _, _) = gl.pixels(Transform::Normal);
+        assert_ne!(om, o0, "mid-open must differ from start ({theme:?})");
+        assert_ne!(om, o1, "mid-open must differ from end ({theme:?})");
+
+        mid_close_frames.push((theme, cm));
+    }
+
+    for i in 0..mid_close_frames.len() {
+        for j in (i + 1)..mid_close_frames.len() {
+            assert_ne!(
+                mid_close_frames[i].1, mid_close_frames[j].1,
+                "{:?} and {:?} mid-close frames must differ",
+                mid_close_frames[i].0, mid_close_frames[j].0
+            );
+        }
+    }
+
     assert_eq!(gl.renderer.cached_burn_count(), 1);
     drop(owner);
     drop(close_anim);

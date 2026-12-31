@@ -1979,5 +1979,34 @@ mod tests {
         assert!(!docs_rc.burn_my_window_enable_on_close);
         assert_eq!(docs_rc.burn_my_window_theme, BurnMyWindowTheme::Fire);
         assert_eq!(docs_rc.burn_my_window_duration_ms, DEFAULT_BURN_DURATION_MS);
+
+        for (raw, expected) in [
+            ("rgbwarp", BurnMyWindowTheme::RgbWarp),
+            ("rgb-warp", BurnMyWindowTheme::RgbWarp),
+            ("rgb_warp", BurnMyWindowTheme::RgbWarp),
+            ("incinerate", BurnMyWindowTheme::Incinerate),
+            ("matrix", BurnMyWindowTheme::Matrix),
+            ("glide", BurnMyWindowTheme::Glide),
+            ("broken-glass", BurnMyWindowTheme::BrokenGlass),
+            ("broken_glass", BurnMyWindowTheme::BrokenGlass),
+            ("brokenglass", BurnMyWindowTheme::BrokenGlass),
+            ("apparition", BurnMyWindowTheme::Apparition),
+            ("aperture-panels", BurnMyWindowTheme::AperturePanels),
+            ("aperture_panels", BurnMyWindowTheme::AperturePanels),
+            ("aperturepanels", BurnMyWindowTheme::AperturePanels),
+        ] {
+            let parsed =
+                merge(&format!(r#"<gefach_config><burnMyWindow theme="{raw}"/></gefach_config>"#));
+            assert_eq!(parsed.burn_my_window_theme, expected, "theme={raw}");
+        }
+
+        let unknown_preserves_new = merge(
+            r#"<gefach_config>
+                <burnMyWindow theme="aperture-panels">
+                    <theme>not-a-theme</theme>
+                </burnMyWindow>
+            </gefach_config>"#,
+        );
+        assert_eq!(unknown_preserves_new.burn_my_window_theme, BurnMyWindowTheme::AperturePanels);
     }
 }

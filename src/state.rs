@@ -1242,7 +1242,8 @@ impl GefachState {
             omnipresent,
             stacking,
             Instant::now(),
-        );
+        )
+        .with_origin(crate::render::burn::normalized_origin(capture_rect, self.cursor_pos));
         let dirty = anim.padded_rect();
         self.burn_animations.push(anim);
         self.mark_rect_dirty(dirty);
@@ -1385,12 +1386,15 @@ impl GefachState {
         }
         let snapshot = pending.or_else(|| self.capture_view_burn_snapshot(idx));
         if let Some(snapshot) = snapshot {
+            let origin =
+                crate::render::burn::normalized_origin(snapshot.outer_rect, self.cursor_pos);
             let anim = BurnAnimation::close(
                 self.rc.burn_my_window_theme,
                 self.rc.burn_my_window_duration_ms,
                 snapshot,
                 Instant::now(),
-            );
+            )
+            .with_origin(origin);
             let dirty = anim.padded_rect();
             self.burn_animations.push(anim);
             self.mark_rect_dirty(dirty);
