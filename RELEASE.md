@@ -1,37 +1,26 @@
-# Gefach 1.0.16
+# Gefach 1.0.17
 
-1.0.16 introduces textured and per-side colored window borders and a Window Maker-style dockapps runtime with 6 modular `gefach-dockapp-*` applets running on a shared `mpsc` worker pool.
+1.0.17 is a packaging fix on top of 1.0.16. The compositor and dockapp modules are unchanged. Arch builds no longer replace `gefach-bin` with the source package, and they compile with the active `rustc` instead of a stale rustup `stable` channel.
 
-## Textured & per-side window borders
+## AUR: gefach and gefach-bin stay substitutes
 
-- Replaced the canonical `window.active.border.color` / `window.inactive.border.color` theme keys with `window.active.border` and `window.inactive.border` (Openbox-3 `themerc` files continue to map legacy `.border.color` keys via aliases).
-- `<theme><overwrite>` now supports `<item name="window.active.border|window.inactive.border|dockapp.border" type="color|texture|sidecolor" color="hex|css-name" texture="unixpath|base64(png)" color-up="..." color-down="..." color-left="..." color-right="..." />`.
-- When `type="texture"`, the `color` attribute is ignored and PNG textures (from a Unix path or raw / `data:image/png;base64,` PNG) are tiled using 3 size regimes:
-  - Larger than `3 * border_width` in both dimensions: use the 4 texture corners and slice straight edges into sequential strips, wrapping to a copy of the texture when exhausted.
-  - Between `border_width` and `3 * border_width`: extract a centered `border_width × border_width` square and tile copies across the border.
-  - Smaller than `border_width`: crop to a centered square and tile it with deterministic per-tile scrambling.
-- `type="sidecolor"` paints each border edge independently with clean diagonal corner miters in both SSD and burn-my-window snapshots.
+- `gefach-dockapp-*` depends on `gefach`, with no version. An installed `gefach-bin` already provides that name, so `paru -S gefach-dockapp-gfclock` does not pull the source package `gefach` and does not ask to replace `gefach-bin`.
+- `gefach-bin` now provides `gefach=$pkgver` (for 1.0.17, `gefach=1.0.17`). A plain `provides=('gefach')` does not satisfy a versioned dependency, which is what sent paru after the source package.
+- The dockapp `.so` is still built from the Gefach tag tarball. It does not need the `gefach` source package at build time. At runtime the module still requires a compositor of the same version (`GEFACH_VERSION`).
 
-## Window Maker-style dockapps
+## AUR: use the rustc already on PATH
 
-- Added the zero-dependency `gefach-dockapp-abi` C ABI crate and a dynamic `dlopen` host runtime in Gefach sharing the compositor's process and a bounded `mpsc` worker pool.
-- Modules are named `gefach-dockapp-<name>` (packaged separately for AUR via `packaging/aur/generate_dockapp_aur.py` and also bundled in release tarballs/`.deb` archives) and must match Gefach's exact version.
-- Added dockapp style keys (`dockapp.border`, `dockapp.border.width`, `dockapp.bg.color`, `dockapp.font.color`, `dockapp.font.name`, `dockapp.font.size`) that inherit from the Openbox-3 theme by default and can be overridden independently.
-- Added the global `<dockapps>` block in `rc.xml` with `enabled`, `size` (square pixel size, default `64`), `position` (all 20 anchors: 4 side midpoints, 8 quarter / three-quarter points, and 8 start / end corners), optional `output`, `resistance` (adds `dock_size + resistance` to the dock edge and sums with `screenEdgeStrength`), and `gap`.
-- Dragging the dock (middle-drag or `Alt`/`Super` + left-drag) moves it across outputs and reuses the window `snap_overlay` preview; dropping shifts floating, tiled, and maximized windows to clear the dock's reserved edge. Runtime dock moves are not persisted across sessions.
-- Implemented 6 dockapp modules:
-  - `gfclock` (`wmclock`-inspired 7-segment LCD clock + calendar card; click toggles 24h/12h).
-  - `gfsystemtray` (`wmsystemtray`-inspired SNI system tray with 24-bit wrapping hex-offset gradient endpoints computed from `bg_color + offset`).
-  - `gfinfo` (`wmifinfo`-inspired network interface status LED, dual RX/TX history graph, and rate readout; click cycles interfaces).
-  - `gfeyes` (`wmeyes`-inspired cursor-tracking eyes with periodic blinking).
-  - `gfscreensaver` (`wmxss`-inspired live runtime-rendered animations: `gears`, `donut`, and `snow` via `style="..."`; left-click cycles styles, right-click pauses).
-  - `gfmix` (`wmix`-inspired rotary volume knob + vertical LED meter via `wpctl`/`pactl`/`amixer`; scroll changes volume, right-click or header click toggles mute).
+- PKGBUILDs for `gefach`, and for every `gefach-dockapp-*`, no longer export `RUSTUP_TOOLCHAIN=stable`.
+- On a rustup install the `stable` channel can lag the default toolchain. Here `stable` is rustc 1.92.0 and the default toolchain is rustc 1.95.0. Cargo then stops in `build()` because `rust-version` is 1.95.
+- The build uses whichever `rustc` is on `PATH`. That compiler must be 1.95 or newer. The Arch `rust` package and a rustup default of 1.95 both qualify. A pinned older channel does not.
 
 ## Install
 
 ### Arch Linux (AUR)
 
-Install the compositor with `gefach` or `gefach-bin` and add any desired dockapps (`gefach-dockapp-gfclock`, `gefach-dockapp-gfsystemtray`, `gefach-dockapp-gfinfo`, `gefach-dockapp-gfeyes`, `gefach-dockapp-gfscreensaver`, `gefach-dockapp-gfmix`).
+Keep `gefach-bin` if it is already installed, or install `gefach` if you build the compositor from source. Then add any dockapps (`gefach-dockapp-gfclock`, `gefach-dockapp-gfsystemtray`, `gefach-dockapp-gfinfo`, `gefach-dockapp-gfeyes`, `gefach-dockapp-gfscreensaver`, `gefach-dockapp-gfmix`). Do not install `gefach` and `gefach-bin` together.
+
+Published 1.0.16 PKGBUILDs still have the old dependency and the `stable` override. This release replaces them when the AUR publish step runs.
 
 ### Debian / Ubuntu / Armbian (`.deb`)
 

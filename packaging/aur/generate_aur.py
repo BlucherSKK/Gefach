@@ -56,8 +56,13 @@ OPTDEPENDS = [
 ]
 OPTIONS = ["!lto"]
 OPTIONS_BIN = ["!strip"]
-PROVIDES_BIN = ["gefach"]
 CONFLICTS_BIN = ["gefach"]
+
+
+def provides_bin(pkgver: str) -> list[str]:
+    # Unversioned `provides=('gefach')` does not satisfy `depends=('gefach=1.2.3')`.
+    # Paru then builds the source package `gefach`, which conflicts with gefach-bin.
+    return [f"gefach={pkgver}"]
 
 
 def format_bash_array(items):
@@ -86,13 +91,11 @@ sha256sums=('{sha256}')
 
 prepare() {{
   cd "Gefach-${{_tag#v}}"
-  export RUSTUP_TOOLCHAIN=stable
   cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
 }}
 
 build() {{
   cd "Gefach-${{_tag#v}}"
-  export RUSTUP_TOOLCHAIN=stable
   export CARGO_TARGET_DIR=target
   export GEFACH_VERSION="${{pkgver}}"
   cargo build --frozen --release --bins
@@ -100,7 +103,6 @@ build() {{
 
 check() {{
   cd "Gefach-${{_tag#v}}"
-  export RUSTUP_TOOLCHAIN=stable
   export CARGO_TARGET_DIR=target
   cargo test --frozen
 }}
@@ -150,7 +152,7 @@ license=('{LICENSE}')
 depends={format_bash_array(DEPENDS)}
 optdepends=(
 """ + "".join(f"  '{opt}'\n" for opt in OPTDEPENDS) + f""")
-provides={format_bash_array(PROVIDES_BIN)}
+provides={format_bash_array(provides_bin(pkgver))}
 conflicts={format_bash_array(CONFLICTS_BIN)}
 options={format_bash_array(OPTIONS_BIN)}
 backup={format_bash_array(BACKUP)}
@@ -215,7 +217,7 @@ def render_srcinfo(
     for opt in OPTDEPENDS:
         lines.append(f"\toptdepends = {opt}")
     if is_bin:
-        for p in PROVIDES_BIN:
+        for p in provides_bin(pkgver):
             lines.append(f"\tprovides = {p}")
         for c in CONFLICTS_BIN:
             lines.append(f"\tconflicts = {c}")
