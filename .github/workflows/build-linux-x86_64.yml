@@ -116,6 +116,49 @@ jobs:
             echo "NOTE: '${VERSION}' is not strict SemVer; keeping Cargo.toml version and overriding binary version via GEFACH_VERSION=${VERSION}."
           fi
 
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IS_PRERELEASE: ${{ inputs.prerelease }}
+          OVERWRITE_RELEASE_MESSAGE: ${{ inputs.overwrite_release_message }}
+          NOTES_URL: ${{ inputs.url }}
+        run: |
+          set -euo pipefail
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "Release ${TAG} already exists."
+            exit 0
+          fi
+          EXTRA_ARGS=()
+          if [[ "${IS_PRERELEASE}" == "true" ]]; then
+            EXTRA_ARGS+=(--prerelease)
+          fi
+          NOTES_ARGS=(--generate-notes)
+          if [[ "${OVERWRITE_RELEASE_MESSAGE}" == "true" ]]; then
+            if [[ -z "${NOTES_URL}" ]]; then
+              echo "ERROR: Overwrite release message is checked, but url is empty" >&2
+              exit 1
+            fi
+            case "${NOTES_URL}" in
+              https://github.com/*/blob/*)
+                NOTES_URL="https://raw.githubusercontent.com/${NOTES_URL#https://github.com/}"
+                NOTES_URL="${NOTES_URL/\/blob\//\/}"
+                ;;
+              https://*|http://*) ;;
+              *)
+                echo "ERROR: url must be an http(s) address of a Markdown file, got '${NOTES_URL}'" >&2
+                exit 1
+                ;;
+            esac
+            echo "Release notes: ${NOTES_URL}"
+            curl -fsSL --retry 3 -o /tmp/gefach-release-notes.md "${NOTES_URL}"
+            NOTES_ARGS=(--notes-file /tmp/gefach-release-notes.md)
+          fi
+          gh release create "${TAG}" \
+            --target "${{ github.sha }}" \
+            --title "Gefach ${TAG}" \
+            "${NOTES_ARGS[@]}" \
+            "${EXTRA_ARGS[@]}"
+
       - name: Install Linux build dependencies (no libxkbcommon-dev, no libpixman-1-dev)
         run: |
           sudo apt-get update
@@ -245,43 +288,20 @@ jobs:
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          IS_PRERELEASE: ${{ inputs.prerelease }}
-          OVERWRITE_RELEASE_MESSAGE: ${{ inputs.overwrite_release_message }}
-          NOTES_URL: ${{ inputs.url }}
         run: |
           set -euo pipefail
-          EXTRA_ARGS=()
-          if [[ "${IS_PRERELEASE}" == "true" ]]; then
-            EXTRA_ARGS+=(--prerelease)
-          fi
-          NOTES_ARGS=(--generate-notes)
-          if [[ "${OVERWRITE_RELEASE_MESSAGE}" == "true" ]]; then
-            if [[ -z "${NOTES_URL}" ]]; then
-              echo "ERROR: Overwrite release message is checked, but url is empty" >&2
-              exit 1
+          for attempt in $(seq 1 10); do
+            if gh release upload "${TAG}" \
+              "dist/gefach-${TAG}-linux-x86_64.tar.gz" \
+              "dist/gefach-${TAG}-linux-x86_64.tar.gz.sha256" \
+              --clobber; then
+              exit 0
             fi
-            case "${NOTES_URL}" in
-              https://github.com/*/blob/*)
-                NOTES_URL="https://raw.githubusercontent.com/${NOTES_URL#https://github.com/}"
-                NOTES_URL="${NOTES_URL/\/blob\//\/}"
-                ;;
-              https://*|http://*) ;;
-              *)
-                echo "ERROR: url must be an http(s) address of a Markdown file, got '${NOTES_URL}'" >&2
-                exit 1
-                ;;
-            esac
-            echo "Release notes: ${NOTES_URL}"
-            curl -fsSL --retry 3 -o /tmp/gefach-release-notes.md "${NOTES_URL}"
-            NOTES_ARGS=(--notes-file /tmp/gefach-release-notes.md)
-          fi
-          gh release create "${TAG}" \
-            "dist/gefach-${TAG}-linux-x86_64.tar.gz" \
-            "dist/gefach-${TAG}-linux-x86_64.tar.gz.sha256" \
-            --target "${{ github.sha }}" \
-            --title "Gefach ${TAG}" \
-            "${NOTES_ARGS[@]}" \
-            "${EXTRA_ARGS[@]}"
+            echo "Release ${TAG} is not ready yet (attempt ${attempt})."
+            sleep 10
+          done
+          echo "ERROR: could not upload the x86_64 archive to ${TAG}" >&2
+          exit 1
 
       - name: Publish to AUR (gefach & gefach-bin)
         if: ${{ inputs.publish_aur }}
@@ -643,7 +663,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          for attempt in $(seq 1 20); do
+          for attempt in $(seq 1 40); do
             if gh release upload "${TAG}" \
               "dist/gefach-${TAG}-linux-x86_64-musl.tar.gz" \
               "dist/gefach-${TAG}-linux-x86_64-musl.tar.gz.sha256" \
@@ -802,7 +822,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          for attempt in 1 2 3 4 5 6 7 8 9 10 11 12; do
+          for attempt in $(seq 1 40); do
             if gh release upload "${TAG}" \
               "dist/gefach-${TAG}-linux-aarch64.tar.gz" \
               "dist/gefach-${TAG}-linux-aarch64.tar.gz.sha256" \
@@ -1002,7 +1022,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          for attempt in $(seq 1 20); do
+          for attempt in $(seq 1 40); do
             if gh release upload "${TAG}" \
               "dist/gefach-${TAG}-linux-aarch64-musl.tar.gz" \
               "dist/gefach-${TAG}-linux-aarch64-musl.tar.gz.sha256" \
@@ -1176,7 +1196,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          for attempt in $(seq 1 20); do
+          for attempt in $(seq 1 40); do
             if gh release upload "${TAG}" \
               "dist/gefach_${DEB_VERSION}-1_amd64.deb" \
               "dist/gefach_${DEB_VERSION}-1_amd64.deb.sha256" \
@@ -1350,7 +1370,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          for attempt in $(seq 1 20); do
+          for attempt in $(seq 1 40); do
             if gh release upload "${TAG}" \
               "dist/gefach_${DEB_VERSION}-1_arm64.deb" \
               "dist/gefach_${DEB_VERSION}-1_arm64.deb.sha256" \
