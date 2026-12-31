@@ -1,18 +1,27 @@
-# Gefach 1.0.14
+# Gefach 1.0.15
 
-1.0.14 expands `<burnMyWindow>` with 7 new Burn-My-Windows open/close animations (`rgbwarp`, `incinerate`, `matrix`, `glide`, `broken-glass`, `apparition`, and `aperture-panels`) in both the GLES2 and CPU software renderers, alongside `fire` and `doom-fire`. An `rc.xml` from 1.0.0 through 1.0.13 still loads. A compositor that is already running does not pick this up until it is replaced.
+1.0.15 is a packaging release that adds ready-to-install Debian (`amd64`) and Armbian / Debian (`arm64`) `.deb` packages to GitHub Releases. There are no compositor runtime or `rc.xml` changes since 1.0.14; existing 1.0.0 through 1.0.14 configurations continue to load unchanged.
 
-## Burn-my-window animations
+## Debian & Armbian packaging
 
-- Added 7 new `<burnMyWindow><theme>` effects (`rgbwarp` with aliases `rgb-warp`/`rgb_warp`, `incinerate`, `matrix`, `glide`, `broken-glass` with aliases `broken_glass`/`brokenglass`, `apparition`, and `aperture-panels` with aliases `aperture_panels`/`aperturepanels`) implemented as GLSL ES 1.00 fragment shaders in `GlesRenderer` (`BurnPrograms`) with matching pure-Rust CPU fallbacks (`eval_burn_pixel`) in `SoftwareRenderer`.
-- Split `src/render/burn.rs` into `src/render/burn/{mod,shaders,cpu}.rs`, added per-theme `BurnPadding` expansion for effects that extend past window bounds, and passed cursor-relative `origin` (`normalized_origin`) into open/close animations so `incinerate` and `broken-glass` originate from the pointer when inside the window.
-- Added unit tests for all 9 themes/aliases/padding/CPU pixel evaluation, `rc.xml` parsing tests, and a Mesa surfaceless GLES2 test verifying compilation, endpoints, distinct mid-frames, FBO restoration, and texture cache cleanup across all 9 themes.
+- Added `build-deb-debian` (`amd64`) and `build-deb-armbian` (`arm64`) jobs to the release workflow (`.github/workflows/build-linux-x86_64.yml`), building and install-verifying `gefach_<version>-1_amd64.deb` and `gefach_<version>-1_arm64.deb` (plus `.sha256` files) inside `rust:1-bookworm` (Debian 12 Bookworm / glibc 2.36) for compatibility with Debian Bookworm/Trixie/Sid, Ubuntu 24.04+, and Armbian Bookworm/Trixie/Noble.
+- Added `packaging/debian/` (`build_deb.py`, `generate_debian.py`, `common.py`, `send_bts_mail.py`, and `man(1)` pages for `gefach`, `gefnag`, `gefach-sensible-terminal`, and `gefach-config-wizard`): `.deb` packages resolve exact runtime shared-library dependencies via `dpkg-shlibdeps`, mark `/etc/xdg/gefach/{rc.xml,menu.xml,themerc-override}` as conffiles, and omit the Arch-only `gefach-update-wizard`.
+- Added the manual `Publish Debian Mentors / BTS` workflow (`.github/workflows/publish-debian-mentors.yml`) for `3.0 (quilt)` Debian `sid` source packaging, `lintian` checks, GPG-signed uploads to `mentors.debian.net`, and Debian BTS ITP/RFS emails.
 
 ## Documentation
 
-- Added an animated demo (`demo.webp`) and documented all 9 `<burnMyWindow>` themes and aliases in `docs/rc.xml`, `README.md`, `README.ru.md`, and `README.de.md`.
+- Added labeled animated GIF previews for 8 `<burnMyWindow>` themes (`docs/animations/*.gif`) to `README.md`, `README.ru.md`, and `README.de.md`.
 
 ## Install
+
+### Debian / Ubuntu / Armbian (`.deb`)
+
+Download the package for your architecture and install it with `apt`:
+
+- `gefach_<version>-1_amd64.deb` — Debian / Ubuntu (`x86_64` / `amd64`): `sudo apt install ./gefach_<version>-1_amd64.deb`
+- `gefach_<version>-1_arm64.deb` — Armbian / Debian / Ubuntu (`aarch64` / `arm64`): `sudo apt install ./gefach_<version>-1_arm64.deb`
+
+### Tarball archives
 
 Download one of these archives from the release and run `./install.sh`:
 
