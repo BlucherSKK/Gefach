@@ -1,0 +1,33 @@
+.TH GEFNAG 1 "2026-12-31" "Gefach" "User Commands"
+.SH NAME
+gefnag \- layer-shell notification and prompt bar for gefach
+.SH SYNOPSIS
+.B gefnag
+.RI [ OPTIONS ]
+.SH DESCRIPTION
+.B gefnag
+displays a lightweight layer-shell warning or error notification bar
+with optional interactive buttons in Wayland compositors supporting
+\fIzwlr_layer_shell_v1\fR, such as \fBgefach\fR(1).
+.SH OPTIONS
+.TP
+.BR \-m ", " \-\-message " " \fITEXT\fR
+Message to display (default: \fIgefach notification\fR).
+.TP
+.BR \-b ", " \-\-button " " \fILABEL\fR
+Add an action button with label \fILABEL\fR. May be repeated.
+.TP
+.BR \-t ", " \-\-type " " \fITYPE\fR
+Bar style: \fIwarning\fR or \fIerror\fR (default: \fIwarning\fR).
+.TP
+.BR \-e ", " \-\-edge " " \fIEDGE\fR
+Screen edge anchor: \fItop\fR or \fIbottom\fR (default: \fItop\fR).
+.TP
+.BR \-\-timeout " " \fISECS\fR
+Auto-dismiss timeout in seconds; \fI0\fR keeps the bar open
+(default: \fI0\fR).
+.TP
+.BR \-h ", " \-\-help
+Print help text and exit.
+.SH SEE ALSO
+.BR gefach (1)

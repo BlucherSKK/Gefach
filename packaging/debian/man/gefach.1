@@ -1,0 +1,75 @@
+.TH GEFACH 1 "2026-12-31" "Gefach" "User Commands"
+.SH NAME
+gefach \- lightweight pure-Rust Wayland stacking compositor
+.SH SYNOPSIS
+.B gefach
+.RI [ OPTIONS ]
+.SH DESCRIPTION
+.B gefach
+is a lightweight Wayland stacking compositor written in pure Rust with
+Openbox-compatible configuration (\fIrc.xml\fR, \fImenu.xml\fR, and
+\fIthemerc\fR).
+It uses a custom Wayland and DRM/GBM/EGL/GLES2 stack together with a
+built-in pure-Rust XKB engine, without linking to \fIlibxkbcommon\fR or
+\fIpixman\fR.
+.SH OPTIONS
+.TP
+.BR \-c ", " \-\-config " " \fIFILE\fR
+Specify configuration file path.
+.TP
+.BR \-C ", " \-\-config\-dir " " \fIDIR\fR
+Specify configuration directory.
+.TP
+.BR \-d ", " \-\-debug
+Enable full logging, including debug messages.
+.TP
+.BR \-e ", " \-\-exit
+Exit the running compositor.
+.TP
+.BR \-m ", " \-\-merge\-config
+Merge configuration files and themes across all XDG Base Directories.
+.TP
+.BR \-r ", " \-\-reconfigure
+Reload the compositor configuration.
+.TP
+.BR \-s ", " \-\-startup " " \fICMD\fR
+Run \fICMD\fR on startup.
+.TP
+.BR \-S ", " \-\-session " " \fICMD\fR
+Run \fICMD\fR on startup and terminate when it exits.
+.TP
+.BR \-\-socket " " \fINAME\fR
+Specify the Wayland listening socket name.
+.TP
+.BR \-t ", " \-\-title " " \fITITLE\fR
+Specify the window title when running nested (default: \fIGefach\fR).
+.TP
+.BR \-v ", " \-\-version
+Show version number and exit.
+.TP
+.BR \-V ", " \-\-verbose
+Enable verbose logging.
+.TP
+.BR \-\-backend " " \fIBACKEND\fR
+Select backend: \fIauto\fR, \fIdrm\fR, \fIwinit\fR, or \fIheadless\fR
+(default: \fIauto\fR).
+.TP
+.BR \-h ", " \-\-help
+Print help text and exit.
+.SH FILES
+.TP
+.I /etc/xdg/gefach/rc.xml
+System-wide default compositor configuration.
+.TP
+.I /etc/xdg/gefach/menu.xml
+System-wide default root menu definition.
+.TP
+.I /etc/xdg/gefach/themerc-override
+System-wide theme override file.
+.TP
+.I ~/.config/gefach/rc.xml
+Per-user compositor configuration.
+.SH SEE ALSO
+.BR gefnag (1),
+.BR gefach\-config\-wizard (1),
+.BR gefach\-sensible\-terminal (1)

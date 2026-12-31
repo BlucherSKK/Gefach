@@ -1,0 +1,15 @@
+.TH GEFACH-CONFIG-WIZARD 1 "2026-12-31" "Gefach" "User Commands"
+.SH NAME
+gefach\-config\-wizard \- interactive setup wizard for gefach
+.SH SYNOPSIS
+.B gefach\-config\-wizard
+.RI [ OPTIONS ]
+.SH DESCRIPTION
+.B gefach\-config\-wizard
+is an interactive terminal wizard for configuring monitors, keyboard
+layouts (up to 4 Wayland XKB v1 layouts), and layout-switching
+shortcuts in \fI~/.config/gefach/rc.xml\fR.
+It uses \fBwlr\-randr\fR(1) when available and falls back to DRM sysfs
+inspection otherwise.
+.SH SEE ALSO
+.BR gefach (1)

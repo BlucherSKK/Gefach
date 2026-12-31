@@ -1,0 +1,14 @@
+.TH GEFACH-SENSIBLE-TERMINAL 1 "2026-12-31" "Gefach" "User Commands"
+.SH NAME
+gefach\-sensible\-terminal \- launch an available terminal emulator for gefach
+.SH SYNOPSIS
+.B gefach\-sensible\-terminal
+.RI [ ARGUMENTS ...]
+.SH DESCRIPTION
+.B gefach\-sensible\-terminal
+searches for the first installed terminal emulator from a curated list
+(preferring native Wayland terminals such as \fIfoot\fR,
+\fIalacritty\fR, and \fIkitty\fR before X11 fallbacks) and executes it
+with the given arguments.
+.SH SEE ALSO
+.BR gefach (1)

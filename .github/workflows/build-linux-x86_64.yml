@@ -916,3 +916,351 @@ jobs:
           echo "ERROR: could not upload the aarch64 musl archive to ${TAG}" >&2
           exit 1
 
+  build-deb-debian:
+    name: Build Debian .deb (amd64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare version from release notes
+        env:
+          OVERWRITE_RELEASE_MESSAGE: ${{ inputs.overwrite_release_message }}
+          NOTES_URL: ${{ inputs.url }}
+        run: |
+          set -euo pipefail
+          NOTES_FILE="RELEASE.md"
+          if [[ "${OVERWRITE_RELEASE_MESSAGE}" == "true" ]]; then
+            if [[ -z "${NOTES_URL}" ]]; then
+              echo "ERROR: Overwrite release message is checked, but url is empty" >&2
+              exit 1
+            fi
+            case "${NOTES_URL}" in
+              https://github.com/*/blob/*)
+                FETCH_URL="https://raw.githubusercontent.com/${NOTES_URL#https://github.com/}"
+                FETCH_URL="${FETCH_URL/\/blob\//\/}"
+                ;;
+              https://*|http://*) FETCH_URL="${NOTES_URL}" ;;
+              *)
+                echo "ERROR: url must be an http(s) address of a Markdown file, got '${NOTES_URL}'" >&2
+                exit 1
+                ;;
+            esac
+            NOTES_FILE="/tmp/gefach-release-notes.md"
+            curl -fsSL --retry 3 -o "${NOTES_FILE}" "${FETCH_URL}"
+          fi
+          TAG="$(python3 packaging/release_tag.py "${NOTES_FILE}")"
+          VERSION="${TAG#v}"
+          DEB_VERSION="${VERSION//-/\~}"
+          {
+            echo "TAG=${TAG}"
+            echo "VERSION=${VERSION}"
+            echo "DEB_VERSION=${DEB_VERSION}"
+            echo "GEFACH_VERSION=${VERSION}"
+          } >> "${GITHUB_ENV}"
+          if [[ "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.+][0-9A-Za-z.-]+)?$ ]]; then
+            python3 - "${VERSION}" <<'PY'
+          import re, sys
+          ver = sys.argv[1]
+          with open("Cargo.toml", "r", encoding="utf-8") as f:
+              toml = f.read()
+          toml_new, n = re.subn(
+              r'(?m)^(\s*name\s*=\s*"gefach"\s*\nversion\s*=\s*")[^"]+(")',
+              rf'\g<1>{ver}\g<2>',
+              toml,
+              count=1,
+          )
+          assert n == 1, "Failed to update gefach version in Cargo.toml"
+          with open("Cargo.toml", "w", encoding="utf-8") as f:
+              f.write(toml_new)
+          with open("Cargo.lock", "r", encoding="utf-8") as f:
+              lock = f.read()
+          lock_new, n = re.subn(
+              r'(?m)^(\[\[package\]\]\nname\s*=\s*"gefach"\nversion\s*=\s*")[^"]+(")',
+              rf'\g<1>{ver}\g<2>',
+              lock,
+              count=1,
+          )
+          assert n == 1, "Failed to update gefach version in Cargo.lock"
+          with open("Cargo.lock", "w", encoding="utf-8") as f:
+              f.write(lock_new)
+          PY
+          fi
+      - name: Cache Cargo registry and Debian amd64 build
+        uses: actions/cache@v4
+        with:
+          path: |
+            .deb-cache-amd64/cargo-registry/index
+            .deb-cache-amd64/cargo-registry/cache
+            .deb-cache-amd64/cargo-git/db
+            target-deb-amd64
+          key: deb-amd64-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            deb-amd64-
+      - name: Build, package, and install-verify .deb in Debian Bookworm (amd64)
+        run: |
+          set -euo pipefail
+          mkdir -p .deb-cache-amd64/cargo-registry .deb-cache-amd64/cargo-git target-deb-amd64 dist
+          docker run --rm \
+            -v "${PWD}:/work" \
+            -v "${PWD}/.deb-cache-amd64/cargo-registry:/usr/local/cargo/registry" \
+            -v "${PWD}/.deb-cache-amd64/cargo-git:/usr/local/cargo/git" \
+            -w /work \
+            -e CARGO_TARGET_DIR=/work/target-deb-amd64 \
+            -e CARGO_TERM_COLOR=always \
+            -e GEFACH_VERSION="${VERSION}" \
+            -e EXPECTED_VERSION="${VERSION}" \
+            -e DEB_VERSION="${DEB_VERSION}" \
+            -e HOST_UID="$(id -u)" \
+            -e HOST_GID="$(id -g)" \
+            rust:1-bookworm bash -euo pipefail -c '
+              trap "chown -R \"${HOST_UID}:${HOST_GID}\" /work/.deb-cache-amd64 /work/target-deb-amd64 /work/dist 2>/dev/null || true" EXIT
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update -qq
+              apt-get install -y -qq --no-install-recommends \
+                pkg-config \
+                dpkg-dev \
+                python3 \
+                libudev-dev \
+                libinput-dev \
+                libseat-dev \
+                libgbm-dev \
+                libdrm-dev \
+                libwayland-dev \
+                libegl-dev \
+                libgles-dev
+
+              echo "=== Build release binaries ==="
+              cargo build --release --locked --bins --no-default-features
+
+              echo "=== Verify version and linkage ==="
+              BIN="/work/target-deb-amd64/release/gefach"
+              GEFNAG="/work/target-deb-amd64/release/gefnag"
+              OUT_VER="$("${BIN}" --version)"
+              echo "Binary version: ${OUT_VER}"
+              echo "${OUT_VER}" | grep -Fq "${EXPECTED_VERSION}"
+              ldd "${BIN}"
+              ldd "${GEFNAG}"
+              ! ldd "${BIN}" | grep -iE "xkb|pixman"
+              ! ldd "${GEFNAG}" | grep -iE "xkb|pixman"
+
+              echo "=== Build .deb ==="
+              python3 /work/packaging/debian/build_deb.py \
+                --repo-root /work \
+                --bin-dir /work/target-deb-amd64/release \
+                --out-dir /work/dist \
+                --version "${EXPECTED_VERSION}" \
+                --revision 1 \
+                --arch amd64 \
+                --suite bookworm
+
+              DEB="/work/dist/gefach_${DEB_VERSION}-1_amd64.deb"
+              echo "=== dpkg-deb --info ==="
+              dpkg-deb --info "${DEB}"
+              echo "=== dpkg-deb --contents ==="
+              dpkg-deb --contents "${DEB}"
+              dpkg-deb --contents "${DEB}" | grep -F 'usr/share/man/man1/gefach.1.gz' >/dev/null
+              echo "=== Verify install ==="
+              apt-get install -y --no-install-recommends "${DEB}"
+              /usr/bin/gefach --version | grep -Fq "${EXPECTED_VERSION}"
+              test -f /etc/xdg/gefach/rc.xml
+              test -f /usr/share/wayland-sessions/gefach.desktop
+            '
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: gefach-${{ env.TAG }}-debian-amd64-deb
+          path: |
+            dist/gefach_${{ env.DEB_VERSION }}-1_amd64.deb
+            dist/gefach_${{ env.DEB_VERSION }}-1_amd64.deb.sha256
+          if-no-files-found: error
+      - name: Upload to the GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          for attempt in $(seq 1 20); do
+            if gh release upload "${TAG}" \
+              "dist/gefach_${DEB_VERSION}-1_amd64.deb" \
+              "dist/gefach_${DEB_VERSION}-1_amd64.deb.sha256" \
+              --clobber; then
+              exit 0
+            fi
+            echo "Release ${TAG} is not ready yet (attempt ${attempt})."
+            sleep 15
+          done
+          echo "ERROR: could not upload the Debian amd64 .deb to ${TAG}" >&2
+          exit 1
+
+  build-deb-armbian:
+    name: Build Armbian / Debian .deb (arm64)
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare version from release notes
+        env:
+          OVERWRITE_RELEASE_MESSAGE: ${{ inputs.overwrite_release_message }}
+          NOTES_URL: ${{ inputs.url }}
+        run: |
+          set -euo pipefail
+          NOTES_FILE="RELEASE.md"
+          if [[ "${OVERWRITE_RELEASE_MESSAGE}" == "true" ]]; then
+            if [[ -z "${NOTES_URL}" ]]; then
+              echo "ERROR: Overwrite release message is checked, but url is empty" >&2
+              exit 1
+            fi
+            case "${NOTES_URL}" in
+              https://github.com/*/blob/*)
+                FETCH_URL="https://raw.githubusercontent.com/${NOTES_URL#https://github.com/}"
+                FETCH_URL="${FETCH_URL/\/blob\//\/}"
+                ;;
+              https://*|http://*) FETCH_URL="${NOTES_URL}" ;;
+              *)
+                echo "ERROR: url must be an http(s) address of a Markdown file, got '${NOTES_URL}'" >&2
+                exit 1
+                ;;
+            esac
+            NOTES_FILE="/tmp/gefach-release-notes.md"
+            curl -fsSL --retry 3 -o "${NOTES_FILE}" "${FETCH_URL}"
+          fi
+          TAG="$(python3 packaging/release_tag.py "${NOTES_FILE}")"
+          VERSION="${TAG#v}"
+          DEB_VERSION="${VERSION//-/\~}"
+          {
+            echo "TAG=${TAG}"
+            echo "VERSION=${VERSION}"
+            echo "DEB_VERSION=${DEB_VERSION}"
+            echo "GEFACH_VERSION=${VERSION}"
+          } >> "${GITHUB_ENV}"
+          if [[ "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.+][0-9A-Za-z.-]+)?$ ]]; then
+            python3 - "${VERSION}" <<'PY'
+          import re, sys
+          ver = sys.argv[1]
+          with open("Cargo.toml", "r", encoding="utf-8") as f:
+              toml = f.read()
+          toml_new, n = re.subn(
+              r'(?m)^(\s*name\s*=\s*"gefach"\s*\nversion\s*=\s*")[^"]+(")',
+              rf'\g<1>{ver}\g<2>',
+              toml,
+              count=1,
+          )
+          assert n == 1, "Failed to update gefach version in Cargo.toml"
+          with open("Cargo.toml", "w", encoding="utf-8") as f:
+              f.write(toml_new)
+          with open("Cargo.lock", "r", encoding="utf-8") as f:
+              lock = f.read()
+          lock_new, n = re.subn(
+              r'(?m)^(\[\[package\]\]\nname\s*=\s*"gefach"\nversion\s*=\s*")[^"]+(")',
+              rf'\g<1>{ver}\g<2>',
+              lock,
+              count=1,
+          )
+          assert n == 1, "Failed to update gefach version in Cargo.lock"
+          with open("Cargo.lock", "w", encoding="utf-8") as f:
+              f.write(lock_new)
+          PY
+          fi
+      - name: Cache Cargo registry and Debian/Armbian arm64 build
+        uses: actions/cache@v4
+        with:
+          path: |
+            .deb-cache-arm64/cargo-registry/index
+            .deb-cache-arm64/cargo-registry/cache
+            .deb-cache-arm64/cargo-git/db
+            target-deb-arm64
+          key: deb-arm64-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            deb-arm64-
+      - name: Build, package, and install-verify .deb in Debian Bookworm (arm64 / Armbian)
+        run: |
+          set -euo pipefail
+          mkdir -p .deb-cache-arm64/cargo-registry .deb-cache-arm64/cargo-git target-deb-arm64 dist
+          docker run --rm \
+            -v "${PWD}:/work" \
+            -v "${PWD}/.deb-cache-arm64/cargo-registry:/usr/local/cargo/registry" \
+            -v "${PWD}/.deb-cache-arm64/cargo-git:/usr/local/cargo/git" \
+            -w /work \
+            -e CARGO_TARGET_DIR=/work/target-deb-arm64 \
+            -e CARGO_TERM_COLOR=always \
+            -e GEFACH_VERSION="${VERSION}" \
+            -e EXPECTED_VERSION="${VERSION}" \
+            -e DEB_VERSION="${DEB_VERSION}" \
+            -e HOST_UID="$(id -u)" \
+            -e HOST_GID="$(id -g)" \
+            rust:1-bookworm bash -euo pipefail -c '
+              trap "chown -R \"${HOST_UID}:${HOST_GID}\" /work/.deb-cache-arm64 /work/target-deb-arm64 /work/dist 2>/dev/null || true" EXIT
+              export DEBIAN_FRONTEND=noninteractive
+              apt-get update -qq
+              apt-get install -y -qq --no-install-recommends \
+                pkg-config \
+                dpkg-dev \
+                python3 \
+                libudev-dev \
+                libinput-dev \
+                libseat-dev \
+                libgbm-dev \
+                libdrm-dev \
+                libwayland-dev \
+                libegl-dev \
+                libgles-dev
+
+              echo "=== Build release binaries ==="
+              cargo build --release --locked --bins --no-default-features
+
+              echo "=== Verify version and linkage ==="
+              BIN="/work/target-deb-arm64/release/gefach"
+              GEFNAG="/work/target-deb-arm64/release/gefnag"
+              OUT_VER="$("${BIN}" --version)"
+              echo "Binary version: ${OUT_VER}"
+              echo "${OUT_VER}" | grep -Fq "${EXPECTED_VERSION}"
+              ldd "${BIN}"
+              ldd "${GEFNAG}"
+              ! ldd "${BIN}" | grep -iE "xkb|pixman"
+              ! ldd "${GEFNAG}" | grep -iE "xkb|pixman"
+
+              echo "=== Build .deb ==="
+              python3 /work/packaging/debian/build_deb.py \
+                --repo-root /work \
+                --bin-dir /work/target-deb-arm64/release \
+                --out-dir /work/dist \
+                --version "${EXPECTED_VERSION}" \
+                --revision 1 \
+                --arch arm64 \
+                --suite bookworm
+
+              DEB="/work/dist/gefach_${DEB_VERSION}-1_arm64.deb"
+              echo "=== dpkg-deb --info ==="
+              dpkg-deb --info "${DEB}"
+              echo "=== dpkg-deb --contents ==="
+              dpkg-deb --contents "${DEB}"
+              dpkg-deb --contents "${DEB}" | grep -F 'usr/share/man/man1/gefach.1.gz' >/dev/null
+              echo "=== Verify install ==="
+              apt-get install -y --no-install-recommends "${DEB}"
+              /usr/bin/gefach --version | grep -Fq "${EXPECTED_VERSION}"
+              test -f /etc/xdg/gefach/rc.xml
+              test -f /usr/share/wayland-sessions/gefach.desktop
+            '
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: gefach-${{ env.TAG }}-armbian-arm64-deb
+          path: |
+            dist/gefach_${{ env.DEB_VERSION }}-1_arm64.deb
+            dist/gefach_${{ env.DEB_VERSION }}-1_arm64.deb.sha256
+          if-no-files-found: error
+      - name: Upload to the GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          for attempt in $(seq 1 20); do
+            if gh release upload "${TAG}" \
+              "dist/gefach_${DEB_VERSION}-1_arm64.deb" \
+              "dist/gefach_${DEB_VERSION}-1_arm64.deb.sha256" \
+              --clobber; then
+              exit 0
+            fi
+            echo "Release ${TAG} is not ready yet (attempt ${attempt})."
+            sleep 15
+          done
+          echo "ERROR: could not upload the Armbian arm64 .deb to ${TAG}" >&2
+          exit 1
+

@@ -1,0 +1,360 @@
+name: Publish Debian Mentors / BTS
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Git tag to package for Debian sid (e.g. 1.0.14)"
+        required: true
+        type: string
+      debian_revision:
+        description: "Debian package revision suffix"
+        required: false
+        default: "1"
+        type: string
+      itp_bug:
+        description: "Existing Debian WNPP ITP bug number (digits only, optional)"
+        required: false
+        default: ""
+        type: string
+      dry_run:
+        description: "Build, run lintian, and render emails without uploading or sending"
+        required: false
+        default: true
+        type: boolean
+      upload_mentors:
+        description: "Sign and upload source package to mentors.debian.net via dput HTTPS"
+        required: false
+        default: true
+        type: boolean
+      send_itp:
+        description: "Send WNPP ITP email to submit@bugs.debian.org via Gmail SMTP"
+        required: false
+        default: false
+        type: boolean
+      send_rfs:
+        description: "Send RFS email to submit@bugs.debian.org via Gmail SMTP"
+        required: false
+        default: false
+        type: boolean
+      verify_sid_build:
+        description: "Attempt offline binary build against Debian sid librust-*-dev crates"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  debian-mentors:
+    name: Package for Debian sid / mentors.debian.net
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate inputs and fetch upstream tag tarball
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_REVISION: ${{ inputs.debian_revision }}
+          INPUT_ITP_BUG: ${{ inputs.itp_bug }}
+          INPUT_SEND_ITP: ${{ inputs.send_itp }}
+          INPUT_MAINTAINER_NAME: ${{ secrets.DEBIAN_MAINTAINER_NAME }}
+          INPUT_MAINTAINER_EMAIL: ${{ secrets.DEBIAN_MAINTAINER_EMAIL }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${INPUT_TAG}" =~ ^[A-Za-z0-9._+-]+$ ]]; then
+            echo "ERROR: invalid tag '${INPUT_TAG}'" >&2
+            exit 1
+          fi
+          if [[ ! "${INPUT_REVISION}" =~ ^[0-9]+([A-Za-z0-9.~+]+)?$ ]]; then
+            echo "ERROR: invalid debian_revision '${INPUT_REVISION}'" >&2
+            exit 1
+          fi
+          if [[ -n "${INPUT_ITP_BUG}" && ! "${INPUT_ITP_BUG}" =~ ^[0-9]+$ ]]; then
+            echo "ERROR: itp_bug must contain digits only, got '${INPUT_ITP_BUG}'" >&2
+            exit 1
+          fi
+          if [[ "${INPUT_SEND_ITP}" == "true" && -n "${INPUT_ITP_BUG}" ]]; then
+            echo "ERROR: send_itp is true, but itp_bug '#${INPUT_ITP_BUG}' is already set" >&2
+            exit 1
+          fi
+
+          DEB_VERSION="$(python3 -c 'import sys; sys.path.insert(0, "packaging/debian"); import common; print(common.to_debian_version(sys.argv[1]))' "${INPUT_TAG}")"
+          MAINTAINER_NAME="${INPUT_MAINTAINER_NAME:-BlucherSKK}"
+          MAINTAINER_EMAIL="${INPUT_MAINTAINER_EMAIL:-rus.bondarenko2007@gmail.com}"
+          echo "Tag: ${INPUT_TAG} -> Debian version: ${DEB_VERSION}-${INPUT_REVISION}"
+
+          mkdir -p work dist-debian
+          TARBALL_URL="https://github.com/BlucherSKK/Gefach/archive/refs/tags/${INPUT_TAG}.tar.gz"
+          ORIG_TAR="work/gefach_${DEB_VERSION}.orig.tar.gz"
+          echo "Downloading ${TARBALL_URL}"
+          curl -fsSL --retry 3 -o "${ORIG_TAR}" "${TARBALL_URL}"
+
+          SRC_DIR="work/gefach-${DEB_VERSION}"
+          rm -rf "${SRC_DIR}"
+          mkdir -p "${SRC_DIR}"
+          tar -xzf "${ORIG_TAR}" --strip-components=1 -C "${SRC_DIR}"
+
+          {
+            echo "TAG=${INPUT_TAG}"
+            echo "DEB_VERSION=${DEB_VERSION}"
+            echo "REV=${INPUT_REVISION}"
+            echo "ITP_BUG=${INPUT_ITP_BUG}"
+            echo "MAINTAINER_NAME=${MAINTAINER_NAME}"
+            echo "MAINTAINER_EMAIL=${MAINTAINER_EMAIL}"
+          } >> "${GITHUB_ENV}"
+
+      - name: Build source package, run lintian, optionally verify sid build and upload
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
+          UPLOAD_MENTORS: ${{ inputs.upload_mentors }}
+          VERIFY_SID_BUILD: ${{ inputs.verify_sid_build }}
+          DEBIAN_GPG_PRIVATE_KEY: ${{ secrets.DEBIAN_GPG_PRIVATE_KEY }}
+          DEBIAN_GPG_PASSPHRASE: ${{ secrets.DEBIAN_GPG_PASSPHRASE }}
+          DEBIAN_GPG_KEY_ID: ${{ secrets.DEBIAN_GPG_KEY_ID }}
+        run: |
+          set -euo pipefail
+          if [[ "${DRY_RUN}" != "true" && "${UPLOAD_MENTORS}" == "true" && -z "${DEBIAN_GPG_PRIVATE_KEY}" ]]; then
+            echo "ERROR: Secret DEBIAN_GPG_PRIVATE_KEY is required when dry_run=false and upload_mentors=true." >&2
+            exit 1
+          fi
+
+          docker run --rm \
+            -v "${PWD}:/repo:ro" \
+            -v "${PWD}/work:/work" \
+            -v "${PWD}/dist-debian:/out" \
+            -e DEB_VERSION="${DEB_VERSION}" \
+            -e REV="${REV}" \
+            -e ITP_BUG="${ITP_BUG}" \
+            -e MAINTAINER_NAME="${MAINTAINER_NAME}" \
+            -e MAINTAINER_EMAIL="${MAINTAINER_EMAIL}" \
+            -e DRY_RUN="${DRY_RUN}" \
+            -e UPLOAD_MENTORS="${UPLOAD_MENTORS}" \
+            -e VERIFY_SID_BUILD="${VERIFY_SID_BUILD}" \
+            -e DEBIAN_GPG_PRIVATE_KEY \
+            -e DEBIAN_GPG_PASSPHRASE \
+            -e DEBIAN_GPG_KEY_ID \
+            -e HOST_UID="$(id -u)" \
+            -e HOST_GID="$(id -g)" \
+            debian:sid-slim bash -euo pipefail -c '
+              export DEBIAN_FRONTEND=noninteractive
+              GNUPG_TMP=""
+              DPUT_CFG=""
+              cleanup() {
+                if [[ -n "${GNUPG_TMP}" && -d "${GNUPG_TMP}" ]]; then
+                  rm -rf "${GNUPG_TMP}"
+                fi
+                if [[ -n "${DPUT_CFG}" && -f "${DPUT_CFG}" ]]; then
+                  rm -f "${DPUT_CFG}"
+                fi
+                chown -R "${HOST_UID}:${HOST_GID}" /work /out 2>/dev/null || true
+              }
+              trap cleanup EXIT
+
+              apt-get update -qq
+              apt-get install -y -qq --no-install-recommends \
+                dpkg-dev \
+                devscripts \
+                debhelper \
+                dh-cargo \
+                lintian \
+                dput \
+                gnupg \
+                ca-certificates \
+                python3
+
+              SRC_DIR="/work/gefach-${DEB_VERSION}"
+              cd "${SRC_DIR}"
+
+              python3 /repo/packaging/debian/generate_debian.py \
+                --src-dir "${SRC_DIR}" \
+                --version "${DEB_VERSION}" \
+                --revision "${REV}" \
+                --suite unstable \
+                --maintainer-name "${MAINTAINER_NAME}" \
+                --maintainer-email "${MAINTAINER_EMAIL}" \
+                --itp-bug "${ITP_BUG}"
+
+              if [[ "${VERIFY_SID_BUILD}" == "true" ]]; then
+                echo "=== Installing Debian sid Build-Depends ==="
+                apt-get build-dep -y -qq .
+                # Regenerate patch after system cargo registry is populated
+                python3 /repo/packaging/debian/generate_debian.py \
+                  --src-dir "${SRC_DIR}" \
+                  --version "${DEB_VERSION}" \
+                  --revision "${REV}" \
+                  --suite unstable \
+                  --maintainer-name "${MAINTAINER_NAME}" \
+                  --maintainer-email "${MAINTAINER_EMAIL}" \
+                  --itp-bug "${ITP_BUG}"
+              fi
+
+              echo "=== Building unsigned source package ==="
+              dpkg-buildpackage -S -sa -us -uc -d
+
+              SOURCE_CHANGES="/work/gefach_${DEB_VERSION}-${REV}_source.changes"
+              echo "=== Lintian (source) ==="
+              set +e
+              lintian --display-info --pedantic --show-overrides "${SOURCE_CHANGES}" | tee /out/lintian-source.txt
+              set -e
+
+              if [[ "${VERIFY_SID_BUILD}" == "true" ]]; then
+                echo "=== Offline Debian sid binary build check ==="
+                dpkg-buildpackage -b -us -uc
+                BIN_CHANGES="/work/gefach_${DEB_VERSION}-${REV}_amd64.changes"
+                if [[ -f "${BIN_CHANGES}" ]]; then
+                  set +e
+                  lintian --display-info --pedantic --show-overrides "${BIN_CHANGES}" | tee /out/lintian-binary.txt
+                  set -e
+                fi
+              fi
+
+              cp -f /work/gefach_${DEB_VERSION}.orig.tar.gz /out/
+              cp -f /work/gefach_${DEB_VERSION}-${REV}.dsc /out/
+              cp -f /work/gefach_${DEB_VERSION}-${REV}.debian.tar.* /out/
+              cp -f "${SOURCE_CHANGES}" /out/
+              cp -f /work/gefach_${DEB_VERSION}-${REV}_*.buildinfo /out/ 2>/dev/null || true
+              cp -f /work/gefach_${DEB_VERSION}-${REV}_*.deb /out/ 2>/dev/null || true
+
+              if [[ "${DRY_RUN}" != "true" && "${UPLOAD_MENTORS}" == "true" ]]; then
+                echo "=== Signing and uploading to mentors.debian.net ==="
+                GNUPG_TMP="$(mktemp -d /tmp/gnupg.XXXXXX)"
+                chmod 700 "${GNUPG_TMP}"
+                export GNUPGHOME="${GNUPG_TMP}"
+
+                printf "%s\n" "${DEBIAN_GPG_PRIVATE_KEY}" | gpg --batch --import
+                KEY_FP="${DEBIAN_GPG_KEY_ID:-}"
+                if [[ -z "${KEY_FP}" ]]; then
+                  KEY_FP="$(gpg --list-secret-keys --with-colons | awk -F: "/^fpr:/ {print \$10; exit}")"
+                fi
+                if [[ -z "${KEY_FP}" ]]; then
+                  echo "ERROR: Could not determine GPG key fingerprint after import." >&2
+                  exit 1
+                fi
+                echo "Signing with GPG fingerprint: ${KEY_FP}"
+
+                WRAP="${GNUPG_TMP}/gpg-sign.sh"
+                if [[ -n "${DEBIAN_GPG_PASSPHRASE:-}" ]]; then
+                  PASS_FILE="${GNUPG_TMP}/pass"
+                  printf "%s" "${DEBIAN_GPG_PASSPHRASE}" > "${PASS_FILE}"
+                  chmod 600 "${PASS_FILE}"
+                  cat > "${WRAP}" <<EOF
+          #!/bin/sh
+          exec gpg --batch --yes --pinentry-mode loopback --passphrase-file "${PASS_FILE}" "\$@"
+          EOF
+                else
+                  cat > "${WRAP}" <<EOF
+          #!/bin/sh
+          exec gpg --batch --yes --pinentry-mode loopback "\$@"
+          EOF
+                fi
+                chmod 700 "${WRAP}"
+
+                debsign -k "${KEY_FP}" -p "${WRAP}" "${SOURCE_CHANGES}"
+                gpg --verify "/work/gefach_${DEB_VERSION}-${REV}.dsc"
+                gpg --verify "${SOURCE_CHANGES}"
+
+                cp -f "/work/gefach_${DEB_VERSION}-${REV}.dsc" /out/
+                cp -f "${SOURCE_CHANGES}" /out/
+
+                DPUT_CFG="$(mktemp /tmp/dput.XXXXXX.cf)"
+                cat > "${DPUT_CFG}" <<EOF
+          [mentors]
+          fqdn = mentors.debian.net
+          incoming = /upload
+          method = https
+          allow_unsigned_uploads = 0
+          progress_indicator = 2
+          allowed_distributions = .*
+          EOF
+                dput --config "${DPUT_CFG}" mentors "${SOURCE_CHANGES}"
+                echo "Uploaded gefach_${DEB_VERSION}-${REV}_source.changes to mentors.debian.net"
+              fi
+            '
+
+      - name: Render and optionally send Debian BTS emails (ITP / RFS)
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
+          SEND_ITP: ${{ inputs.send_itp }}
+          SEND_RFS: ${{ inputs.send_rfs }}
+          GMAIL_ADDRESS: ${{ secrets.GMAIL_ADDRESS }}
+          GMAIL_APP_PASSWORD: ${{ secrets.GMAIL_APP_PASSWORD }}
+        run: |
+          set -euo pipefail
+          ITP_ARGS=(
+            --kind itp
+            --version "${DEB_VERSION}"
+            --revision "${REV}"
+            --maintainer-name "${MAINTAINER_NAME}"
+            --maintainer-email "${MAINTAINER_EMAIL}"
+            --out-file dist-debian/itp-email.txt
+          )
+          RFS_ARGS=(
+            --kind rfs
+            --version "${DEB_VERSION}"
+            --revision "${REV}"
+            --maintainer-name "${MAINTAINER_NAME}"
+            --maintainer-email "${MAINTAINER_EMAIL}"
+            --itp-bug "${ITP_BUG}"
+            --out-file dist-debian/rfs-email.txt
+          )
+
+          if [[ "${DRY_RUN}" != "true" && "${SEND_ITP}" == "true" ]]; then
+            ITP_ARGS+=(--send)
+          fi
+          if [[ "${DRY_RUN}" != "true" && "${SEND_RFS}" == "true" ]]; then
+            RFS_ARGS+=(--send)
+          fi
+
+          python3 packaging/debian/send_bts_mail.py "${ITP_ARGS[@]}"
+          python3 packaging/debian/send_bts_mail.py "${RFS_ARGS[@]}"
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: debian-mentors-${{ env.TAG }}-${{ env.REV }}
+          path: dist-debian/
+          if-no-files-found: error
+
+      - name: Write step summary
+        env:
+          DRY_RUN: ${{ inputs.dry_run }}
+          UPLOAD_MENTORS: ${{ inputs.upload_mentors }}
+          SEND_ITP: ${{ inputs.send_itp }}
+          SEND_RFS: ${{ inputs.send_rfs }}
+        run: |
+          set -euo pipefail
+          MODE="DRY RUN"
+          if [[ "${DRY_RUN}" != "true" ]]; then
+            MODE="LIVE"
+          fi
+          {
+            echo "## Debian Mentors / BTS — \`gefach ${DEB_VERSION}-${REV}\` (${MODE})"
+            echo ""
+            echo "- Tag: \`${TAG}\`"
+            echo "- Upload to mentors.debian.net: \`${UPLOAD_MENTORS}\` (active only when \`dry_run=false\`)"
+            echo "- Send ITP: \`${SEND_ITP}\` | Send RFS: \`${SEND_RFS}\` (active only when \`dry_run=false\`)"
+            echo ""
+            echo "### Artifacts"
+            ls -lh dist-debian/ | sed 's/^/    /'
+            echo ""
+            if [[ -f dist-debian/lintian-source.txt ]]; then
+              echo "### Lintian (source)"
+              echo '```text'
+              head -n 80 dist-debian/lintian-source.txt
+              echo '```'
+            fi
+            echo ""
+            echo "### ITP Email Preview"
+            echo '```text'
+            cat dist-debian/itp-email.txt
+            echo '```'
+            echo ""
+            echo "### RFS Email Preview"
+            echo '```text'
+            cat dist-debian/rfs-email.txt
+            echo '```'
+          } >> "${GITHUB_STEP_SUMMARY}"
