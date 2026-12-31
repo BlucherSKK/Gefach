@@ -1,18 +1,13 @@
-# Gefach 1.0.17
+# Gefach 1.0.18
 
-1.0.17 is a packaging fix on top of 1.0.16. The compositor and dockapp modules are unchanged. Arch builds no longer replace `gefach-bin` with the source package, and they compile with the active `rustc` instead of a stale rustup `stable` channel.
+1.0.18 fixes dock dragging. Moving the dock to another screen edge now moves the reserved inset with it, and windows that were resting on that inset move with it. Dockapp modules are unchanged.
 
-## AUR: gefach and gefach-bin stay substitutes
+## Dock edge resistance follows the dock
 
-- `gefach-dockapp-*` depends on `gefach`, with no version. An installed `gefach-bin` already provides that name, so `paru -S gefach-dockapp-gfclock` does not pull the source package `gefach` and does not ask to replace `gefach-bin`.
-- `gefach-bin` now provides `gefach=$pkgver` (for 1.0.17, `gefach=1.0.17`). A plain `provides=('gefach')` does not satisfy a versioned dependency, which is what sent paru after the source package.
-- The dockapp `.so` is still built from the Gefach tag tarball. It does not need the `gefach` source package at build time. At runtime the module still requires a compositor of the same version (`GEFACH_VERSION`).
-
-## AUR: use the rustc already on PATH
-
-- PKGBUILDs for `gefach`, and for every `gefach-dockapp-*`, no longer export `RUSTUP_TOOLCHAIN=stable`.
-- On a rustup install the `stable` channel can lag the default toolchain. Here `stable` is rustc 1.92.0 and the default toolchain is rustc 1.95.0. Cargo then stops in `build()` because `rust-version` is 1.95.
-- The build uses whichever `rustc` is on `PATH`. That compiler must be 1.95 or newer. The Arch `rust` package and a rustup default of 1.95 both qualify. A pinned older channel does not.
+- The reserved strip on the dock's edge is still `dock size + resistance`, added to the normal screen-edge resistance. Dropping the dock on another edge (or another output) applies that strip there and removes it from the previous edge.
+- A floating window whose outer edge sat on the old usable edge follows that edge. The old side gives the inset back. The new side takes `size + resistance`. A window that only overlaps the new strip is pushed clear of it. A floating window that filled the old work area on an axis is fitted to the new work area.
+- Maximized and tiled windows keep the previous path: they are reconfigured into the new usable area when the dock is dropped.
+- The running compositor does not pick this up. Replace the binary and start a new session.
 
 ## Install
 
@@ -20,7 +15,7 @@
 
 Keep `gefach-bin` if it is already installed, or install `gefach` if you build the compositor from source. Then add any dockapps (`gefach-dockapp-gfclock`, `gefach-dockapp-gfsystemtray`, `gefach-dockapp-gfinfo`, `gefach-dockapp-gfeyes`, `gefach-dockapp-gfscreensaver`, `gefach-dockapp-gfmix`). Do not install `gefach` and `gefach-bin` together.
 
-Published 1.0.16 PKGBUILDs still have the old dependency and the `stable` override. This release replaces them when the AUR publish step runs.
+`gefach-dockapp-*` depends on `gefach` with no version, so an installed `gefach-bin` satisfies it. `gefach-bin` provides `gefach=$pkgver`. PKGBUILDs use the `rustc` on `PATH` (1.95 or newer) and do not force the rustup `stable` channel.
 
 ### Debian / Ubuntu / Armbian (`.deb`)
 

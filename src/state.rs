@@ -48,7 +48,7 @@ use crate::config::{ensure_user_config_initialized, find_config_file};
 use crate::cycle::{CycleEntry, CycleState, SwitcherRestore, classic_icon_px};
 use crate::dockapps::{
     DockDragState, DockEdge, DockappManager, PendingDockPress, dock_rect_for, dock_snap_edge,
-    nearest_dock_position, reserve_dock_usable_area, shift_rect_into_usable,
+    nearest_dock_position, relocate_outer_for_usable_change, reserve_dock_usable_area,
 };
 use crate::icons::AppIconCache;
 use crate::input::cursor::CursorManager;
@@ -838,6 +838,8 @@ impl GefachState {
 
     /// Recompute layout bounds & usable area for all outputs, and notify `zwlr_output_manager_v1`.
     pub fn refresh_outputs_and_notify(&mut self) {
+        let old_usables: Vec<Rectangle<i32, Logical>> =
+            self.outputs.iter().map(|out| out.usable_area).collect();
         let mut base_areas: Vec<(String, bool, bool, Rectangle<i32, Logical>)> =
             Vec::with_capacity(self.outputs.len());
         let mut out_geos: Vec<Rectangle<i32, Logical>> = Vec::with_capacity(self.outputs.len());
@@ -948,6 +950,7 @@ impl GefachState {
         }
         let cur = self.cursor_pos;
         let _ = self.clamp_cursor(cur);
+        self.shift_views_for_dock_resistance(&old_usables);
         self.mark_desktop_dirty();
         notify_output_managers(self);
     }
@@ -1077,7 +1080,6 @@ impl GefachState {
             self.pending_output_reconfig = true;
         }
         self.refresh_outputs_and_notify();
-        self.shift_views_for_dock_resistance();
         self.icons.release_session_cache();
         crate::runtime::trim_heap();
         self.reconfigure_notify_at = Some(Instant::now() + Duration::from_secs(1));
@@ -2661,26 +2663,24 @@ impl GefachState {
         self.assign_compositor_cursor(CursorIcon::Default);
         self.dockapps.set_runtime_placement(drag.candidate_output, drag.candidate_pos);
         self.refresh_outputs_and_notify();
-        self.shift_views_for_dock_resistance();
         self.mark_desktop_dirty();
     }
 
-    /// Shift floating windows inward when they intersect the dock's reserved edge zone.
-    pub fn shift_views_for_dock_resistance(&mut self) {
-        if !self.dockapps.is_visible() {
-            return;
-        }
+    /// Move floating windows when the dock's reserved edge changes.
+    ///
+    /// Windows resting on the old usable edge follow it, so the previous side
+    /// gives its `size + resistance` inset back and the new side takes it.
+    /// Windows that merely overlap the new strip are pushed clear.
+    pub fn shift_views_for_dock_resistance(&mut self, old_usables: &[Rectangle<i32, Logical>]) {
         let dock_oi = self.dockapps.output_index;
-        let dock_edge = self.dockapps.position.edge;
-        let Some(usable) = self.outputs.get(dock_oi).map(|o| o.usable_area) else {
-            return;
-        };
+        let dock_edge = self.dockapps.is_visible().then_some(self.dockapps.position.edge);
         for idx in 0..self.views.len() {
             if self.views[idx].fullscreen
-                || self.views[idx].maximized.is_any()
+                || self.views[idx].maximized.is_both()
                 || self.views[idx].tiled.is_some()
                 || !self.views[idx].placed
                 || self.views[idx].minimized
+                || self.views[idx].fixed_position
             {
                 continue;
             }
@@ -2689,20 +2689,42 @@ impl GefachState {
                 outer.loc.x as f64 + outer.size.w as f64 * 0.5,
                 outer.loc.y as f64 + outer.size.h as f64 * 0.5,
             ));
-            if self.output_index_at_point(center) != Some(dock_oi) {
+            let Some(oi) = self.output_index_at_point(center) else {
                 continue;
-            }
-            if let Some(new_outer_loc) = shift_rect_into_usable(outer, usable, dock_edge) {
-                let dx = new_outer_loc.x - outer.loc.x;
-                let dy = new_outer_loc.y - outer.loc.y;
-                let old_dmg = self.views[idx].damage_bounds(&self.theme, &self.rc);
+            };
+            let Some(new_usable) = self.outputs.get(oi).map(|out| out.usable_area) else {
+                continue;
+            };
+            let old_usable = old_usables.get(oi).copied().unwrap_or(new_usable);
+            let edge = if oi == dock_oi {
+                dock_edge
+            } else {
+                None
+            };
+            let Some(new_outer) =
+                relocate_outer_for_usable_change(outer, old_usable, new_usable, edge)
+            else {
+                continue;
+            };
+            let old_dmg = self.views[idx].damage_bounds(&self.theme, &self.rc);
+            if new_outer.size != outer.size {
+                let metrics = self.views[idx].ssd_metrics(&self.theme, &self.rc);
+                let client = outer_to_client_rect(new_outer, metrics);
+                let active = Some(self.views[idx].id) == self.active_view_id;
+                self.views[idx].location = client.loc;
+                self.views[idx].constrained_outer = Some(new_outer);
+                self.views[idx].send_configure(active, Some(client.size));
+                self.views[idx].mark_ssd_dirty();
+            } else {
+                let dx = new_outer.loc.x - outer.loc.x;
+                let dy = new_outer.loc.y - outer.loc.y;
                 self.views[idx].location =
                     Point::from((self.views[idx].location.x + dx, self.views[idx].location.y + dy));
-                let new_dmg = self.views[idx].damage_bounds(&self.theme, &self.rc);
-                self.views[idx].last_damage_bounds = Some(new_dmg);
-                self.mark_rect_dirty(old_dmg);
-                self.mark_rect_dirty(new_dmg);
             }
+            let new_dmg = self.views[idx].damage_bounds(&self.theme, &self.rc);
+            self.views[idx].last_damage_bounds = Some(new_dmg);
+            self.mark_rect_dirty(old_dmg);
+            self.mark_rect_dirty(new_dmg);
         }
     }
 

@@ -35,8 +35,8 @@ pub use config::{
     MAX_DOCKAPP_SIZE, MIN_DOCKAPP_SIZE, normalize_dockapp_name,
 };
 pub use layout::{
-    dock_rect_for, dock_snap_edge, nearest_dock_position, reserve_dock_usable_area,
-    shift_rect_into_usable, tile_rect_at,
+    dock_rect_for, dock_snap_edge, nearest_dock_position, relocate_outer_for_usable_change,
+    reserve_dock_usable_area, shift_rect_into_usable, tile_rect_at,
 };
 use runtime::{DockappInstance, DockappWorkerPool};
 

@@ -224,8 +224,16 @@ fn all_six_dockapp_modules_load_render_run_mpsc_drag_and_shift_windows() {
     std::thread::sleep(Duration::from_millis(80));
     let _ = state.dockapps.tick(Instant::now() + Duration::from_secs(2), &state.theme);
 
-    // Place a floating window touching the left edge, then drag the dock to left-quarter.
+    // Place a floating window touching the left edge, and one resting on the
+    // right usable edge (the old dock inset). Drag the dock to left-quarter.
     let vid = add_window(&mut state, 10, 120, 300, 200);
+    let vid_right = add_window(&mut state, 0, 80, 300, 180);
+    {
+        let v = state.views.iter_mut().find(|v| v.id == vid_right).unwrap();
+        let outer = v.outer_geometry(&state.theme, &state.rc);
+        let usable_right = state.outputs[0].usable_area.loc.x + state.outputs[0].usable_area.size.w;
+        v.location.x += usable_right - (outer.loc.x + outer.size.w);
+    }
     state.start_dock_drag(Point::new(1248.0, 360.0));
     state.update_dock_drag(Point::new(8.0, 180.0));
     let expected_snap = dock_rect_for(
@@ -251,6 +259,15 @@ fn all_six_dockapp_modules_load_render_run_mpsc_drag_and_shift_windows() {
         outer.loc.x >= 80,
         "expected window outer.x >= 80 after dock moved left, got {}",
         outer.loc.x
+    );
+    let v_right = state.views.iter().find(|v| v.id == vid_right).unwrap();
+    let outer_right = v_right.outer_geometry(&state.theme, &state.rc);
+    let screen_right =
+        state.outputs[0].logical_geometry().loc.x + state.outputs[0].logical_geometry().size.w;
+    assert_eq!(
+        outer_right.loc.x + outer_right.size.w,
+        screen_right,
+        "window resting on the old right inset should follow the released edge"
     );
 
     // Clean teardown joins worker threads before dlclose.

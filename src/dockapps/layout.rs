@@ -238,6 +238,68 @@ pub fn shift_rect_into_usable(
     }
 }
 
+/// Move or resize `outer` when the dock's reserved edge changes.
+///
+/// A window resting on a usable edge follows that edge, so leaving a side gives
+/// the old inset back and arriving on a side takes `tile_size + resistance`.
+/// A window that filled the old usable on an axis is fitted to the new usable.
+/// `dock_edge` then pushes anything still overlapping the new reserved strip.
+pub fn relocate_outer_for_usable_change(
+    outer: Rectangle<i32, Logical>,
+    old_usable: Rectangle<i32, Logical>,
+    new_usable: Rectangle<i32, Logical>,
+    dock_edge: Option<DockEdge>,
+) -> Option<Rectangle<i32, Logical>> {
+    const SLACK: i32 = 1;
+    if old_usable == new_usable && dock_edge.is_none() {
+        return None;
+    }
+    let mut next = outer;
+    let old_left = old_usable.loc.x;
+    let old_top = old_usable.loc.y;
+    let old_right = old_left.saturating_add(old_usable.size.w);
+    let old_bottom = old_top.saturating_add(old_usable.size.h);
+    let new_left = new_usable.loc.x;
+    let new_top = new_usable.loc.y;
+    let new_right = new_left.saturating_add(new_usable.size.w);
+    let new_bottom = new_top.saturating_add(new_usable.size.h);
+
+    let touch_left = (next.loc.x - old_left).abs() <= SLACK;
+    let touch_right = (next.loc.x.saturating_add(next.size.w) - old_right).abs() <= SLACK;
+    let touch_top = (next.loc.y - old_top).abs() <= SLACK;
+    let touch_bottom = (next.loc.y.saturating_add(next.size.h) - old_bottom).abs() <= SLACK;
+
+    if touch_left && touch_right {
+        next.loc.x = new_left;
+        next.size.w = new_usable.size.w.max(1);
+    } else if touch_left {
+        next.loc.x += new_left - old_left;
+    } else if touch_right {
+        next.loc.x += new_right - old_right;
+    }
+
+    if touch_top && touch_bottom {
+        next.loc.y = new_top;
+        next.size.h = new_usable.size.h.max(1);
+    } else if touch_top {
+        next.loc.y += new_top - old_top;
+    } else if touch_bottom {
+        next.loc.y += new_bottom - old_bottom;
+    }
+
+    if let Some(edge) = dock_edge {
+        if let Some(loc) = shift_rect_into_usable(next, new_usable, edge) {
+            next.loc = loc;
+        }
+    }
+
+    if next.loc != outer.loc || next.size != outer.size {
+        Some(next)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -323,5 +385,66 @@ mod tests {
             shift_rect_into_usable(rect(100, 400, 200, 200), bot_u, DockEdge::Bottom),
             Some(Point::new(100, 326))
         );
+    }
+
+    #[test]
+    fn moving_the_dock_to_another_edge_follows_and_clears_resistance() {
+        let base = rect(0, 0, 1280, 720);
+        let old_u = reserve_dock_usable_area(base, DockEdge::Right, 64, 16);
+        let new_u = reserve_dock_usable_area(base, DockEdge::Left, 64, 16);
+        assert_eq!(old_u, rect(0, 0, 1200, 720));
+        assert_eq!(new_u, rect(80, 0, 1200, 720));
+
+        let flush_right = relocate_outer_for_usable_change(
+            rect(900, 100, 300, 200),
+            old_u,
+            new_u,
+            Some(DockEdge::Left),
+        )
+        .expect("window on the old right inset moves");
+        assert_eq!(flush_right.loc, Point::new(980, 100));
+        assert_eq!(flush_right.loc.x + flush_right.size.w, 1280);
+
+        let flush_left = relocate_outer_for_usable_change(
+            rect(0, 40, 200, 100),
+            old_u,
+            new_u,
+            Some(DockEdge::Left),
+        )
+        .expect("window on the screen edge clears the new dock");
+        assert_eq!(flush_left.loc.x, 80);
+
+        let overlap = relocate_outer_for_usable_change(
+            rect(20, 200, 100, 100),
+            old_u,
+            new_u,
+            Some(DockEdge::Left),
+        )
+        .expect("overlap with the new strip is pushed");
+        assert_eq!(overlap.loc.x, 80);
+
+        assert!(
+            relocate_outer_for_usable_change(
+                rect(400, 200, 100, 100),
+                old_u,
+                new_u,
+                Some(DockEdge::Left)
+            )
+            .is_none()
+        );
+
+        let filled = relocate_outer_for_usable_change(old_u, old_u, new_u, Some(DockEdge::Left))
+            .expect("work-area-sized window tracks the new usable rect");
+        assert_eq!(filled, new_u);
+
+        let top_u = reserve_dock_usable_area(base, DockEdge::Top, 64, 16);
+        let from_left = relocate_outer_for_usable_change(
+            rect(80, 0, 200, 100),
+            new_u,
+            top_u,
+            Some(DockEdge::Top),
+        )
+        .expect("left inset is released and the top inset is taken");
+        assert_eq!(from_left.loc, Point::new(0, 80));
     }
 }
