@@ -105,7 +105,7 @@ Gefach вдохновлялся **Openbox** — лёгкий, быстрый и 
 - **Адаптивный синк.** `<core><adaptiveSync value="yes" notify="yes"/>` (оба по умолчанию `no`) включает DRM `VRR_ENABLED` только на выходе, который целиком закрывает видимое несвёрнутое полноэкранное окно, и может отправлять D-Bus уведомление при переключении.
 - **Burn-my-window.** Необязательный глобальный блок `<burnMyWindow>` с независимыми переключателями `<enable-on-open>` и `<enable-on-close>` (оба по умолчанию `no`) анимирует открытие и закрытие окон Wayland и Xwayland с `<theme>`: `fire` (плавный огонь, по умолчанию), `doom-fire`, `rgbwarp`, `incinerate`, `matrix`, `glide`, `broken-glass`, `apparition` или `aperture-panels` за `<duration>600</duration>` мс (максимум `10000`) в GLES2 и программном рендерерах.
 - **Текстурные и посторонние рамки окон.** `window.active.border`, `window.inactive.border` и `dockapp.border` поддерживают `type="color|texture|sidecolor"`, PNG-текстуры (Unix-путь или base64 PNG) с 3 режимами заполнения и отдельные цвета для каждой стороны (`color-up`, `color-down`, `color-left`, `color-right`).
-- **Докапы в стиле Window Maker.** Необязательный глобальный блок `<dockapps>` подгружает модули `gefach-dockapp-<name>` той же версии в единый рантайм с общим пулом воркеров `mpsc`, поддерживает 20 стартовых позиций, перетаскивание с общим `snap_overlay`, суммарный `resistance` и 6 модулей (`gfclock`, `gfsystemtray`, `gfinfo`, `gfeyes`, `gfscreensaver`, `gfmix`).
+- **Докапы в стиле Window Maker.** Необязательный глобальный блок `<dockapps>` подгружает модули `gefach-dockapp-<name>` той же версии в единый рантайм с общим пулом воркеров `mpsc`, поддерживает 20 стартовых позиций, перетаскивание с общим `snap_overlay`, суммарный `resistance` и 6 модулей (`gfclock`, `gfsystemtray`, `gfinfo`, `gfeyes`, `gfscreensaver`, `gfmix`). `<dockapps behavior>` задаётся словом: `reserve` (по умолчанию) освобождает край и сдвигает окно, лежащее на уже сдвинутом; `below` рисует док под окнами без резерва; `above` — над окнами без резерва.
 - **Заставка при входе.** Пока первый клиент не закоммитил буфер после входа, Gefach рисует вращающийся ASCII-пончик вместо пустого фона и навсегда отключает заставку после первого клиентского буфера.
 - **Бэкенды DRM/KMS, Winit и Headless**, серверные рамки (SSD), прилипание и правила окон, меню в стиле Openbox, утилита уведомлений `gefnag` и современные Wayland-протоколы: `wp_viewport`, синхронизируемый `wl_subsurface` (`set_sync`/`set_desync`, `place_above`/`place_below`), `wp_fractional_scale_v1`, `wp_cursor_shape_v1`, `ext_session_lock_v1`, `ext_image_copy_capture_v1`, `ext_workspace_manager_v1`, `zwlr_foreign_toplevel_manager_v1`, `zwlr_data_control_v1` / `ext_data_control_v1`, `wp_tearing_control_v1`, `wp_drm_lease_device_v1`, `zwlr_gamma_control_manager_v1`, `zwlr_output_manager_v1`, `zwlr_screencopy_manager_v1` и `zwlr_layer_shell_v1`.
 
@@ -396,10 +396,11 @@ sudo ./install.sh          # или: ./install.sh --user-only
 | `size` | `64` | Размер стороны квадратного докапа в пикселях (`24..=256`). |
 | `position` | `right-center` | Стартовое положение дока — одно из 20 (4 середины: `top-center`, `bottom-center`, `left-center`, `right-center`; 8 на 1/4 и 3/4: `{top,bottom,left,right}-{quarter,three-quarters}`; 8 по краям: `{top,bottom,left,right}-{start,end}`). |
 | `output` | основной | Имя целевого монитора. |
-| `resistance` | `0` | Дополнительный отступ от дока: резервирует `size + resistance` у края дока и суммируется с обычным `screenEdgeStrength` окон. |
+| `resistance` | `0` | Дополнительный отступ от дока. При `behavior="reserve"` резервирует `size + resistance` у края дока и суммируется с обычным `screenEdgeStrength` окон. |
 | `gap` | `0` | Зазор между докапами в пикселях. |
+| `behavior` | `reserve` | `reserve` — док освобождает край и сдвигает окна. `below` — док всегда под окнами, без резерва. `above` — док всегда над окнами, без резерва. Также принимаются `resist`, `resize`, `windows`, `default`; `under`, `bottom`; `over`, `top`. |
 
-Док можно перетаскивать ЛКМ (после порога смещения), средней кнопкой мыши или `Alt`/`Super` + ЛКМ на любую сторону и монитор — используется тот же `snap_overlay`, что и для окон. После переноса плавающие, тайловые и максимизированные окна смещаются под новый отступ. Положение после перетаскивания не сохраняется на следующую сессию.
+Док можно перетаскивать ЛКМ (после порога смещения), средней кнопкой мыши или `Alt`/`Super` + ЛКМ на любую сторону и монитор — используется тот же `snap_overlay`, что и для окон. При `behavior="reserve"` после переноса плавающие, тайловые и максимизированные окна смещаются под новый отступ, в том числе окно, лежащее на уже сдвинутом. `behavior="below"` и `behavior="above"` геометрию окон не трогают. Положение после перетаскивания не сохраняется на следующую сессию.
 
 Доступные модули:
 
@@ -411,7 +412,7 @@ sudo ./install.sh          # или: ./install.sh --user-only
 - `gfmix` — микшер громкости в духе `wmix` (ручка и LED-шкала через `wpctl`/`pactl`/`amixer`; `step="5"`, колесо меняет громкость, ПКМ или клик по заголовку переключает mute).
 
 ```xml
-<dockapps enabled="yes" size="64" position="right-center" resistance="8" gap="2">
+<dockapps enabled="yes" size="64" position="right-center" resistance="8" gap="2" behavior="reserve">
   <dockapp name="gfclock" format="24h" />
   <dockapp name="gfsystemtray" gradient-start-offset="0x14161a" gradient-end-offset="0xf0eeea" />
   <dockapp name="gfinfo" />

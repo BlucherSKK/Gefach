@@ -435,6 +435,32 @@ fn emit_view_items(
     }
 }
 
+fn push_dockapps(
+    items: &mut Vec<RenderItem>,
+    state: &crate::state::GefachState,
+    out_idx: usize,
+    out_loc: Point<i32, Logical>,
+    viewport: Rectangle<i32, Logical>,
+) {
+    if !state.dockapps.is_visible() {
+        return;
+    }
+    let to_local = |pt: Point<i32, Logical>| Point::new(pt.x - out_loc.x, pt.y - out_loc.y);
+    let drag_offset = state.dock_drag.map(|d| {
+        let cur_x = state.cursor_pos.x.round() as i32;
+        let cur_y = state.cursor_pos.y.round() as i32;
+        (cur_x - d.start_cursor.x.round() as i32, cur_y - d.start_cursor.y.round() as i32)
+    });
+    for (buf, tile_rect) in state.dockapps.tile_buffers() {
+        let draw_loc = match drag_offset {
+            Some((dx, dy)) => Point::new(tile_rect.loc.x + dx, tile_rect.loc.y + dy),
+            None if state.dockapps.output_index == out_idx => tile_rect.loc,
+            None => continue,
+        };
+        push_pixel_culled(items, viewport, buf.clone(), to_local(draw_loc), tile_rect.size);
+    }
+}
+
 /// Build an ordered back-to-front list of `RenderItem`s in output-local logical coordinates.
 pub fn collect_output_render_items(
     state: &mut GefachState,
@@ -535,6 +561,12 @@ pub fn collect_output_render_items(
             out_loc,
             viewport,
         );
+    }
+
+    // Dockapps under windows. A drag still paints above so the dock stays visible.
+    let dock_above = state.rc.dockapps.behavior.draws_above() || state.dock_drag.is_some();
+    if occluding.is_none() && !dock_above {
+        push_dockapps(&mut items, state, out_idx, out_loc, viewport);
     }
 
     // 4. Views (back-to-front: Bottom -> Normal -> Top) using split borrows (zero config clones!)
@@ -688,27 +720,9 @@ pub fn collect_output_render_items(
     // 6. Top layer-shell surfaces (e.g. Waybar)
     push_layers(&mut items, Layer::Top);
 
-    // 6b. Window Maker-style dockapps (skipped if occluded by fullscreen window)
-    if occluding.is_none() && state.dockapps.is_visible() {
-        let drag_offset = state.dock_drag.map(|d| {
-            let cur_x = state.cursor_pos.x.round() as i32;
-            let cur_y = state.cursor_pos.y.round() as i32;
-            (cur_x - d.start_cursor.x.round() as i32, cur_y - d.start_cursor.y.round() as i32)
-        });
-        for (buf, tile_rect) in state.dockapps.tile_buffers() {
-            let draw_loc = match drag_offset {
-                Some((dx, dy)) => Point::new(tile_rect.loc.x + dx, tile_rect.loc.y + dy),
-                None if state.dockapps.output_index == out_idx => tile_rect.loc,
-                None => continue,
-            };
-            push_pixel_culled(
-                &mut items,
-                viewport,
-                buf.clone(),
-                to_local(draw_loc),
-                tile_rect.size,
-            );
-        }
+    // 6b. Dockapps above windows (reserve and above). Below paints earlier.
+    if occluding.is_none() && dock_above {
+        push_dockapps(&mut items, state, out_idx, out_loc, viewport);
     }
 
     // Override-redirect X windows (menus, tooltips) sit above panels.

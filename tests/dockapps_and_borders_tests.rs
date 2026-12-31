@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use gefach::config::rcxml::RcXml;
 use gefach::dockapps::{
-    DockAnchor, DockEdge, DockPosition, dock_rect_for, reserve_dock_usable_area,
+    DockAnchor, DockBehavior, DockEdge, DockPosition, dock_rect_for, reserve_dock_usable_area,
 };
 use gefach::output::{OutputModeInfo, OutputState};
 use gefach::render::collect_output_render_items;
@@ -127,6 +127,7 @@ fn rcxml_parses_border_overwrites_and_dockapps() {
     );
     assert_eq!(rc.dockapps.resistance, 12);
     assert_eq!(rc.dockapps.gap, 4);
+    assert_eq!(rc.dockapps.behavior, gefach::dockapps::DockBehavior::Reserve);
     assert_eq!(rc.dockapps.items.len(), 6);
     assert_eq!(rc.dockapps.items[4].name, "gfscreensaver");
     assert_eq!(rc.dockapps.items[4].params, vec![("style".to_string(), "donut".to_string())]);
@@ -139,6 +140,25 @@ fn rcxml_parses_border_overwrites_and_dockapps() {
     assert_eq!(theme.dockapp.font_color, Rgba::rgb(0xf0, 0xf0, 0xf0));
     assert_eq!(theme.dockapp.font_size, Some(9.0));
     assert_eq!(theme.dockapp.border_width, 2);
+}
+
+#[test]
+fn rcxml_parses_dockapps_behavior() {
+    let mut rc = RcXml::default();
+    rc.merge_xml(
+        r#"<gefach_config><dockapps behavior="below"><dockapp name="gfclock"/></dockapps></gefach_config>"#,
+    )
+    .unwrap();
+    assert_eq!(rc.dockapps.behavior, DockBehavior::Below);
+    assert!(!rc.dockapps.behavior.reserves());
+
+    rc.merge_xml(
+        r#"<gefach_config><dockapps><behavior>above</behavior><dockapp name="gfeyes"/></dockapps></gefach_config>"#,
+    )
+    .unwrap();
+    assert_eq!(rc.dockapps.behavior, DockBehavior::Above);
+    assert!(rc.dockapps.behavior.draws_above());
+    assert!(!rc.dockapps.behavior.reserves());
 }
 
 #[test]
@@ -228,6 +248,16 @@ fn all_six_dockapp_modules_load_render_run_mpsc_drag_and_shift_windows() {
     // right usable edge (the old dock inset). Drag the dock to left-quarter.
     let vid = add_window(&mut state, 10, 120, 300, 200);
     let vid_right = add_window(&mut state, 0, 80, 300, 180);
+    // Sits on `vid` but is inset from every usable edge, the way Firefox sits on Kate.
+    let vid_stack = add_window(&mut state, 120, 180, 80, 60);
+    let stack_before = state
+        .views
+        .iter()
+        .find(|v| v.id == vid_stack)
+        .unwrap()
+        .frame_geometry(&state.theme, &state.rc)
+        .loc
+        .x;
     {
         let v = state.views.iter_mut().find(|v| v.id == vid_right).unwrap();
         let outer = v.outer_geometry(&state.theme, &state.rc);
@@ -268,6 +298,18 @@ fn all_six_dockapp_modules_load_render_run_mpsc_drag_and_shift_windows() {
         outer_right.loc.x + outer_right.size.w,
         screen_right,
         "window resting on the old right inset should follow the released edge"
+    );
+    let stack_after = state
+        .views
+        .iter()
+        .find(|v| v.id == vid_stack)
+        .unwrap()
+        .frame_geometry(&state.theme, &state.rc)
+        .loc
+        .x;
+    assert!(
+        stack_after > stack_before,
+        "window stacked on a shifted window should follow it, {stack_before} -> {stack_after}"
     );
 
     // Clean teardown joins worker threads before dlclose.

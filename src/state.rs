@@ -48,7 +48,8 @@ use crate::config::{ensure_user_config_initialized, find_config_file};
 use crate::cycle::{CycleEntry, CycleState, SwitcherRestore, classic_icon_px};
 use crate::dockapps::{
     DockDragState, DockEdge, DockappManager, PendingDockPress, dock_rect_for, dock_snap_edge,
-    nearest_dock_position, relocate_outer_for_usable_change, reserve_dock_usable_area,
+    follow_stacked_outer, nearest_dock_position, relocate_outer_for_usable_change,
+    reserve_dock_usable_area,
 };
 use crate::icons::AppIconCache;
 use crate::input::cursor::CursorManager;
@@ -898,10 +899,16 @@ impl GefachState {
             }
             out.usable_area = usable;
         }
+        let mut donors: Vec<(Rectangle<i32, Logical>, Rectangle<i32, Logical>)> = Vec::new();
         if !changed_outputs.is_empty() {
             let active_id = self.active_view_id;
             for view_idx in 0..self.views.len() {
-                let Some(old_bounds) = self.views[view_idx].constrained_outer else {
+                let fitted = self.views[view_idx].fullscreen
+                    || self.views[view_idx].maximized.is_both()
+                    || self.views[view_idx].tiled.is_some();
+                let Some(old_bounds) = self.views[view_idx].constrained_outer.or_else(|| {
+                    fitted.then(|| self.views[view_idx].frame_geometry(&self.theme, &self.rc))
+                }) else {
                     continue;
                 };
                 let center = Point::from((
@@ -930,8 +937,10 @@ impl GefachState {
                     view.constrained_outer = Some(new_usable);
                     if old_bounds != new_usable {
                         view.location = client.loc;
+                        view.hold_client_position = true;
                         view.send_configure(Some(view.id) == active_id, Some(client.size));
                         view.mark_ssd_dirty();
+                        donors.push((old_bounds, new_usable));
                     }
                 } else if let Some(edge) = view.tiled {
                     let metrics = view.ssd_metrics(&self.theme, &self.rc);
@@ -940,8 +949,10 @@ impl GefachState {
                     view.constrained_outer = Some(outer);
                     if old_bounds != outer {
                         view.location = client.loc;
+                        view.hold_client_position = true;
                         view.send_configure(Some(view.id) == active_id, Some(client.size));
                         view.mark_ssd_dirty();
+                        donors.push((old_bounds, outer));
                     }
                 } else {
                     view.constrained_outer = None;
@@ -950,7 +961,7 @@ impl GefachState {
         }
         let cur = self.cursor_pos;
         let _ = self.clamp_cursor(cur);
-        self.shift_views_for_dock_resistance(&old_usables);
+        self.shift_views_for_dock_resistance(&old_usables, &donors);
         self.mark_desktop_dirty();
         notify_output_managers(self);
     }
@@ -2671,9 +2682,16 @@ impl GefachState {
     /// Windows resting on the old usable edge follow it, so the previous side
     /// gives its `size + resistance` inset back and the new side takes it.
     /// Windows that merely overlap the new strip are pushed clear.
-    pub fn shift_views_for_dock_resistance(&mut self, old_usables: &[Rectangle<i32, Logical>]) {
+    pub fn shift_views_for_dock_resistance(
+        &mut self,
+        old_usables: &[Rectangle<i32, Logical>],
+        donors: &[(Rectangle<i32, Logical>, Rectangle<i32, Logical>)],
+    ) {
         let dock_oi = self.dockapps.output_index;
-        let dock_edge = self.dockapps.is_visible().then_some(self.dockapps.position.edge);
+        let dock_edge = (self.dockapps.is_visible() && self.dockapps.config.behavior.reserves())
+            .then_some(self.dockapps.position.edge);
+        let mut moved: Vec<(Rectangle<i32, Logical>, Rectangle<i32, Logical>)> = donors.to_vec();
+        let mut updated = vec![false; self.views.len()];
         for idx in 0..self.views.len() {
             if self.views[idx].fullscreen
                 || self.views[idx].maximized.is_both()
@@ -2684,7 +2702,7 @@ impl GefachState {
             {
                 continue;
             }
-            let outer = self.views[idx].outer_geometry(&self.theme, &self.rc);
+            let outer = self.views[idx].frame_geometry(&self.theme, &self.rc);
             let center = Point::from((
                 outer.loc.x as f64 + outer.size.w as f64 * 0.5,
                 outer.loc.y as f64 + outer.size.h as f64 * 0.5,
@@ -2706,31 +2724,77 @@ impl GefachState {
             else {
                 continue;
             };
-            let old_dmg = self.views[idx].damage_bounds(&self.theme, &self.rc);
-            if new_outer.size != outer.size {
-                let metrics = self.views[idx].ssd_metrics(&self.theme, &self.rc);
-                let client = outer_to_client_rect(new_outer, metrics);
-                let active = Some(self.views[idx].id) == self.active_view_id;
-                self.views[idx].location = client.loc;
-                self.views[idx].constrained_outer = Some(new_outer);
-                self.views[idx].send_configure(active, Some(client.size));
-                self.views[idx].mark_ssd_dirty();
-            } else {
-                let dx = new_outer.loc.x - outer.loc.x;
-                let dy = new_outer.loc.y - outer.loc.y;
-                self.views[idx].location =
-                    Point::from((self.views[idx].location.x + dx, self.views[idx].location.y + dy));
-            }
-            let new_dmg = self.views[idx].damage_bounds(&self.theme, &self.rc);
-            self.views[idx].last_damage_bounds = Some(new_dmg);
-            self.mark_rect_dirty(old_dmg);
-            self.mark_rect_dirty(new_dmg);
+            self.apply_dock_outer(idx, outer, new_outer);
+            moved.push((outer, new_outer));
+            updated[idx] = true;
         }
+        // A window stacked on one that already moved (Firefox over a snapped Kate,
+        // in either order) is not itself flush with the usable edge, so the pass
+        // above leaves it where it was. Follow the window under its center.
+        let donors_now = moved;
+        for idx in 0..self.views.len() {
+            if updated[idx]
+                || self.views[idx].fullscreen
+                || self.views[idx].maximized.is_both()
+                || self.views[idx].tiled.is_some()
+                || !self.views[idx].placed
+                || self.views[idx].minimized
+                || self.views[idx].fixed_position
+            {
+                continue;
+            }
+            let outer = self.views[idx].frame_geometry(&self.theme, &self.rc);
+            let mut best: Option<(i64, Rectangle<i32, Logical>)> = None;
+            for (old, new) in &donors_now {
+                let Some(followed) = follow_stacked_outer(outer, *old, *new) else {
+                    continue;
+                };
+                let area = old.intersection(outer).map(|hit| hit.size.w as i64 * hit.size.h as i64);
+                let Some(area) = area else {
+                    continue;
+                };
+                if best.as_ref().is_none_or(|(best_area, _)| area > *best_area) {
+                    best = Some((area, followed));
+                }
+            }
+            if let Some((_, new_outer)) = best {
+                self.apply_dock_outer(idx, outer, new_outer);
+            }
+        }
+    }
+
+    fn apply_dock_outer(
+        &mut self,
+        idx: usize,
+        outer: Rectangle<i32, Logical>,
+        new_outer: Rectangle<i32, Logical>,
+    ) {
+        let old_dmg = self.views[idx].damage_bounds(&self.theme, &self.rc);
+        self.views[idx].hold_client_position = true;
+        if new_outer.size != outer.size {
+            let metrics = self.views[idx].ssd_metrics(&self.theme, &self.rc);
+            let client = outer_to_client_rect(new_outer, metrics);
+            let active = Some(self.views[idx].id) == self.active_view_id;
+            self.views[idx].location = client.loc;
+            self.views[idx].constrained_outer = Some(new_outer);
+            self.views[idx].send_configure(active, Some(client.size));
+            self.views[idx].mark_ssd_dirty();
+        } else {
+            let dx = new_outer.loc.x - outer.loc.x;
+            let dy = new_outer.loc.y - outer.loc.y;
+            self.views[idx].location =
+                Point::from((self.views[idx].location.x + dx, self.views[idx].location.y + dy));
+        }
+        let new_dmg = self.views[idx].damage_bounds(&self.theme, &self.rc);
+        self.views[idx].last_damage_bounds = Some(new_dmg);
+        self.mark_rect_dirty(old_dmg);
+        self.mark_rect_dirty(new_dmg);
     }
 
     pub fn start_move(&mut self, view_id: u64) {
         self.drop_center_hold(view_id);
         if let Some(idx) = self.view_index_by_id(view_id) {
+            self.views[idx].hold_client_position = false;
             self.interactive_move = Some(InteractiveMove {
                 view_id,
                 start_cursor: self.cursor_pos,
@@ -2746,6 +2810,7 @@ impl GefachState {
         self.drop_center_hold(view_id);
         if let Some(idx) = self.view_index_by_id(view_id) {
             self.views[idx].constrained_outer = None;
+            self.views[idx].hold_client_position = false;
             let client = self.views[idx].client_geometry();
             self.interactive_resize = Some(InteractiveResize {
                 view_id,

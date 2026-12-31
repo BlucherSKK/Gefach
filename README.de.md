@@ -105,7 +105,7 @@ Gefach ist inspiriert von **Openbox** — schlank, schnell und über klares XML 
 - **Adaptive Sync.** `<core><adaptiveSync value="yes" notify="yes"/>` (beide Vorgabe `no`) schaltet DRM `VRR_ENABLED` nur für einen Ausgang ein, den ein sichtbares, nicht eingerolltes Vollbildfenster bedeckt, und kann bei Statuswechsel eine D-Bus-Sitzungsmeldung senden.
 - **Burn-my-window.** Ein optionaler Top-Level-Block `<burnMyWindow>` mit unabhängigen Schaltern `<enable-on-open>` und `<enable-on-close>` (beide standardmäßig `no`) animiert das Öffnen und Schließen von Wayland- und Xwayland-Fenstern mit `<theme>` als `fire` (glattes Feuer, Standard), `doom-fire`, `rgbwarp`, `incinerate`, `matrix`, `glide`, `broken-glass`, `apparition` oder `aperture-panels` über `<duration>600</duration>` ms (bis `10000`) im GLES2- und Software-Renderer.
 - **Texturierte & seitenspezifische Fensterrahmen.** `window.active.border`, `window.inactive.border` und `dockapp.border` unterstützen `type="color|texture|sidecolor"`, PNG-Texturen (Unix-Pfad oder Base64-PNG) mit 3 Kachel-Regimen sowie separate Farben pro Seite (`color-up`, `color-down`, `color-left`, `color-right`).
-- **Window-Maker-Dockapps.** Ein optionaler Top-Level-Block `<dockapps>` lädt versionsgleiche `gefach-dockapp-<name>`-Module in derselben Laufzeit über einen gemeinsamen `mpsc`-Worker-Pool — mit 20 Positionen, Drag-and-Drop samt gemeinsamem `snap_overlay`, additiver Kantenresistenz und 6 Modulen (`gfclock`, `gfsystemtray`, `gfinfo`, `gfeyes`, `gfscreensaver`, `gfmix`).
+- **Window-Maker-Dockapps.** Ein optionaler Top-Level-Block `<dockapps>` lädt versionsgleiche `gefach-dockapp-<name>`-Module in derselben Laufzeit über einen gemeinsamen `mpsc`-Worker-Pool — mit 20 Positionen, Drag-and-Drop samt gemeinsamem `snap_overlay`, additiver Kantenresistenz und 6 Modulen (`gfclock`, `gfsystemtray`, `gfinfo`, `gfeyes`, `gfscreensaver`, `gfmix`). `<dockapps behavior>` ist ein Wort: `reserve` (Vorgabe) hält die Kante frei und verschiebt ein Fenster, das auf einem bereits verschobenen liegt; `below` zeichnet das Dock unter Fenstern ohne Reservierung; `above` zeichnet es über Fenstern ohne Reservierung.
 - **Boot-Splash.** Bis der erste Client nach dem Login einen Puffer überträgt, zeichnet Gefach einen rotierenden ASCII-Torus statt eines leeren Hintergrunds und beendet ihn beim ersten Client-Puffer dauerhaft.
 - **DRM/KMS-, Winit- und Headless-Backends**, serverseitige Fensterdekoration (SSD), Snapping und Fensterregeln, Openbox-kompatible Menüs, Benachrichtigungstool `gefnag` sowie moderne Wayland-Protokolle einschließlich `wp_viewport`, synchronisiertem `wl_subsurface` (`set_sync`/`set_desync`, `place_above`/`place_below`), `wp_fractional_scale_v1`, `wp_cursor_shape_v1`, `ext_session_lock_v1`, `ext_image_copy_capture_v1`, `ext_workspace_manager_v1`, `zwlr_foreign_toplevel_manager_v1`, `zwlr_data_control_v1` / `ext_data_control_v1`, `wp_tearing_control_v1`, `wp_drm_lease_device_v1`, `zwlr_gamma_control_manager_v1`, `zwlr_output_manager_v1`, `zwlr_screencopy_manager_v1` und `zwlr_layer_shell_v1`.
 
@@ -396,10 +396,11 @@ Optionaler Top-Level-Block `<dockapps>` (auch `<dockApps>` und `<dock-apps>`), d
 | `size` | `64` | Seitenlänge der quadratischen Dockapp-Kachel in Pixeln (`24..=256`). |
 | `position` | `right-center` | Startposition (eine von 20: 4 Mitten `top-center`, `bottom-center`, `left-center`, `right-center`; 8 Viertel-/Dreiviertel-Punkte `{top,bottom,left,right}-{quarter,three-quarters}`; 8 Ecken `{top,bottom,left,right}-{start,end}`). |
 | `output` | primär | Name des Zielmonitors. |
-| `resistance` | `0` | Zusätzlicher Abstand hinter dem Dock: reserviert `size + resistance` und wird auf `screenEdgeStrength` dieser Kante addiert. |
+| `resistance` | `0` | Zusätzlicher Abstand hinter dem Dock. Bei `behavior="reserve"` reserviert das `size + resistance` und addiert `resistance` auf `screenEdgeStrength` dieser Kante. |
 | `gap` | `0` | Abstand zwischen den Kacheln in Pixeln. |
+| `behavior` | `reserve` | `reserve` hält die Kante frei und verschiebt Fenster. `below` zeichnet das Dock unter Fenstern, ohne Platz zu reservieren. `above` zeichnet das Dock über Fenstern, ohne Platz zu reservieren. Ebenfalls gültig: `resist`, `resize`, `windows`, `default`; `under`, `bottom`; `over`, `top`. |
 
-Das Dock lässt sich mit der linken Maustaste (ab der Ziehschwelle), der mittleren Maustaste oder `Alt`/`Super` + links auf jede Seite und jeden Monitor ziehen und nutzt dieselbe `snap_overlay`-Vorschau wie Fenster. Schwebende, gekachelte und maximierte Fenster werden dabei automatisch in den freien Bereich verschoben. Die neue Position wird nicht über Sitzungen hinweg gespeichert.
+Das Dock lässt sich mit der linken Maustaste (ab der Ziehschwelle), der mittleren Maustaste oder `Alt`/`Super` + links auf jede Seite und jeden Monitor ziehen und nutzt dieselbe `snap_overlay`-Vorschau wie Fenster. Bei `behavior="reserve"` rücken schwebende, gekachelte und maximierte Fenster in den freien Bereich, auch ein Fenster, das auf einem bereits verschobenen liegt. `behavior="below"` und `behavior="above"` lassen die Fenstergeometrie unverändert. Die neue Position wird nicht über Sitzungen hinweg gespeichert.
 
 Verfügbare Module:
 
@@ -411,7 +412,7 @@ Verfügbare Module:
 - `gfmix` — `wmix`-artiger Drehregler mit LED-Pegelanzeige über `wpctl`/`pactl`/`amixer` (`step="5"`, Scrollen regelt Lautstärke, Rechtsklick oder Kopfzeile schaltet stumm).
 
 ```xml
-<dockapps enabled="yes" size="64" position="right-center" resistance="8" gap="2">
+<dockapps enabled="yes" size="64" position="right-center" resistance="8" gap="2" behavior="reserve">
   <dockapp name="gfclock" format="24h" />
   <dockapp name="gfsystemtray" gradient-start-offset="0x14161a" gradient-end-offset="0xf0eeea" />
   <dockapp name="gfinfo" />

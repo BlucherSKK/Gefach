@@ -88,6 +88,9 @@ pub struct View {
     pub hovered_button: Option<TitlebarButton>,
     pub skip_taskbar: bool,
     pub fixed_position: bool,
+    /// Dock resistance just placed this window. Ignore an X11 configure that
+    /// would put it back until the user moves or resizes it.
+    pub hold_client_position: bool,
     pub placed: bool,
     /// The window is attached to an `xdg_toplevel_drag_v1` and must not receive the drop.
     pub dnd_passthrough: bool,
@@ -130,6 +133,7 @@ impl View {
             hovered_button: None,
             skip_taskbar: false,
             fixed_position: false,
+            hold_client_position: false,
             placed: false,
             dnd_passthrough: false,
             modal: false,
@@ -219,6 +223,17 @@ impl View {
 
     pub fn outer_geometry(&self, theme: &Theme, rc: &RcXml) -> Rectangle<i32, Logical> {
         let mut client = self.display_client_geometry(theme, rc);
+        if self.shaded {
+            client.size.h = 0;
+        }
+        self.ssd_metrics(theme, rc).outer_rect(client)
+    }
+
+    /// SSD frame from the client's real geometry, ignoring [`Self::constrained_outer`].
+    /// Dock resistance uses this so a client that has not applied the last configure
+    /// is still measured at the size it is actually drawing.
+    pub fn frame_geometry(&self, theme: &Theme, rc: &RcXml) -> Rectangle<i32, Logical> {
+        let mut client = self.client_geometry();
         if self.shaded {
             client.size.h = 0;
         }

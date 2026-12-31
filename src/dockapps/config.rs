@@ -223,6 +223,41 @@ pub struct DockappEntryConfig {
     pub params: Vec<(String, String)>,
 }
 
+/// How the dock shares the screen with windows.
+///
+/// `Reserve` keeps today's edge inset (`size + resistance`) and asks windows to
+/// clear it. `Below` and `Above` do not reserve space: the dock is painted under
+/// or over windows and does not move them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DockBehavior {
+    #[default]
+    Reserve,
+    Below,
+    Above,
+}
+
+impl DockBehavior {
+    /// Words only. `reserve` keeps the edge, `below` paints under windows,
+    /// `above` paints over them. Numeric `1` / `2` / `3` are not accepted.
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "reserve" | "resist" | "resize" | "windows" | "default" => Some(Self::Reserve),
+            "below" | "under" | "bottom" => Some(Self::Below),
+            "above" | "over" | "top" => Some(Self::Above),
+            _ => None,
+        }
+    }
+
+    pub fn reserves(self) -> bool {
+        matches!(self, Self::Reserve)
+    }
+
+    /// `Below` paints under windows. The other modes paint over them.
+    pub fn draws_above(self) -> bool {
+        !matches!(self, Self::Below)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DockappsConfig {
     pub enabled: bool,
@@ -231,6 +266,7 @@ pub struct DockappsConfig {
     pub output: Option<String>,
     pub resistance: i32,
     pub gap: i32,
+    pub behavior: DockBehavior,
     pub items: Vec<DockappEntryConfig>,
 }
 
@@ -243,6 +279,7 @@ impl Default for DockappsConfig {
             output: None,
             resistance: 0,
             gap: 0,
+            behavior: DockBehavior::Reserve,
             items: Vec::new(),
         }
     }

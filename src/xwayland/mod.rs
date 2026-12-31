@@ -582,10 +582,13 @@ pub fn dispatch(state: &mut GefachState, event: HostEvent) {
                         && !view.maximized.is_any()
                         && view.tiled.is_none()
                         && view.constrained_outer.is_none()
+                        && !view.hold_client_position
                         && moving_id != Some(view.id)
                         && resizing_id != Some(view.id)
                     {
                         view.location = Point::new(x, y);
+                    } else if view.hold_client_position && view.location == Point::new(x, y) {
+                        view.hold_client_position = false;
                     }
                 }
             }
@@ -752,6 +755,17 @@ fn apply_client_size(state: &mut GefachState, id: u32, mask: u16) {
         || state.views[idx].constrained_outer.is_some()
         || moving_id == Some(view_id)
         || resizing_id == Some(view_id);
+    if state.views[idx].hold_client_position && !wm_owned {
+        let same_x = (mask & 1) == 0 || x == state.views[idx].location.x;
+        let same_y = (mask & 2) == 0 || y == state.views[idx].location.y;
+        if same_x && same_y {
+            state.views[idx].hold_client_position = false;
+        } else if let Some(win) = state.xwayland.windows.get_mut(&id) {
+            // The client still has the pre-dock position. Keep the compositor's.
+            win.last_sent = None;
+            return;
+        }
+    }
     if wm_owned {
         if let Some(win) = state.xwayland.windows.get_mut(&id) {
             win.last_sent = None;

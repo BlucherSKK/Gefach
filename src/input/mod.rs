@@ -510,6 +510,15 @@ fn handle_menu_nav(state: &mut GefachState, nav: MenuNav) {
     }
 }
 
+/// `behavior="below"` paints the dock under windows. Pointer events then belong
+/// to the window or popup covering that tile.
+fn dock_hidden_by_window(state: &GefachState, pos: Point<f64, Logical>) -> bool {
+    if state.rc.dockapps.behavior.draws_above() || state.dock_drag.is_some() {
+        return false;
+    }
+    state.view_under(pos).is_some() || state.popup_under(pos).is_some()
+}
+
 fn vt_from_keysym(sym: Keysym) -> Option<i32> {
     let raw = sym.raw();
     if (keysyms::KEY_F1..=keysyms::KEY_F12).contains(&raw) {
@@ -797,7 +806,10 @@ fn handle_pointer_button(
     }
 
     // Intercept clicks/drags on dockapps before routing to windows underneath.
-    if let Some((tile_idx, local)) = state.dockapps.hit_test(pos) {
+    // `behavior="below"` leaves the dock under windows, so a window or popup wins.
+    if !dock_hidden_by_window(state, pos)
+        && let Some((tile_idx, local)) = state.dockapps.hit_test(pos)
+    {
         state.dismiss_grabbed_popups();
         let mods = Modifiers::from_state(&state.seat.keyboard.modifier_state());
         if mouse_btn == MouseButton::Middle
@@ -928,7 +940,9 @@ fn handle_pointer_axis(
     chord.on_pointer_activity();
     state.mod_chord_dirty = chord.dirty;
 
-    if let Some((tile_idx, local)) = state.dockapps.hit_test(state.cursor_pos) {
+    if !dock_hidden_by_window(state, state.cursor_pos)
+        && let Some((tile_idx, local)) = state.dockapps.hit_test(state.cursor_pos)
+    {
         if state.dockapps.on_pointer_scroll(
             tile_idx,
             local,

@@ -300,6 +300,88 @@ pub fn relocate_outer_for_usable_change(
     }
 }
 
+/// How far a stacked window may sit inside a moved window and still count as
+/// attached to that edge. Kate's server frame and Firefox's client frame differ
+/// by more than a pixel when the two windows cover each other.
+const STACK_EDGE_SLACK: i32 = 48;
+
+fn overlap_area(a: Rectangle<i32, Logical>, b: Rectangle<i32, Logical>) -> i64 {
+    let Some(hit) = a.intersection(b) else {
+        return 0;
+    };
+    (hit.size.w as i64).saturating_mul(hit.size.h as i64)
+}
+
+/// A window whose center lies on `donor_old` follows that window's dock shift.
+///
+/// Edges within [`STACK_EDGE_SLACK`] keep their inset, so a window covering the
+/// same area resizes with it. A window strictly inside follows the donor's
+/// top-left, which keeps a stack together when the reserved edge moves.
+pub fn follow_stacked_outer(
+    outer: Rectangle<i32, Logical>,
+    donor_old: Rectangle<i32, Logical>,
+    donor_new: Rectangle<i32, Logical>,
+) -> Option<Rectangle<i32, Logical>> {
+    if overlap_area(outer, donor_old) == 0 {
+        return None;
+    }
+    let center = Point::new(
+        outer.loc.x.saturating_add(outer.size.w / 2),
+        outer.loc.y.saturating_add(outer.size.h / 2),
+    );
+    if !donor_old.contains(center) {
+        return None;
+    }
+    let old_right = donor_old.loc.x.saturating_add(donor_old.size.w);
+    let old_bottom = donor_old.loc.y.saturating_add(donor_old.size.h);
+    let new_right = donor_new.loc.x.saturating_add(donor_new.size.w);
+    let new_bottom = donor_new.loc.y.saturating_add(donor_new.size.h);
+    let dx = donor_new.loc.x.saturating_sub(donor_old.loc.x);
+    let dy = donor_new.loc.y.saturating_sub(donor_old.loc.y);
+    let dr = new_right.saturating_sub(old_right);
+    let db = new_bottom.saturating_sub(old_bottom);
+
+    let attach_left = (outer.loc.x - donor_old.loc.x).abs() <= STACK_EDGE_SLACK;
+    let attach_right =
+        (outer.loc.x.saturating_add(outer.size.w) - old_right).abs() <= STACK_EDGE_SLACK;
+    let attach_top = (outer.loc.y - donor_old.loc.y).abs() <= STACK_EDGE_SLACK;
+    let attach_bottom =
+        (outer.loc.y.saturating_add(outer.size.h) - old_bottom).abs() <= STACK_EDGE_SLACK;
+
+    let mut next = outer;
+    if attach_left && attach_right {
+        let inset_l = outer.loc.x.saturating_sub(donor_old.loc.x);
+        let inset_r = old_right.saturating_sub(outer.loc.x.saturating_add(outer.size.w));
+        next.loc.x = donor_new.loc.x.saturating_add(inset_l);
+        next.size.w = donor_new.size.w.saturating_sub(inset_l).saturating_sub(inset_r).max(1);
+    } else if attach_left {
+        next.loc.x = next.loc.x.saturating_add(dx);
+    } else if attach_right {
+        next.loc.x = next.loc.x.saturating_add(dr);
+    } else {
+        next.loc.x = next.loc.x.saturating_add(dx);
+    }
+
+    if attach_top && attach_bottom {
+        let inset_t = outer.loc.y.saturating_sub(donor_old.loc.y);
+        let inset_b = old_bottom.saturating_sub(outer.loc.y.saturating_add(outer.size.h));
+        next.loc.y = donor_new.loc.y.saturating_add(inset_t);
+        next.size.h = donor_new.size.h.saturating_sub(inset_t).saturating_sub(inset_b).max(1);
+    } else if attach_top {
+        next.loc.y = next.loc.y.saturating_add(dy);
+    } else if attach_bottom {
+        next.loc.y = next.loc.y.saturating_add(db);
+    } else {
+        next.loc.y = next.loc.y.saturating_add(dy);
+    }
+
+    if next.loc != outer.loc || next.size != outer.size {
+        Some(next)
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -446,5 +528,47 @@ mod tests {
         )
         .expect("left inset is released and the top inset is taken");
         assert_eq!(from_left.loc, Point::new(0, 80));
+    }
+
+    #[test]
+    fn stacked_window_follows_the_window_that_cleared_the_dock() {
+        let donor_old = rect(0, 0, 1200, 720);
+        let donor_new = rect(80, 0, 1200, 720);
+        let firefox = follow_stacked_outer(rect(4, 28, 1190, 680), donor_old, donor_new)
+            .expect("firefox covering kate follows the reserved edge");
+        assert_eq!(firefox.loc.x, 84);
+        assert_eq!(firefox.size.w, 1190);
+
+        let inner = follow_stacked_outer(rect(200, 150, 300, 200), donor_old, donor_new)
+            .expect("a window centered on the moved window keeps the stack");
+        assert_eq!(inner, rect(280, 150, 300, 200));
+
+        let shrunk = rect(0, 0, 1100, 720);
+        let right = follow_stacked_outer(rect(900, 40, 300, 200), donor_old, shrunk)
+            .expect("a window on the donor's right edge follows that edge");
+        assert_eq!(right.loc.x + right.size.w, 1100);
+
+        assert!(follow_stacked_outer(rect(1400, 40, 100, 100), donor_old, donor_new).is_none());
+    }
+
+    #[test]
+    fn dock_behavior_parse_matches_the_three_modes() {
+        use crate::dockapps::DockBehavior;
+        assert_eq!(DockBehavior::parse("reserve"), Some(DockBehavior::Reserve));
+        assert_eq!(DockBehavior::parse("default"), Some(DockBehavior::Reserve));
+        assert!(DockBehavior::Reserve.reserves());
+        assert!(DockBehavior::Reserve.draws_above());
+        assert_eq!(DockBehavior::parse("below"), Some(DockBehavior::Below));
+        assert_eq!(DockBehavior::parse("under"), Some(DockBehavior::Below));
+        assert!(!DockBehavior::Below.reserves());
+        assert!(!DockBehavior::Below.draws_above());
+        assert_eq!(DockBehavior::parse("above"), Some(DockBehavior::Above));
+        assert_eq!(DockBehavior::parse("ABOVE"), Some(DockBehavior::Above));
+        assert!(!DockBehavior::Above.reserves());
+        assert!(DockBehavior::Above.draws_above());
+        assert_eq!(DockBehavior::parse("1"), None);
+        assert_eq!(DockBehavior::parse("2"), None);
+        assert_eq!(DockBehavior::parse("3"), None);
+        assert_eq!(DockBehavior::parse("sideways"), None);
     }
 }

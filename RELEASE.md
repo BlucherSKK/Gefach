@@ -1,12 +1,15 @@
-# Gefach 1.0.18
+# Gefach 1.0.19
 
-1.0.18 fixes dock dragging. Moving the dock to another screen edge now moves the reserved inset with it, and windows that were resting on that inset move with it. Dockapp modules are unchanged.
+1.0.19 changes how the dock shares the screen with windows. `<dockapps behavior>` is a word: `reserve` (the default), `below`, or `above`. A window stacked on one the dock moved now follows that window. Dockapp modules are unchanged.
 
-## Dock edge resistance follows the dock
+## Dock behavior and stacked windows
 
-- The reserved strip on the dock's edge is still `dock size + resistance`, added to the normal screen-edge resistance. Dropping the dock on another edge (or another output) applies that strip there and removes it from the previous edge.
-- A floating window whose outer edge sat on the old usable edge follows that edge. The old side gives the inset back. The new side takes `size + resistance`. A window that only overlaps the new strip is pushed clear of it. A floating window that filled the old work area on an axis is fitted to the new work area.
-- Maximized and tiled windows keep the previous path: they are reconfigured into the new usable area when the dock is dropped.
+- `behavior="reserve"` keeps the previous edge inset. The dock still reserves `size + resistance` on its edge, added to the normal screen-edge resistance. Dropping the dock on another edge moves that strip with it.
+- A floating window whose frame sat on the old usable edge follows that edge. A floating window stacked on a window that moved follows the same shift, including when its own frame is inset from the usable edge (a client-side window such as Firefox on a server-decorated window). An X11 client that reports the old position is held on the new one.
+- Maximized and tiled windows are reconfigured into the new usable area when the dock is dropped. Fullscreen windows are left where they are.
+- `behavior="below"` paints the dock under windows and does not reserve space. Windows cover the dock and keep their geometry. Clicks and scrolling go to the window on top. While the dock is being dragged it is drawn above windows so it can be placed.
+- `behavior="above"` paints the dock over windows and does not reserve space. The dock stays on top and takes pointer events. Window geometry is left alone.
+- The value is a word, as an attribute or as `<behavior>reserve</behavior>`. Also accepted: `resist`, `resize`, `windows`, and `default` for `reserve`; `under` and `bottom` for `below`; `over` and `top` for `above`. The numbers `1`, `2`, and `3` are not accepted.
 - The running compositor does not pick this up. Replace the binary and start a new session.
 
 ## Install

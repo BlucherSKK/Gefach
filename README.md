@@ -105,7 +105,7 @@ Gefach is inspired by **Openbox** — lightweight, fast, and configured with cle
 - **Adaptive sync.** `<core><adaptiveSync value="yes" notify="yes"/>` (both default `no`) turns DRM `VRR_ENABLED` on only for an output covered by a visible, unshaded fullscreen window, and can post a D-Bus session notification when it switches on or off.
 - **Burn-my-window.** Optional top-level `<burnMyWindow>` block with independent `<enable-on-open>` and `<enable-on-close>` toggles (both `no` by default) animates Wayland and Xwayland windows on open and close with `<theme>` set to `fire` (smooth fire, default), `doom-fire`, `rgbwarp`, `incinerate`, `matrix`, `glide`, `broken-glass`, `apparition`, or `aperture-panels` over `<duration>600</duration>` ms (up to `10000`) in both GLES2 and software renderers.
 - **Textured & per-side window borders.** `window.active.border`, `window.inactive.border`, and `dockapp.border` support `type="color|texture|sidecolor"`, PNG textures (Unix path or base64 PNG) with 3-regime tiling, and per-edge colors (`color-up`, `color-down`, `color-left`, `color-right`) with diagonal corner miters.
-- **Window Maker-style dockapps.** Optional top-level `<dockapps>` block loads version-matched `gefach-dockapp-<name>` modules in-process over a shared `mpsc` worker pool, with 20 dock positions, drag-to-move with the shared `snap_overlay` preview, additive edge resistance, and 6 modules (`gfclock`, `gfsystemtray`, `gfinfo`, `gfeyes`, `gfscreensaver`, `gfmix`).
+- **Window Maker-style dockapps.** Optional top-level `<dockapps>` block loads version-matched `gefach-dockapp-<name>` modules in-process over a shared `mpsc` worker pool, with 20 dock positions, drag-to-move with the shared `snap_overlay` preview, additive edge resistance, and 6 modules (`gfclock`, `gfsystemtray`, `gfinfo`, `gfeyes`, `gfscreensaver`, `gfmix`). `<dockapps behavior>` is a word: `reserve` (default) keeps the edge free and moves a window stacked on one the dock already moved; `below` paints the dock under windows with no reserve; `above` paints it over windows with no reserve.
 - **Boot splash.** Until the first client commits a buffer after login, Gefach draws a spinning ASCII torus splash instead of an empty background and retires it permanently once the first client buffer arrives.
 - **Multi-monitor DRM/KMS, Winit & Headless backends**, server-side decorations, window snapping/rules, Openbox-compatible menus, `gefnag` notification/prompt tool, and modern Wayland protocols including `wp_viewport`, synchronized `wl_subsurface` (`set_sync`/`set_desync`, `place_above`/`place_below`), `wp_fractional_scale_v1`, `wp_cursor_shape_v1`, `ext_session_lock_v1`, `ext_image_copy_capture_v1`, `ext_workspace_manager_v1`, `zwlr_foreign_toplevel_manager_v1`, `zwlr_data_control_v1` / `ext_data_control_v1`, `wp_tearing_control_v1`, `wp_drm_lease_device_v1`, `zwlr_gamma_control_manager_v1`, `zwlr_output_manager_v1`, `zwlr_screencopy_manager_v1`, and `zwlr_layer_shell_v1`.
 
@@ -396,10 +396,11 @@ Optional top-level `<dockapps>` block (also accepts `<dockApps>` and `<dock-apps
 | `size` | `64` | Square pixel size of each dockapp tile (clamped to `24..=256`). |
 | `position` | `right-center` | Initial dock anchor (one of 20 positions: 4 midpoints `top-center`, `bottom-center`, `left-center`, `right-center`; 8 quarter/three-quarter points `{top,bottom,left,right}-{quarter,three-quarters}`; 8 corner points `{top,bottom,left,right}-{start,end}`). |
 | `output` | primary | Target output name. |
-| `resistance` | `0` | Extra margin beyond the dock size. Reserves `size + resistance` along the dock edge and adds `resistance` to `screenEdgeStrength` on that edge. |
+| `resistance` | `0` | Extra margin beyond the dock size. With `behavior="reserve"` this reserves `size + resistance` along the dock edge and adds `resistance` to `screenEdgeStrength` on that edge. |
 | `gap` | `0` | Pixel spacing between dockapp tiles. |
+| `behavior` | `reserve` | `reserve` keeps the edge free and moves windows out of it. `below` paints the dock under windows and does not reserve space. `above` paints the dock over windows and does not reserve space. Also accepted: `resist`, `resize`, `windows`, `default`; `under`, `bottom`; `over`, `top`. |
 
-Drag the dock with the left mouse button (past the drag threshold), the middle mouse button, or `Alt`/`Super` + left button to move it across edges and monitors. Dragging reuses the window `snap_overlay` preview, and releasing shifts floating, tiled, and maximized windows to clear the dock's reserved edge. Runtime dock moves are not persisted to the next session.
+Drag the dock with the left mouse button (past the drag threshold), the middle mouse button, or `Alt`/`Super` + left button to move it across edges and monitors. Dragging reuses the window `snap_overlay` preview. With `behavior="reserve"`, releasing shifts floating, tiled, and maximized windows to clear the dock's reserved edge, including a window stacked on one that moved. `behavior="below"` and `behavior="above"` leave window geometry alone. Runtime dock moves are not persisted to the next session.
 
 Available modules:
 
@@ -411,7 +412,7 @@ Available modules:
 - `gfmix` — `wmix`-style rotary volume knob and segmented LED meter using `wpctl`/`pactl`/`amixer` (`step="5"`, scroll adjusts volume, right-click or header click toggles mute).
 
 ```xml
-<dockapps enabled="yes" size="64" position="right-center" resistance="8" gap="2">
+<dockapps enabled="yes" size="64" position="right-center" resistance="8" gap="2" behavior="reserve">
   <dockapp name="gfclock" format="24h" />
   <dockapp name="gfsystemtray" gradient-start-offset="0x14161a" gradient-end-offset="0xf0eeea" />
   <dockapp name="gfinfo" />

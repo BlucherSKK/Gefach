@@ -31,12 +31,13 @@ use crate::theme::font::FontRenderer;
 use crate::types::{Logical, PixelBuffer, Point, Rectangle, Size};
 
 pub use config::{
-    DEFAULT_DOCKAPP_SIZE, DockAnchor, DockEdge, DockPosition, DockappEntryConfig, DockappsConfig,
-    MAX_DOCKAPP_SIZE, MIN_DOCKAPP_SIZE, normalize_dockapp_name,
+    DEFAULT_DOCKAPP_SIZE, DockAnchor, DockBehavior, DockEdge, DockPosition, DockappEntryConfig,
+    DockappsConfig, MAX_DOCKAPP_SIZE, MIN_DOCKAPP_SIZE, normalize_dockapp_name,
 };
 pub use layout::{
-    dock_rect_for, dock_snap_edge, nearest_dock_position, relocate_outer_for_usable_change,
-    reserve_dock_usable_area, shift_rect_into_usable, tile_rect_at,
+    dock_rect_for, dock_snap_edge, follow_stacked_outer, nearest_dock_position,
+    relocate_outer_for_usable_change, reserve_dock_usable_area, shift_rect_into_usable,
+    tile_rect_at,
 };
 use runtime::{DockappInstance, DockappWorkerPool};
 
@@ -262,7 +263,8 @@ impl DockappManager {
     }
 
     pub fn reserved_edge_for_output(&self, output_idx: usize) -> Option<(DockEdge, i32, i32)> {
-        if !self.is_visible() || self.output_index != output_idx {
+        if !self.is_visible() || self.output_index != output_idx || !self.config.behavior.reserves()
+        {
             return None;
         }
         Some((self.position.edge, self.config.size, self.config.resistance.max(0)))

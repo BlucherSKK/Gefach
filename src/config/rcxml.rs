@@ -26,8 +26,8 @@ use crate::config::keybind::{Keybind, KeybindTrigger, default_keybinds};
 use crate::config::mousebind::{MouseAction, MouseBind, MouseContext, default_mousebinds};
 use crate::config::window_rules::WindowRule;
 use crate::dockapps::{
-    DockPosition, DockappEntryConfig, DockappsConfig, MAX_DOCKAPP_SIZE, MIN_DOCKAPP_SIZE,
-    normalize_dockapp_name,
+    DockBehavior, DockPosition, DockappEntryConfig, DockappsConfig, MAX_DOCKAPP_SIZE,
+    MIN_DOCKAPP_SIZE, normalize_dockapp_name,
 };
 use crate::render::burn::{BurnMyWindowTheme, DEFAULT_BURN_DURATION_MS, MAX_BURN_DURATION_MS};
 use crate::view::snap::{
@@ -1733,6 +1733,10 @@ impl RcXml {
                         self.dockapps.gap = g.max(0);
                     }
                 }
+                "behavior" | "behaviour" | "mode" | "layer" => match DockBehavior::parse(val) {
+                    Some(behavior) => self.dockapps.behavior = behavior,
+                    None => warn!("Unknown dockapps behavior: {}", val),
+                },
                 _ => {}
             }
         }
@@ -1771,6 +1775,10 @@ impl RcXml {
                         self.dockapps.gap = g.max(0);
                     }
                 }
+                "behavior" | "behaviour" | "mode" | "layer" => match DockBehavior::parse(text) {
+                    Some(behavior) => self.dockapps.behavior = behavior,
+                    None => warn!("Unknown dockapps behavior: {}", text),
+                },
                 "dockapp" | "app" | "item" => {
                     let raw_name = c
                         .attribute("name")
