@@ -367,20 +367,19 @@ Top-Level-Block für Burn-my-window-Öffnungs- und Schließanimationen. Akzeptie
 
 <table>
   <tr>
-    <td align="center" width="50%"><img src="docs/animations/fire.gif" alt="fire" width="100%" /><br /><code>fire</code></td>
-    <td align="center" width="50%"><img src="docs/animations/doom-fire.gif" alt="doom-fire" width="100%" /><br /><code>doom-fire</code></td>
+    <td align="center" width="33%"><img src="docs/animations/fire.gif" alt="fire" width="100%" /><br /><code>fire</code></td>
+    <td align="center" width="33%"><img src="docs/animations/doom-fire.gif" alt="doom-fire" width="100%" /><br /><code>doom-fire</code></td>
+    <td align="center" width="33%"><img src="docs/animations/rgbwarp.gif" alt="rgbwarp" width="100%" /><br /><code>rgbwarp</code></td>
   </tr>
   <tr>
-    <td align="center" width="50%"><img src="docs/animations/rgbwarp.gif" alt="rgbwarp" width="100%" /><br /><code>rgbwarp</code></td>
-    <td align="center" width="50%"><img src="docs/animations/incinerate.gif" alt="incinerate" width="100%" /><br /><code>incinerate</code></td>
+    <td align="center" width="33%"><img src="docs/animations/incinerate.gif" alt="incinerate" width="100%" /><br /><code>incinerate</code></td>
+    <td align="center" width="33%"><img src="docs/animations/matrix.gif" alt="matrix" width="100%" /><br /><code>matrix</code></td>
+    <td align="center" width="33%"><img src="docs/animations/glide.gif" alt="glide" width="100%" /><br /><code>glide</code></td>
   </tr>
   <tr>
-    <td align="center" width="50%"><img src="docs/animations/glide.gif" alt="glide" width="100%" /><br /><code>glide</code></td>
-    <td align="center" width="50%"><img src="docs/animations/broken-glass.gif" alt="broken-glass" width="100%" /><br /><code>broken-glass</code></td>
-  </tr>
-  <tr>
-    <td align="center" width="50%"><img src="docs/animations/apparition.gif" alt="apparition" width="100%" /><br /><code>apparition</code></td>
-    <td align="center" width="50%"><img src="docs/animations/aperture-panels.gif" alt="aperture-panels" width="100%" /><br /><code>aperture-panels</code></td>
+    <td align="center" width="33%"><img src="docs/animations/broken-glass.gif" alt="broken-glass" width="100%" /><br /><code>broken-glass</code></td>
+    <td align="center" width="33%"><img src="docs/animations/apparition.gif" alt="apparition" width="100%" /><br /><code>apparition</code></td>
+    <td align="center" width="33%"><img src="docs/animations/aperture-panels.gif" alt="aperture-panels" width="100%" /><br /><code>aperture-panels</code></td>
   </tr>
 </table>
 
