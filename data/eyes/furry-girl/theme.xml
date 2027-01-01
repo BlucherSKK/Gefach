@@ -1,66 +1,24 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<eyes size="220">
-  <background file="background.png"/>
-  <animation file="animation.gif"/>
-  <eye cx="55" cy="128.5" pupil="pupil-left.png">
-    <arc rx="6" ry="2" start="-60" end="60" rest="0"/>
+<eyes size="512">
+  <background color="#ffffff"/>
+  <top file="mask-default.png"/>
+  <frames>
+    <frame file="blink-1.png" delay="100"/>
+    <frame file="blink-2.png" delay="233"/>
+    <frame file="blink-3.png" delay="100"/>
+  </frames>
+  <eye pupil="left.png" size="140">
+    <curve rest="0.5">
+      <point x="110.3" y="310.5"/>
+      <point x="118.3" y="307.5"/>
+      <point x="126.3" y="310.5"/>
+    </curve>
   </eye>
-  <eye cx="111.5" cy="134.5" pupil="pupil-right.png">
-    <arc rx="6" ry="2" start="120" end="240" rest="180"/>
+  <eye pupil="right.png" size="140">
+    <curve rest="0.5">
+      <point x="307.4" y="292.5"/>
+      <point x="315.4" y="288.5"/>
+      <point x="323.4" y="292.5"/>
+    </curve>
   </eye>
-  <mask file="mask.svg">
-    <blink x="42" y="118"/>
-    <frame n="0" x="42" y="118"/>
-    <frame n="1" x="42" y="118"/>
-    <frame n="2" x="42" y="118"/>
-    <frame n="3" x="42" y="118"/>
-    <frame n="4" x="42" y="118"/>
-    <frame n="5" x="42" y="118"/>
-    <frame n="6" x="42" y="118"/>
-    <frame n="7" x="42" y="118"/>
-    <frame n="8" x="42" y="118"/>
-    <frame n="9" x="42" y="118"/>
-    <frame n="10" x="42" y="118"/>
-    <frame n="11" x="42" y="118"/>
-    <frame n="12" x="42" y="118"/>
-    <frame n="13" x="42" y="118"/>
-    <frame n="14" x="42" y="118"/>
-    <frame n="15" x="42" y="118"/>
-    <frame n="16" x="42" y="118"/>
-    <frame n="17" x="42" y="118"/>
-    <frame n="18" x="42" y="118"/>
-    <frame n="19" x="42" y="118"/>
-    <frame n="20" x="42" y="118"/>
-    <frame n="21" x="42" y="118"/>
-    <frame n="22" x="42" y="118"/>
-    <frame n="23" x="42" y="118"/>
-    <frame n="24" x="42" y="118"/>
-    <frame n="25" x="42" y="118"/>
-    <frame n="26" x="42" y="118"/>
-    <frame n="27" x="42" y="118"/>
-    <frame n="28" x="42" y="118"/>
-    <frame n="29" x="42" y="118"/>
-    <frame n="30" x="42" y="118"/>
-    <frame n="31" x="42" y="118"/>
-    <frame n="32" x="42" y="118"/>
-    <frame n="33" x="42" y="118"/>
-    <frame n="34" x="42" y="118"/>
-    <frame n="35" x="42" y="118"/>
-    <frame n="36" x="42" y="118"/>
-    <frame n="37" x="42" y="118"/>
-    <frame n="38" x="42" y="118"/>
-    <frame n="39" x="42" y="118"/>
-    <frame n="40" x="42" y="118"/>
-    <frame n="41" x="42" y="118"/>
-    <frame n="42" x="42" y="118"/>
-    <frame n="43" x="42" y="118"/>
-    <frame n="44" x="42" y="118"/>
-    <frame n="45" x="42" y="118"/>
-    <frame n="46" x="42" y="118"/>
-    <frame n="47" x="42" y="118"/>
-    <frame n="48" x="42" y="118"/>
-    <frame n="49" x="42" y="118"/>
-    <frame n="50" x="42" y="118"/>
-    <frame n="51" x="42" y="118"/>
-  </mask>
 </eyes>

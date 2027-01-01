@@ -25,12 +25,12 @@ const MOD_VERSION: &[u8] = match option_env!("GEFACH_VERSION") {
 const TICK_MS: u32 = 100;
 const BLINK_HOLD_MS: u32 = 300;
 const BLINK_CHECK_MS: u32 = 150;
-/// Quiet time with only the background and the tracking pupil, then one GIF play.
+/// Quiet time with only the master and the tracking pupils, then one blink.
 const DEFAULT_EVERY_MS: u32 = 15_000;
 const MIN_EVERY_MS: u32 = 1_000;
 const MAX_EVERY_MS: u32 = 86_400_000;
 
-/// Seconds of background and pupil before the GIF plays once.
+/// Seconds of the master and the pupils before the blink plays once.
 ///
 /// `0`, `off`, and `never` stay on the background until a click. Anything else
 /// that is not a number uses [`DEFAULT_EVERY_MS`].
@@ -57,7 +57,7 @@ fn parse_every_ms(raw: &str) -> u32 {
     ms.clamp(MIN_EVERY_MS, MAX_EVERY_MS)
 }
 
-/// Play each GIF frame once, using that frame's own delay. `finished` is the
+/// Play each blink frame once, using that frame's own delay. `finished` is the
 /// moment the last frame has been on screen for its delay.
 fn advance_playback(
     acc_ms: u32,
@@ -184,9 +184,9 @@ impl GfEyes {
         self.idle_acc_ms = 0;
     }
 
-    /// Advance a picture-theme GIF that is already on screen. `true` when the
-    /// tile should be drawn again: the frame changed, or the GIF ended and the
-    /// background is showing.
+    /// Advance a picture-theme blink that is already on screen. `true` when the
+    /// tile should be drawn again: the frame changed, or the blink ended and
+    /// the master is showing.
     fn advance_anim(&mut self, step_ms: u32) -> bool {
         let Some(images) = self.images.as_ref() else {
             return false;

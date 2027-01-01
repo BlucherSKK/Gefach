@@ -1,16 +1,17 @@
 # Gefach 1.0.26
 
-1.0.26 gives each `gfeyes` picture-theme eye its own pupil and its own arc. `Cargo.toml` stays 0.1.0.
+1.0.26 gives a `gfeyes` picture theme a flat background color, pupils that follow curves from the theme file, and a top layer that swaps frames. `Cargo.toml` stays 0.1.0.
 
 ## Eyes
 
-- A picture theme no longer shares one `pupil.png` and one circle. Each `<eye cx cy pupil>` names that eye's PNG. Inside it, `<arc rx ry start end>` is the ellipse the pupil travels. `rest` is optional and defaults to the middle of the arc.
-- `(cx, cy)` is where that pupil sits at rest. Angles are degrees from `atan2(dy, dx)`, with +y downward. `start` and `end` bound the arc. A full turn (`start="-180"` `end="180"`) is the whole ellipse.
-- The quiet tile, `every` (also `interval` and `frequency`), the one-shot GIF, and the mask are unchanged from 1.0.25. The default quiet is still 15 seconds. `0` or `off` waits for a click. The pupils stay above the GIF, and the mask covers them while it plays.
-- `data/eyes/furry-girl/` is the two-eye example: `pupil-left.png` travels left into the sclera, `pupil-right.png` travels right. `data/eyes/anime-uhh/` is still one eye, now on that same markup, resting at `(147, 68)` on an ellipse of radius 7.
-- A theme written for 1.0.24 or 1.0.25, with one shared `<pupil>` and `<orbit>`, does not load. Copy a theme directory to `~/.local/share/gefach/eyes/<name>/` or `~/.config/gefach/eyes/<name>/`. The install script does not copy `data/eyes/`.
+- `<background color>` is the flat color under the pupils. `#fff` is white.
+- Each `<eye pupil size>` names that eye's PNG and a `<curve rest>`. The curve is a list of `<point x y>`. `rest` is 0..1 along the path and defaults to the middle. The pupil sits on that point and slides toward the end the pointer looks along. `size` is the drawn width in theme pixels.
+- `<top file>` is the layer above the pupils. Its eye sockets are clear, so the pupils show through.
+- `<frames>` holds the animation. Each `<frame file delay>` replaces that top layer for `delay` milliseconds. A missing delay is 80. The list can be longer than three frames. `every` (also `interval` and `frequency`) is still the quiet time before the frames play once. The default is 15 seconds. `0` or `off` waits for a click. A click starts the same play.
+- `data/eyes/furry-girl/` is that theme: white background, `left.png` and `right.png` on short curves, `mask-default.png` on top, and `blink-1.png` through `blink-3.png` (100 ms, 233 ms, 100 ms).
+- A theme with `animation.gif`, an `<arc>` per eye, and `mask.svg` still loads. `data/eyes/anime-uhh/` is that older form.
 - The built-in eyes ignore `every` and this markup. They still blink on the same timer.
-- The running compositor does not pick this up. Replace `gefach-dockapp-gfeyes` and start a new session.
+- The running compositor does not pick this up. Replace `gefach-dockapp-gfeyes` and reconfigure, or start a new session.
 
 ## Install
 
