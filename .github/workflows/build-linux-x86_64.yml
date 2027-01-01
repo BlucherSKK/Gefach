@@ -1076,11 +1076,15 @@ jobs:
       - build-deb-armbian
     if: success()
     runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      version: ${{ steps.version.outputs.version }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Prepare version from release notes
+        id: version
         env:
           OVERWRITE_RELEASE_MESSAGE: ${{ inputs.overwrite_release_message }}
           NOTES_URL: ${{ inputs.url }}
@@ -1115,6 +1119,10 @@ jobs:
             echo "VERSION=${VERSION}"
             echo "DEB_VERSION=${DEB_VERSION}"
           } >> "${GITHUB_ENV}"
+          {
+            echo "tag=${TAG}"
+            echo "version=${VERSION}"
+          } >> "${GITHUB_OUTPUT}"
 
       - name: Download release assets
         uses: actions/download-artifact@v4
@@ -1219,6 +1227,34 @@ jobs:
           if [[ -f /tmp/gefach-release-created && ! -f /tmp/gefach-release-uploaded ]]; then
             gh release delete "${TAG}" --yes --cleanup-tag
           fi
+
+  publish-aur:
+    name: Publish to AUR
+    needs: publish
+    if: ${{ success() && needs.publish.result == 'success' && (inputs.publish_aur || inputs.publish_dockapps_aur) }}
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ needs.publish.outputs.tag }}
+      VERSION: ${{ needs.publish.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Require the release tag
+        run: |
+          set -euo pipefail
+          if [[ -z "${TAG}" || -z "${VERSION}" ]]; then
+            echo "ERROR: the GitHub release job did not pass a tag" >&2
+            exit 1
+          fi
+          echo "AUR packages for ${TAG}"
+
+      - name: Download release assets
+        uses: actions/download-artifact@v4
+        with:
+          pattern: gefach-*
+          merge-multiple: true
+          path: dist
 
       - name: Publish to AUR (gefach & gefach-bin)
         if: ${{ inputs.publish_aur }}
