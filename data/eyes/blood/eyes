@@ -1,0 +1,7 @@
+# gfeyes theme. Copy this directory to ~/.local/share/gefach/eyes/blood/
+# Then <dockapp name="gfeyes" theme="blood" />
+sclera=#f7f1ee
+iris=#9c2f2f
+pupil=#140808
+highlight=#ffe8e4
+# outline=theme and lid=theme follow the dock colors. A #rrggbb sets them.

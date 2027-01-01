@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<eyes size="220">
+  <background file="background.png"/>
+  <animation file="animation.gif"/>
+  <pupil file="pupil.png"/>
+  <rest x="6" y="-1"/>
+  <orbit r="7">
+    <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 14 14">
+      <circle cx="7" cy="7" r="7" fill="none" stroke="#000" stroke-width="1"/>
+    </svg>
+  </orbit>
+  <eye cx="141" cy="69"/>
+  <mask file="mask.svg">
+    <blink x="122" y="58"/>
+    <frame n="0" x="122" y="40"/>
+    <frame n="1" x="122" y="40"/>
+    <frame n="2" x="122" y="40"/>
+    <frame n="3" x="122" y="40"/>
+    <frame n="4" x="122" y="40"/>
+    <frame n="5" x="122" y="40"/>
+    <frame n="6" x="122" y="58"/>
+    <frame n="7" x="122" y="58"/>
+    <frame n="8" x="122" y="58"/>
+    <frame n="9" x="122" y="58"/>
+    <frame n="10" x="122" y="58"/>
+    <frame n="11" x="122" y="58"/>
+    <frame n="12" x="122" y="58"/>
+    <frame n="13" x="122" y="58"/>
+    <frame n="14" x="122" y="40"/>
+    <frame n="15" x="122" y="40"/>
+    <frame n="16" x="122" y="40"/>
+    <frame n="17" x="122" y="40"/>
+    <frame n="18" x="122" y="40"/>
+    <frame n="19" x="122" y="58"/>
+    <frame n="20" x="122" y="58"/>
+    <frame n="21" x="122" y="58"/>
+    <frame n="22" x="122" y="40"/>
+    <frame n="23" x="122" y="40"/>
+    <frame n="24" x="122" y="40"/>
+  </mask>
+</eyes>

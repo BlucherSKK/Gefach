@@ -4,11 +4,16 @@
 
 use std::ffi::c_void;
 
+mod image_theme;
+mod theme;
+
+use theme::EyeTheme;
+
 use gefach_dockapp_abi::canvas::Canvas;
 use gefach_dockapp_abi::i18n;
 use gefach_dockapp_abi::{
     DOCKAPP_POINTER_CLICK, DOCKAPP_POINTER_MOVE_GLOBAL, DockappDescriptor, DockappParam,
-    DockappPointerEvent, DockappRgba, DockappStyle, GEFACH_DOCKAPP_ABI_VERSION, HostApi,
+    DockappPointerEvent, DockappStyle, GEFACH_DOCKAPP_ABI_VERSION, HostApi, find_param,
 };
 
 const MOD_NAME: &[u8] = b"gfeyes";
@@ -17,9 +22,31 @@ const MOD_VERSION: &[u8] = match option_env!("GEFACH_VERSION") {
     None => env!("CARGO_PKG_VERSION").as_bytes(),
 };
 
+fn iris_radius(rx: f32, scale: f32) -> f32 {
+    let raw = rx * scale;
+    if (scale - 0.44).abs() < 0.001 {
+        raw.clamp(2.5, 6.0)
+    } else {
+        raw.clamp(2.0, (rx * 0.85).max(2.0))
+    }
+}
+
+fn pupil_radius(iris_r: f32, scale: f32) -> f32 {
+    let raw = iris_r * scale;
+    if (scale - 0.62).abs() < 0.001 {
+        raw.clamp(1.6, 4.0)
+    } else {
+        raw.clamp(1.2, (iris_r * 0.9).max(1.2))
+    }
+}
+
 struct GfEyes {
     host: HostApi,
     style: DockappStyle,
+    theme: EyeTheme,
+    images: Option<image_theme::ImageTheme>,
+    frame_i: usize,
+    frame_acc_ms: u32,
     lang: &'static str,
     dx: f32,
     dy: f32,
@@ -44,10 +71,11 @@ impl GfEyes {
     }
 
     fn draw_eye(&self, c: &mut Canvas<'_>, cx: f32, cy: f32, rx: f32, ry: f32) {
-        let outline = self.style.font_color.darken(30);
-        let sclera = DockappRgba::rgb(0xf4, 0xf6, 0xf8);
+        let outline = self.theme.outline.unwrap_or_else(|| self.style.font_color.darken(30));
+        let sclera = self.theme.sclera;
         if self.blink_ticks > 0 {
-            c.fill_ellipse(cx, cy, rx, ry, self.style.bg_color.darken(28));
+            let lid = self.theme.lid.unwrap_or_else(|| self.style.bg_color.darken(28));
+            c.fill_ellipse(cx, cy, rx, ry, lid);
             c.draw_line(cx - rx + 1.0, cy, cx + rx - 1.0, cy, 2.0, outline);
             return;
         }
@@ -66,19 +94,53 @@ impl GfEyes {
         let px = cx + nx * max_px * mag;
         let py = cy + ny * max_py * mag;
 
-        let iris_r = (rx * 0.44).clamp(2.5, 6.0);
-        let pupil_r = (iris_r * 0.62).clamp(1.6, 4.0);
-        c.fill_circle(px, py, iris_r, DockappRgba::rgb(0x4c, 0x6f, 0x99));
-        c.fill_circle(px, py, pupil_r, DockappRgba::rgb(0x10, 0x12, 0x16));
+        let iris_r = iris_radius(rx, self.theme.iris_scale);
+        let pupil_r = pupil_radius(iris_r, self.theme.pupil_scale);
+        c.fill_circle(px, py, iris_r, self.theme.iris);
+        c.fill_circle(px, py, pupil_r, self.theme.pupil);
         c.fill_circle(
             px - iris_r * 0.32,
             py - iris_r * 0.32,
             (pupil_r * 0.38).max(0.8),
-            DockappRgba::rgb(0xff, 0xff, 0xff),
+            self.theme.highlight,
         );
     }
 
+    fn advance_anim(&mut self, step_ms: u32) -> bool {
+        let Some(images) = self.images.as_ref() else {
+            return false;
+        };
+        if images.frames.len() < 2 {
+            return false;
+        }
+        self.frame_acc_ms = self.frame_acc_ms.saturating_add(step_ms);
+        let mut moved = false;
+        while self.frame_acc_ms >= u32::from(images.delay_ms(self.frame_i)) {
+            self.frame_acc_ms -= u32::from(images.delay_ms(self.frame_i));
+            self.frame_i = (self.frame_i + 1) % images.frames.len();
+            moved = true;
+            if self.frame_acc_ms > 5_000 {
+                self.frame_acc_ms = 0;
+                break;
+            }
+        }
+        moved
+    }
+
     fn render_into(&self, buf: &mut [u8], w: u32, h: u32) {
+        if let Some(images) = self.images.as_ref() {
+            image_theme::paint(
+                images,
+                self.frame_i,
+                self.blink_ticks > 0,
+                self.dx,
+                self.dy,
+                buf,
+                w,
+                h,
+            );
+            return;
+        }
         let wi = w as i32;
         let hi = h as i32;
         let _lang = i18n::phrases(self.lang).id;
@@ -109,9 +171,21 @@ extern "C" fn create(
     } else {
         unsafe { std::slice::from_raw_parts(params_ptr, params_len) }
     };
+    let theme_name = unsafe { find_param(params, "theme") }
+        .or_else(|| unsafe { find_param(params, "eyes") })
+        .unwrap_or("default");
+    let images = image_theme::load(theme_name);
     let inst = Box::new(GfEyes {
         host,
         style,
+        theme: if images.is_some() {
+            EyeTheme::builtin()
+        } else {
+            theme::load(theme_name)
+        },
+        images,
+        frame_i: 0,
+        frame_acc_ms: 0,
         lang: unsafe { i18n::lang_from_params(params) },
         dx: 0.0,
         dy: 0.0,
@@ -144,12 +218,15 @@ extern "C" fn tick(instance: *mut c_void, _now_ms: u64) -> bool {
     }
     let inst = unsafe { &mut *(instance as *mut GfEyes) };
     inst.idle_ticks = inst.idle_ticks.wrapping_add(1);
+    let animated = inst.advance_anim(150);
     if inst.blink_ticks > 0 {
         inst.blink_ticks -= 1;
         return true;
     }
-    inst.submit_blink_timer(inst.idle_ticks);
-    false
+    if inst.images.is_none() {
+        inst.submit_blink_timer(inst.idle_ticks);
+    }
+    animated
 }
 
 extern "C" fn on_task_result(

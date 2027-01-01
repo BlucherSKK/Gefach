@@ -1,20 +1,15 @@
-# Gefach 1.0.23
+# Gefach 1.0.24
 
-1.0.23 draws the `gfclock` month and weekday at twice the previous size. 1.0.22 did not publish: creating the GitHub release returned 403 after the default branch changed its workflow files during the build. Language, the tray, and the meters from 1.0.21 are unchanged. `Cargo.toml` stays 0.1.0.
+1.0.24 lets `gfeyes` load a picture theme from a directory, the same way a cursor theme is a directory. The built-in eyes stay the default. The clock, language, tray, and meters from 1.0.23 are unchanged. `Cargo.toml` stays 0.1.0.
 
-## Clock
+## Eyes
 
-- The month and the weekday are twice the previous pixel size. On a 64px tile with the usual dock font that is about 19px.
-- The right column fits three narrow capitals, so a short month name such as `ЯНВ` is not cut to an ellipsis.
-- The clock gives the calendar two pixels so the two lines stay apart. The 7-segment digits are two pixels shorter. A click still toggles 12-hour and 24-hour time.
-- The day number stays vertically centered on the left. The month stays above the weekday. The weekday still uses the accent color.
-- The running compositor does not pick this up. Replace `gefach-dockapp-gfclock` and start a new session.
-
-## Release
-
-- The publish job tags the built commit when its `.github/workflows` tree still matches the default branch.
-- If that tree changed and nothing else on the branch did, the tag points at the default branch. The Actions token can create that tag.
-- If the branch has other changes as well, the job stops and names those files instead of failing with 403. Run the workflow again on the current default branch.
+- `theme="name"` on `<dockapp name="gfeyes">` loads `~/.local/share/gefach/eyes/<name>/`, then `~/.config/gefach/eyes/<name>/`, then `gefach/eyes/<name>/` under `XDG_DATA_DIRS`.
+- The directory holds `theme.xml`, a square `background.png`, a square `animation.gif`, one `pupil.png`, and a `mask.svg`. The pupil image is drawn on every eye.
+- `theme.xml` sets the pupil rest offset, one SVG circle, and an `<eye cx cy>` for each copy of that circle. The pupil follows the cursor and stays inside the circle.
+- The mask is not painted. `<frame n x y>` moves it with the GIF, and `<blink x y>` is the click position. Where the mask is opaque, the pupil is covered by the frame underneath.
+- A missing name, `default`, or `builtin` keeps the drawn eyes. `data/eyes/anime-uhh/` is an example made from one visible eye.
+- The running compositor does not pick this up. Replace `gefach-dockapp-gfeyes` and start a new session.
 
 ## Install
 
