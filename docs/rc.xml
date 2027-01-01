@@ -29,7 +29,7 @@
     metric or interface: net-load, cpu-temp, gpu-temp, cpu-load, gpu-load, ram-load, vram-load.
     unit="c" (default) or unit="f" for a temperature.
     <dockapp name="gfinfo" metric="net-load" />
-    <!-- fps (also frequency, rate): GIF frames per second, 1..30. Omit it or use gif to keep the file delay. -->
+    <!-- every (also interval, frequency): seconds of background and pupil before the GIF plays once. Default 15. 0 or off waits for a click. -->
     <dockapp name="gfeyes" />
     <dockapp name="gfscreensaver" style="gears" />
     <dockapp name="gfmix" step="5" />

@@ -395,7 +395,7 @@ impl ImageTheme {
 
 pub fn paint(
     theme: &ImageTheme,
-    frame: usize,
+    gif_frame: Option<usize>,
     blinking: bool,
     dx: f32,
     dy: f32,
@@ -411,14 +411,28 @@ pub fn paint(
         return;
     }
     blit_cover(&theme.background, dst, dst_w, dst_h);
-    blit_cover(theme.frame(frame), dst, dst_w, dst_h);
-    let under = dst[..need].to_vec();
+    if let Some(frame) = gif_frame {
+        blit_cover(theme.frame(frame), dst, dst_w, dst_h);
+    }
+    let mask_at = if let Some(frame) = gif_frame {
+        Some(theme.mask_origin(frame, false))
+    } else if blinking {
+        Some(theme.mask_origin(0, true))
+    } else {
+        None
+    };
+    let under = if mask_at.is_some() {
+        dst[..need].to_vec()
+    } else {
+        Vec::new()
+    };
     for eye in 0..theme.eyes.len() {
         let (px, py) = theme.pupil_center(eye, dx, dy);
         blit_centered(&theme.pupil, px, py, theme.size, dst, dst_w, dst_h);
     }
-    let (mx, my) = theme.mask_origin(frame, blinking);
-    cover_with_mask(&theme.mask, mx, my, theme.size, &under, dst, dst_w, dst_h);
+    if let Some((mx, my)) = mask_at {
+        cover_with_mask(&theme.mask, mx, my, theme.size, &under, dst, dst_w, dst_h);
+    }
 }
 
 fn blit_cover(src: &RgbaImage, dst: &mut [u8], dst_w: u32, dst_h: u32) {
@@ -639,5 +653,53 @@ mod tests {
         assert!((theme.orbit_r - 7.0).abs() < f32::EPSILON);
         assert_eq!(theme.mask_at.len(), 25);
         assert!(theme.pupil.width > 0);
+    }
+
+    fn solid(w: u32, h: u32, px: [u8; 4]) -> RgbaImage {
+        let mut pixels = Vec::with_capacity((w * h * 4) as usize);
+        for _ in 0..w * h {
+            pixels.extend_from_slice(&px);
+        }
+        RgbaImage {
+            width: w,
+            height: h,
+            pixels,
+        }
+    }
+
+    fn sample_theme(mask_alpha: u8) -> ImageTheme {
+        ImageTheme {
+            size: 2,
+            background: solid(2, 2, [255, 0, 0, 255]),
+            frames: vec![solid(2, 2, [0, 255, 0, 255])],
+            frame_ms: vec![100],
+            pupil: solid(1, 1, [0, 0, 255, 255]),
+            rest_x: 0.0,
+            rest_y: 0.0,
+            orbit_r: 1.0,
+            eyes: vec![(0.0, 0.0)],
+            mask: solid(1, 1, [0, 0, 0, mask_alpha]),
+            mask_at: vec![(0.0, 0.0)],
+            blink_at: (1.0, 0.0),
+        }
+    }
+
+    #[test]
+    fn idle_keeps_the_background_and_pupil_until_the_gif_plays() {
+        let theme = sample_theme(255);
+        let mut dst = vec![0u8; 2 * 2 * 4];
+        paint(&theme, None, false, 0.0, 0.0, &mut dst, 2, 2);
+        assert_eq!(&dst[0..4], &[0, 0, 255, 255]);
+        assert_eq!(&dst[4..8], &[255, 0, 0, 255]);
+        assert_eq!(&dst[8..12], &[255, 0, 0, 255]);
+
+        paint(&theme, Some(0), false, 0.0, 0.0, &mut dst, 2, 2);
+        assert_eq!(&dst[0..4], &[0, 255, 0, 255]);
+        assert_eq!(&dst[4..8], &[0, 255, 0, 255]);
+
+        let open = sample_theme(0);
+        paint(&open, Some(0), false, 0.0, 0.0, &mut dst, 2, 2);
+        assert_eq!(&dst[0..4], &[0, 0, 255, 255]);
+        assert_eq!(&dst[4..8], &[0, 255, 0, 255]);
     }
 }

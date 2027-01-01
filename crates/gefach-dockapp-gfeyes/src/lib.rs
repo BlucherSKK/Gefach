@@ -21,65 +21,71 @@ const MOD_VERSION: &[u8] = match option_env!("GEFACH_VERSION") {
     Some(v) => v.as_bytes(),
     None => env!("CARGO_PKG_VERSION").as_bytes(),
 };
-/// Fast enough for `fps` up to 30. The built-in blink timer still counts 150 ms.
-const TICK_MS: u32 = 33;
+/// One GIF frame of `anime-uhh` is 100 ms. Idle ticks at the same pace and do not redraw.
+const TICK_MS: u32 = 100;
 const BLINK_HOLD_MS: u32 = 300;
 const BLINK_CHECK_MS: u32 = 150;
-const MAX_FPS: u32 = 30;
+/// Quiet time with only the background and the tracking pupil, then one GIF play.
+const DEFAULT_EVERY_MS: u32 = 15_000;
+const MIN_EVERY_MS: u32 = 1_000;
+const MAX_EVERY_MS: u32 = 86_400_000;
 
-/// Frames per second for a picture-theme GIF.
+/// Seconds of background and pupil before the GIF plays once.
 ///
-/// `None` keeps each frame's delay from the file. `gif`, `default`, `auto`, `0`,
-/// and any value that is not a number also mean that.
-fn parse_fps(raw: &str) -> Option<u32> {
+/// `0`, `off`, and `never` stay on the background until a click. Anything else
+/// that is not a number uses [`DEFAULT_EVERY_MS`].
+fn parse_every_ms(raw: &str) -> u32 {
     let raw = raw.trim();
-    if raw.is_empty()
-        || raw.eq_ignore_ascii_case("gif")
-        || raw.eq_ignore_ascii_case("default")
-        || raw.eq_ignore_ascii_case("auto")
-        || raw == "0"
-    {
-        return None;
+    if raw.is_empty() || raw.eq_ignore_ascii_case("default") {
+        return DEFAULT_EVERY_MS;
     }
-    let n: u32 = raw.parse().ok()?;
-    if n == 0 {
-        return None;
+    if raw.eq_ignore_ascii_case("off") || raw.eq_ignore_ascii_case("never") || raw == "0" {
+        return 0;
     }
-    Some(n.clamp(1, MAX_FPS))
+    let bare = raw.strip_suffix('s').or_else(|| raw.strip_suffix('S')).unwrap_or(raw);
+    let seconds: f32 = match bare.trim().parse() {
+        Ok(n) => n,
+        Err(_) => return DEFAULT_EVERY_MS,
+    };
+    if !seconds.is_finite() || seconds < 0.0 {
+        return DEFAULT_EVERY_MS;
+    }
+    if seconds == 0.0 {
+        return 0;
+    }
+    let ms = (seconds * 1000.0).round() as u32;
+    ms.clamp(MIN_EVERY_MS, MAX_EVERY_MS)
 }
 
-fn frame_delay_ms(fps: Option<u32>, gif_delay: u16) -> u32 {
-    match fps {
-        Some(fps) => 1000 / fps.clamp(1, MAX_FPS),
-        None => u32::from(gif_delay).max(1),
-    }
-}
-
-/// Advance a picture-theme GIF. `delays` is one entry per frame, in milliseconds
-/// before `fps` replaces them.
-fn advance_frames(
+/// Play each GIF frame once, using that frame's own delay. `finished` is the
+/// moment the last frame has been on screen for its delay.
+fn advance_playback(
     acc_ms: u32,
     index: usize,
     step_ms: u32,
     delays: &[u16],
-    fps: Option<u32>,
-) -> (u32, usize, bool) {
-    if delays.len() < 2 {
-        return (acc_ms, index, false);
+) -> (u32, usize, bool, bool) {
+    if delays.is_empty() {
+        return (0, 0, false, true);
     }
     let mut acc = acc_ms.saturating_add(step_ms);
-    let mut index = index % delays.len();
+    let mut index = index.min(delays.len() - 1);
     let mut moved = false;
-    while acc >= frame_delay_ms(fps, delays[index]) {
-        acc -= frame_delay_ms(fps, delays[index]);
-        index = (index + 1) % delays.len();
+    loop {
+        let delay = u32::from(delays[index]).max(1);
+        if acc < delay {
+            return (acc, index, moved, false);
+        }
+        acc -= delay;
+        if index + 1 >= delays.len() {
+            return (0, 0, true, true);
+        }
+        index += 1;
         moved = true;
         if acc > 5_000 {
-            acc = 0;
-            break;
+            return (0, index, moved, false);
         }
     }
-    (acc, index, moved)
 }
 
 fn iris_radius(rx: f32, scale: f32) -> f32 {
@@ -105,9 +111,11 @@ struct GfEyes {
     style: DockappStyle,
     theme: EyeTheme,
     images: Option<image_theme::ImageTheme>,
-    fps: Option<u32>,
+    every_ms: u32,
+    playing: bool,
     frame_i: usize,
     frame_acc_ms: u32,
+    idle_acc_ms: u32,
     last_ms: u64,
     lang: &'static str,
     dx: f32,
@@ -169,23 +177,48 @@ impl GfEyes {
         );
     }
 
+    fn start_anim(&mut self) {
+        self.playing = true;
+        self.frame_i = 0;
+        self.frame_acc_ms = 0;
+        self.idle_acc_ms = 0;
+    }
+
+    /// Advance a picture-theme GIF that is already on screen. `true` when the
+    /// tile should be drawn again: the frame changed, or the GIF ended and the
+    /// background is showing.
     fn advance_anim(&mut self, step_ms: u32) -> bool {
         let Some(images) = self.images.as_ref() else {
             return false;
         };
-        let (acc, index, moved) =
-            advance_frames(self.frame_acc_ms, self.frame_i, step_ms, &images.frame_ms, self.fps);
+        if !self.playing {
+            if self.every_ms == 0 {
+                return false;
+            }
+            self.idle_acc_ms = self.idle_acc_ms.saturating_add(step_ms);
+            if self.idle_acc_ms >= self.every_ms {
+                self.start_anim();
+                return true;
+            }
+            return false;
+        }
+        let (acc, index, moved, finished) =
+            advance_playback(self.frame_acc_ms, self.frame_i, step_ms, &images.frame_ms);
         self.frame_acc_ms = acc;
         self.frame_i = index;
-        moved
+        if finished {
+            self.playing = false;
+            self.idle_acc_ms = 0;
+        }
+        moved || finished
     }
 
     fn render_into(&self, buf: &mut [u8], w: u32, h: u32) {
         if let Some(images) = self.images.as_ref() {
             image_theme::paint(
                 images,
-                self.frame_i,
-                self.blink_left_ms > 0,
+                self.playing.then_some(self.frame_i),
+                self.blink_left_ms > 0 && !self.playing,
                 self.dx,
                 self.dy,
                 buf,
@@ -228,12 +261,13 @@ extern "C" fn create(
         .or_else(|| unsafe { find_param(params, "eyes") })
         .unwrap_or("default");
     let images = image_theme::load(theme_name);
-    let fps = unsafe {
-        find_param(params, "fps")
+    let every_ms = unsafe {
+        find_param(params, "every")
+            .or_else(|| find_param(params, "interval"))
             .or_else(|| find_param(params, "frequency"))
-            .or_else(|| find_param(params, "rate"))
     }
-    .and_then(parse_fps);
+    .map(parse_every_ms)
+    .unwrap_or(DEFAULT_EVERY_MS);
     let inst = Box::new(GfEyes {
         host,
         style,
@@ -243,9 +277,11 @@ extern "C" fn create(
             theme::load(theme_name)
         },
         images,
-        fps,
+        every_ms,
+        playing: false,
         frame_i: 0,
         frame_acc_ms: 0,
+        idle_acc_ms: 0,
         last_ms: 0,
         lang: unsafe { i18n::lang_from_params(params) },
         dx: 0.0,
@@ -344,7 +380,11 @@ extern "C" fn on_pointer(instance: *mut c_void, event: DockappPointerEvent) -> b
             false
         }
         DOCKAPP_POINTER_CLICK => {
-            inst.blink_left_ms = BLINK_HOLD_MS;
+            if inst.images.is_some() {
+                inst.start_anim();
+            } else {
+                inst.blink_left_ms = BLINK_HOLD_MS;
+            }
             true
         }
         _ => false,
@@ -387,50 +427,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fps_follows_the_gif_unless_a_number_is_set() {
-        assert_eq!(parse_fps(""), None);
-        assert_eq!(parse_fps("gif"), None);
-        assert_eq!(parse_fps("GIF"), None);
-        assert_eq!(parse_fps("default"), None);
-        assert_eq!(parse_fps("auto"), None);
-        assert_eq!(parse_fps("0"), None);
-        assert_eq!(parse_fps("nope"), None);
-        assert_eq!(parse_fps(" 8 "), Some(8));
-        assert_eq!(parse_fps("1"), Some(1));
-        assert_eq!(parse_fps("30"), Some(30));
-        assert_eq!(parse_fps("31"), Some(30));
-        assert_eq!(parse_fps("100"), Some(30));
+    fn every_is_seconds_of_quiet_before_one_gif_play() {
+        assert_eq!(parse_every_ms(""), DEFAULT_EVERY_MS);
+        assert_eq!(parse_every_ms("default"), DEFAULT_EVERY_MS);
+        assert_eq!(parse_every_ms("nope"), DEFAULT_EVERY_MS);
+        assert_eq!(parse_every_ms("0"), 0);
+        assert_eq!(parse_every_ms("off"), 0);
+        assert_eq!(parse_every_ms("never"), 0);
+        assert_eq!(parse_every_ms(" 8 "), 8_000);
+        assert_eq!(parse_every_ms("8s"), 8_000);
+        assert_eq!(parse_every_ms("1"), 1_000);
+        assert_eq!(parse_every_ms("0.2"), 1_000);
+        assert_eq!(parse_every_ms("1200"), 1_200_000);
     }
 
     #[test]
-    fn fps_replaces_the_gif_delay_and_the_file_delay_stays_uneven() {
-        assert_eq!(frame_delay_ms(None, 100), 100);
-        assert_eq!(frame_delay_ms(Some(10), 100), 100);
-        assert_eq!(frame_delay_ms(Some(5), 100), 200);
-        assert_eq!(frame_delay_ms(Some(30), 20), 33);
-        assert_eq!(frame_delay_ms(None, 0), 1);
-
-        let delays = [100u16, 100, 40];
-        let (acc, index, moved) = advance_frames(0, 0, 150, &delays, None);
-        assert!(moved);
-        assert_eq!(index, 1);
-        assert_eq!(acc, 50);
-        let (acc, index, moved) = advance_frames(acc, index, 150, &delays, None);
-        assert!(moved);
-        assert_eq!(index, 0);
-        assert_eq!(acc, 60);
-
-        let (acc, index, moved) = advance_frames(0, 0, 33, &delays, Some(5));
+    fn gif_plays_once_on_its_own_delays_then_stops() {
+        let delays = [100u16, 100];
+        let (acc, index, moved, finished) = advance_playback(0, 0, 50, &delays);
         assert!(!moved);
-        assert_eq!((acc, index), (33, 0));
-        let (acc, index, moved) = advance_frames(acc, index, 167, &delays, Some(5));
+        assert!(!finished);
+        assert_eq!((acc, index), (50, 0));
+        let (acc, index, moved, finished) = advance_playback(acc, index, 50, &delays);
         assert!(moved);
-        assert_eq!(index, 1);
-        assert_eq!(acc, 0);
+        assert!(!finished);
+        assert_eq!((acc, index), (0, 1));
+        let (acc, index, moved, finished) = advance_playback(acc, index, 100, &delays);
+        assert!(moved);
+        assert!(finished);
+        assert_eq!((acc, index), (0, 0));
 
-        let (acc, index, moved) = advance_frames(0, 0, 5_200, &[100, 100], Some(10));
+        let (acc, index, moved, finished) = advance_playback(0, 0, 1_000, &delays);
         assert!(moved);
-        assert_eq!(acc, 0);
-        assert_eq!(index, 1);
+        assert!(finished);
+        assert_eq!((acc, index), (0, 0));
     }
 }

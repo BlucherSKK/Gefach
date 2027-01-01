@@ -1,11 +1,13 @@
 # Gefach 1.0.25
 
-1.0.25 adds an animation rate to `gfeyes` picture themes. The directory theme from 1.0.24 is unchanged. `Cargo.toml` stays 0.1.0.
+1.0.25 plays a `gfeyes` picture-theme GIF as a separate animation over the still background. `Cargo.toml` stays 0.1.0.
 
 ## Eyes
 
-- `fps` on `<dockapp name="gfeyes">` (also `frequency` and `rate`) is how many GIF frames play each second, from 1 to 30. Omit it, or set `gif`, and each frame keeps the delay stored in the GIF.
-- The built-in eyes ignore `fps`. They still blink on the same timer.
+- Until the animation starts, the tile is the background and the pupils tracking the pointer. That can sit there indefinitely.
+- `every` on `<dockapp name="gfeyes">` (also `interval` and `frequency`) is how many seconds that quiet lasts before the GIF plays once, using each frame's own delay. The default is 15. `0` or `off` waits for a click. A click starts the same one-shot play.
+- The GIF is drawn over the background. The pupils stay above the GIF. While it plays, the mask sits at `<frame n x y>` and covers the pupils with the picture underneath. It is not a looping frame rate.
+- The built-in eyes ignore `every`. They still blink on the same timer.
 - The running compositor does not pick this up. Replace `gefach-dockapp-gfeyes` and start a new session.
 
 ## Install
