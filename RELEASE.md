@@ -1,6 +1,6 @@
-# Gefach 1.0.22
+# Gefach 1.0.23
 
-1.0.22 draws the `gfclock` month and weekday at twice the previous size. The day number stays on the left. Language, the tray, and the meters from 1.0.21 are unchanged. `Cargo.toml` stays 0.1.0.
+1.0.23 draws the `gfclock` month and weekday at twice the previous size. 1.0.22 did not publish: creating the GitHub release returned 403 after the default branch changed its workflow files during the build. Language, the tray, and the meters from 1.0.21 are unchanged. `Cargo.toml` stays 0.1.0.
 
 ## Clock
 
@@ -9,6 +9,12 @@
 - The clock gives the calendar two pixels so the two lines stay apart. The 7-segment digits are two pixels shorter. A click still toggles 12-hour and 24-hour time.
 - The day number stays vertically centered on the left. The month stays above the weekday. The weekday still uses the accent color.
 - The running compositor does not pick this up. Replace `gefach-dockapp-gfclock` and start a new session.
+
+## Release
+
+- The publish job tags the built commit when its `.github/workflows` tree still matches the default branch.
+- If that tree changed and nothing else on the branch did, the tag points at the default branch. The Actions token can create that tag.
+- If the branch has other changes as well, the job stops and names those files instead of failing with 403. Run the workflow again on the current default branch.
 
 ## Install
 

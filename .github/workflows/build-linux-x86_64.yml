@@ -1165,6 +1165,8 @@ jobs:
           IS_PRERELEASE: ${{ inputs.prerelease }}
           OVERWRITE_RELEASE_MESSAGE: ${{ inputs.overwrite_release_message }}
           NOTES_URL: ${{ inputs.url }}
+          SOURCE_SHA: ${{ github.sha }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           set -euo pipefail
           rm -f /tmp/gefach-release-created /tmp/gefach-release-uploaded
@@ -1197,8 +1199,32 @@ jobs:
             curl -fsSL --retry 3 -o /tmp/gefach-release-notes.md "${NOTES_URL}"
             NOTES_ARGS=(--notes-file /tmp/gefach-release-notes.md)
           fi
+          # GITHUB_TOKEN cannot tag a commit whose .github/workflows tree
+          # differs from the default branch. That call returns 403.
+          git fetch --no-tags --depth=1 origin "${DEFAULT_BRANCH}"
+          built_wf="$(git rev-parse "${SOURCE_SHA}:.github/workflows")"
+          main_wf="$(git rev-parse "origin/${DEFAULT_BRANCH}:.github/workflows")"
+          TARGET="${SOURCE_SHA}"
+          if [[ "${built_wf}" != "${main_wf}" ]]; then
+            other=0
+            while IFS= read -r path; do
+              case "${path}" in
+                .github/workflows/*) ;;
+                *) other=1 ;;
+              esac
+            done < <(git diff --name-only "${SOURCE_SHA}" "origin/${DEFAULT_BRANCH}")
+            if [[ "${other}" -ne 0 ]]; then
+              echo "ERROR: ${SOURCE_SHA} cannot be tagged. Its workflow files differ from ${DEFAULT_BRANCH}, and ${DEFAULT_BRANCH} has other changes too:" >&2
+              git diff --name-only "${SOURCE_SHA}" "origin/${DEFAULT_BRANCH}" >&2
+              echo "Re-run Build & Release Linux on the current ${DEFAULT_BRANCH}." >&2
+              exit 1
+            fi
+            echo "::notice::Tagging ${DEFAULT_BRANCH}. ${SOURCE_SHA} changed only workflow files, which the Actions token cannot tag."
+            TARGET="${DEFAULT_BRANCH}"
+          fi
+          echo "Release target: ${TARGET}"
           gh release create "${TAG}" \
-            --target "${{ github.sha }}" \
+            --target "${TARGET}" \
             --title "Gefach ${TAG}" \
             "${NOTES_ARGS[@]}" \
             "${EXTRA_ARGS[@]}"
