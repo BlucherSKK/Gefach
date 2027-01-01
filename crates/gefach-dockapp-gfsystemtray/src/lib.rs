@@ -12,14 +12,15 @@ use std::ffi::c_void;
 use std::process::Command;
 
 use gefach_dockapp_abi::canvas::Canvas;
+use gefach_dockapp_abi::i18n;
 use gefach_dockapp_abi::{
     DOCKAPP_BUTTON_LEFT, DOCKAPP_BUTTON_MIDDLE, DOCKAPP_BUTTON_RIGHT, DOCKAPP_JUSTIFY_CENTER,
     DOCKAPP_POINTER_CLICK, DockappDescriptor, DockappParam, DockappPointerEvent, DockappStyle,
     GEFACH_DOCKAPP_ABI_VERSION, HostApi, find_param,
 };
 use sni::{
-    Raster, TrayEntry, decode_items, encode_items, query_sni_items, scale_nearest, shown_entries,
-    slot_at, slot_rect,
+    Raster, TrayEntry, decode_poll, encode_items, encode_watcher_failure, query_sni_items,
+    scale_nearest, shown_entries, slot_at, slot_rect,
 };
 
 const MOD_NAME: &[u8] = b"gfsystemtray";
@@ -34,6 +35,7 @@ const TASK_ACTIVATE: u64 = 2;
 struct GfSystemTray {
     host: HostApi,
     style: DockappStyle,
+    lang: &'static str,
     items: Vec<TrayEntry>,
     dummy: bool,
     in_flight: bool,
@@ -46,14 +48,17 @@ impl GfSystemTray {
         }
         self.in_flight = true;
         let font = self.style.font_color;
+        let previous = self.items.clone();
         let ok = if self.dummy {
             self.host.submit_boxed_task::<(), _>(TASK_POLL_SNI, |emit| {
-                emit(&[]);
+                emit(&encode_items(&[]));
             })
         } else {
             self.host.submit_boxed_task::<(), _>(TASK_POLL_SNI, move |emit| {
-                let items = query_sni_items(font);
-                emit(&encode_items(&items));
+                match query_sni_items(font, &previous) {
+                    Some(items) => emit(&encode_items(&items)),
+                    None => emit(&encode_watcher_failure()),
+                }
             })
         };
         if !ok {
@@ -64,6 +69,7 @@ impl GfSystemTray {
     fn render_into(&self, buf: &mut [u8], w: u32, h: u32) {
         let wi = w as i32;
         let hi = h as i32;
+        let _lang = i18n::phrases(self.lang).id;
         let bg = self.style.bg_color;
         let mut c = Canvas::new(buf, w, h);
         c.clear(bg);
@@ -193,6 +199,7 @@ extern "C" fn create(
     let mut inst = Box::new(GfSystemTray {
         host,
         style,
+        lang: unsafe { i18n::lang_from_params(params) },
         items: Vec::new(),
         dummy,
         in_flight: false,
@@ -242,7 +249,10 @@ extern "C" fn on_task_result(
     } else {
         unsafe { std::slice::from_raw_parts(data_ptr, data_len) }
     };
-    let next = decode_items(bytes);
+    // A failed watcher read, or a truncated payload, must not clear live icons.
+    let Some(next) = decode_poll(bytes) else {
+        return false;
+    };
     if next != inst.items {
         inst.items = next;
         true

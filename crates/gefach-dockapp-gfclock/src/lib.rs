@@ -5,6 +5,7 @@
 use std::ffi::c_void;
 
 use gefach_dockapp_abi::canvas::Canvas;
+use gefach_dockapp_abi::i18n::{self, Phrases};
 use gefach_dockapp_abi::{
     DOCKAPP_BUTTON_LEFT, DOCKAPP_JUSTIFY_CENTER, DOCKAPP_POINTER_CLICK, DockappDescriptor,
     DockappParam, DockappPointerEvent, DockappRgba, DockappStyle, GEFACH_DOCKAPP_ABI_VERSION,
@@ -16,10 +17,6 @@ const MOD_VERSION: &[u8] = match option_env!("GEFACH_VERSION") {
     Some(v) => v.as_bytes(),
     None => env!("CARGO_PKG_VERSION").as_bytes(),
 };
-
-const DAYS: [&str; 7] = ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"];
-const MONTHS: [&str; 12] =
-    ["JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct TimeSnap {
@@ -64,6 +61,7 @@ fn read_local_time() -> TimeSnap {
 struct GfClock {
     host: HostApi,
     style: DockappStyle,
+    phrases: Phrases,
     use_12h: bool,
     time: TimeSnap,
     in_flight: bool,
@@ -165,39 +163,34 @@ impl GfClock {
         c.fill_rect(pad, cal_y, lcd_w, cal_h, cal_bg);
         c.draw_bevel_inset(pad, cal_y, lcd_w, cal_h, bg.lighten(45), bg.darken(40));
 
-        let day_name = DAYS[self.time.wday as usize % 7];
-        let mon_name = MONTHS[self.time.mon as usize % 12];
+        let day_name = self.phrases.days[self.time.wday as usize % 7];
+        let mon_name = self.phrases.months[self.time.mon as usize % 12];
         let day_num = format!("{}", self.time.mday);
 
-        let top_h = (cal_h * 30 / 100).max(7) as f32;
-        let mid_h = (cal_h * 42 / 100).max(9) as f32;
-        let bot_h = (cal_h as f32 - top_h - mid_h).max(6.0);
-        let small_px = (self.style.font_size * 0.72).clamp(6.0, 14.0);
-        let big_px = (mid_h * 0.92).clamp(8.0, 26.0);
+        // Day number is vertically centered on the left. Month sits above the
+        // weekday in the right column.
+        let inset = 2;
+        let box_x = pad + inset;
+        let box_y = cal_y + inset;
+        let box_w = (lcd_w - inset * 2).max(8);
+        let box_h = (cal_h - inset * 2).max(8);
+        let left_w = (box_w * 54 / 100).clamp(1, box_w - 1);
+        let right_x = box_x + left_w;
+        let right_w = box_w - left_w;
+        let half = box_h / 2;
+        let big_px = (box_h as f32 * 0.78).min(left_w as f32 * 0.78).clamp(8.0, 28.0);
+        let small_px = (half as f32 * 0.72).min(self.style.font_size * 0.72).clamp(6.0, 13.0);
         let accent = DockappRgba::rgb(0xbf, 0x61, 0x6a);
 
         self.host.draw_text_str(
             buf,
             w,
             h,
-            day_name,
-            pad as f32,
-            cal_y as f32,
-            lcd_w as f32,
-            top_h,
-            small_px,
-            accent,
-            DOCKAPP_JUSTIFY_CENTER,
-        );
-        self.host.draw_text_str(
-            buf,
-            w,
-            h,
             &day_num,
-            pad as f32,
-            cal_y as f32 + top_h,
-            lcd_w as f32,
-            mid_h,
+            box_x as f32,
+            box_y as f32,
+            left_w as f32,
+            box_h as f32,
             big_px,
             fg,
             DOCKAPP_JUSTIFY_CENTER,
@@ -207,12 +200,25 @@ impl GfClock {
             w,
             h,
             mon_name,
-            pad as f32,
-            cal_y as f32 + top_h + mid_h,
-            lcd_w as f32,
-            bot_h,
+            right_x as f32,
+            box_y as f32,
+            right_w as f32,
+            half as f32,
             small_px,
             fg,
+            DOCKAPP_JUSTIFY_CENTER,
+        );
+        self.host.draw_text_str(
+            buf,
+            w,
+            h,
+            day_name,
+            right_x as f32,
+            (box_y + half) as f32,
+            right_w as f32,
+            (box_h - half) as f32,
+            small_px,
+            accent,
             DOCKAPP_JUSTIFY_CENTER,
         );
     }
@@ -231,9 +237,11 @@ extern "C" fn create(
     };
     let use_12h = unsafe { find_param(params, "format") }
         .is_some_and(|v| v.trim().eq_ignore_ascii_case("12h") || v.trim() == "12");
+    let phrases = unsafe { i18n::lang_from_params(params) };
     let mut inst = Box::new(GfClock {
         host,
         style,
+        phrases: i18n::phrases(phrases),
         use_12h,
         time: read_local_time(),
         in_flight: false,

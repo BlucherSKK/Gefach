@@ -426,6 +426,8 @@ pub struct RcXml {
     pub xwayland: XwaylandMode,
     /// `yes` paints only the frame of the window currently dragged with the pointer.
     pub disable_floating_render: bool,
+    /// `<language>` / `<lang>` / `<locale>`. `None` means dockapps follow `LANG`.
+    pub language: Option<String>,
 
     // placement
     pub placement_policy: PlacementPolicy,
@@ -551,6 +553,7 @@ impl Default for RcXml {
             primary_selection: true,
             xwayland: XwaylandMode::Always,
             disable_floating_render: false,
+            language: None,
 
             placement_policy: PlacementPolicy::Cascade,
             cascade_offset_x: 40,
@@ -741,6 +744,10 @@ impl RcXml {
                 "xwayland" => self.xwayland = XwaylandMode::parse(text),
                 "disableFloatingRender" => {
                     self.disable_floating_render = parse_bool(text, false);
+                }
+                "language" | "lang" | "locale" => {
+                    let value = c.attribute("value").unwrap_or(text).trim();
+                    self.language = (!value.is_empty()).then(|| value.to_string());
                 }
                 _ => {}
             }
@@ -1953,6 +1960,20 @@ mod tests {
         );
         assert!(noisy.adaptive_sync);
         assert!(!noisy.adaptive_sync_notify);
+    }
+
+    #[test]
+    fn core_language_overrides_lang_and_empty_clears_it() {
+        let rc = RcXml::default();
+        assert!(rc.language.is_none());
+        let named = merge(
+            r#"<gefach_config><core><language>ru_RU.UTF-8</language></core></gefach_config>"#,
+        );
+        assert_eq!(named.language.as_deref(), Some("ru_RU.UTF-8"));
+        let alias = merge(r#"<gefach_config><core><lang value="de"/></core></gefach_config>"#);
+        assert_eq!(alias.language.as_deref(), Some("de"));
+        let cleared = merge(r#"<gefach_config><core><locale>  </locale></core></gefach_config>"#);
+        assert!(cleared.language.is_none());
     }
 
     #[test]

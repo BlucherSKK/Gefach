@@ -6,6 +6,8 @@
     <primarySelection>yes</primarySelection>
     <!-- yes: while a window is dragged with the pointer, paint only its frame -->
     <disableFloatingRender>no</disableFloatingRender>
+    <!-- Dockapp text. Omit to follow LANG. Examples: ru, de, pt_BR, zh-CN, Русский -->
+    <!-- <language>ru</language> -->
     <!-- value="yes" enables adaptive sync only on an output a fullscreen window covers.
          notify="yes" posts a D-Bus notification when that output turns it on or off. -->
     <adaptiveSync value="no" notify="no"/>
@@ -24,6 +26,8 @@
   <dockapps enabled="yes" size="64" position="right-center" resistance="8" gap="2" behavior="reserve">
     <dockapp name="gfclock" format="24h" />
     <dockapp name="gfsystemtray" />
+    <!-- metric or interface: net-load | cpu-temp | gpu-temp | cpu-load | gpu-load | ram-load | vram-load
+         unit="c" (default) or unit="f" for a temperature -->
     <dockapp name="gfinfo" metric="net-load" />
     <dockapp name="gfeyes" />
     <dockapp name="gfscreensaver" style="gears" />

@@ -15,6 +15,7 @@
 //! Stable in-process C ABI and pixel helpers for `gefach-dockapp-*` modules.
 
 pub mod canvas;
+pub mod i18n;
 
 use std::ffi::c_void;
 

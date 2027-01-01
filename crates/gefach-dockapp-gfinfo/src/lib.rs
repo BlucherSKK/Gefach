@@ -3,18 +3,21 @@
 //! `gfinfo` — one scrolling meter, in the `wmifinfo` tile.
 //!
 //! `metric` is one of `net-load` (default), `cpu-temp`, `gpu-temp`, `cpu-load`,
-//! `gpu-load`, `ram-load`, `vram-load`. The trace rises from the bottom of the well.
-//! `net-load` is receive plus transmit; a click still cycles interfaces.
+//! `gpu-load`, `ram-load`, `vram-load`. The same names are accepted in
+//! `interface`. Temperatures and loads rise from the bottom of the well.
+//! `unit` is `c` (default) or `f`. `net-load` draws receive upward and transmit
+//! downward from a center line; a click still cycles interfaces.
 
 use std::ffi::c_void;
 use std::fs;
 use std::path::Path;
 
 use gefach_dockapp_abi::canvas::Canvas;
+use gefach_dockapp_abi::i18n;
 use gefach_dockapp_abi::{
-    DOCKAPP_BUTTON_LEFT, DOCKAPP_JUSTIFY_CENTER, DOCKAPP_JUSTIFY_LEFT, DOCKAPP_POINTER_CLICK,
-    DockappDescriptor, DockappParam, DockappPointerEvent, DockappRgba, DockappStyle,
-    GEFACH_DOCKAPP_ABI_VERSION, HostApi, find_param,
+    DOCKAPP_BUTTON_LEFT, DOCKAPP_JUSTIFY_CENTER, DOCKAPP_JUSTIFY_LEFT, DOCKAPP_JUSTIFY_RIGHT,
+    DOCKAPP_POINTER_CLICK, DockappDescriptor, DockappParam, DockappPointerEvent, DockappRgba,
+    DockappStyle, GEFACH_DOCKAPP_ABI_VERSION, HostApi, find_param,
 };
 
 const MOD_NAME: &[u8] = b"gfinfo";
@@ -36,43 +39,72 @@ enum Metric {
 }
 
 impl Metric {
-    fn header(self) -> &'static str {
+    fn label(self, lang: &str) -> &'static str {
+        let phrases = i18n::phrases(lang);
         match self {
             Metric::NetLoad => "",
-            Metric::CpuTemp => "CPU°",
-            Metric::GpuTemp => "GPU°",
-            Metric::CpuLoad => "CPU%",
-            Metric::GpuLoad => "GPU%",
-            Metric::RamLoad => "RAM",
-            Metric::VramLoad => "VRAM",
+            Metric::CpuTemp => phrases.cpu_temp,
+            Metric::GpuTemp => phrases.gpu_temp,
+            Metric::CpuLoad => phrases.cpu_load,
+            Metric::GpuLoad => phrases.gpu_load,
+            Metric::RamLoad => phrases.ram_load,
+            Metric::VramLoad => phrases.vram_load,
         }
     }
 
-    fn fixed_scale(self) -> Option<u64> {
-        match self {
-            Metric::NetLoad => None,
-            Metric::CpuTemp
-            | Metric::GpuTemp
-            | Metric::CpuLoad
-            | Metric::GpuLoad
-            | Metric::RamLoad
-            | Metric::VramLoad => Some(100),
-        }
+    fn is_temp(self) -> bool {
+        matches!(self, Metric::CpuTemp | Metric::GpuTemp)
     }
 }
 
-fn parse_metric(raw: &str) -> Metric {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TempUnit {
+    Celsius,
+    Fahrenheit,
+}
+
+fn parse_metric(raw: &str) -> Option<Metric> {
     let key = raw.trim().to_ascii_lowercase().replace('_', "-");
     match key.as_str() {
-        "net-load" | "net" | "network" | "if" | "iface" => Metric::NetLoad,
-        "cpu-temp" | "cputemp" => Metric::CpuTemp,
-        "gpu-temp" | "gputemp" => Metric::GpuTemp,
-        "cpu-load" | "cpul" | "cpu" => Metric::CpuLoad,
-        "gpu-load" | "gpul" | "gpu" => Metric::GpuLoad,
-        "ram-load" | "ram" | "mem" | "memory" => Metric::RamLoad,
-        "vram-load" | "vram" => Metric::VramLoad,
-        _ => Metric::NetLoad,
+        "net-load" | "net" | "network" | "if" | "iface" => Some(Metric::NetLoad),
+        "cpu-temp" | "cputemp" => Some(Metric::CpuTemp),
+        "gpu-temp" | "gputemp" => Some(Metric::GpuTemp),
+        "cpu-load" | "cpul" | "cpu" => Some(Metric::CpuLoad),
+        "gpu-load" | "gpul" | "gpu" => Some(Metric::GpuLoad),
+        "ram-load" | "ram" | "mem" | "memory" => Some(Metric::RamLoad),
+        "vram-load" | "vram" => Some(Metric::VramLoad),
+        _ => None,
     }
+}
+
+/// `metric` wins. A metric name in `interface` selects that meter; anything else is a NIC name.
+fn resolve_selection(
+    metric_raw: Option<&str>,
+    iface_raw: Option<&str>,
+) -> (Metric, Option<String>) {
+    let iface_raw = iface_raw.map(str::trim).filter(|s| !s.is_empty());
+    let metric = match metric_raw {
+        Some(raw) => parse_metric(raw).unwrap_or(Metric::NetLoad),
+        None => iface_raw.and_then(parse_metric).unwrap_or(Metric::NetLoad),
+    };
+    let preferred = if metric == Metric::NetLoad {
+        iface_raw.filter(|name| parse_metric(name).is_none()).map(str::to_string)
+    } else {
+        None
+    };
+    (metric, preferred)
+}
+
+fn parse_temp_unit(raw: &str) -> TempUnit {
+    let key = raw.trim().to_ascii_lowercase().replace('_', "-");
+    match key.as_str() {
+        "f" | "fahrenheit" | "farenheit" | "°f" | "degf" => TempUnit::Fahrenheit,
+        _ => TempUnit::Celsius,
+    }
+}
+
+fn celsius_to_fahrenheit(celsius: u64) -> u64 {
+    celsius.saturating_mul(9) / 5 + 32
 }
 
 #[derive(Clone, Debug)]
@@ -316,13 +348,27 @@ fn format_rate(bytes_per_sec: u64) -> String {
     }
 }
 
-fn format_value(metric: Metric, value: u64) -> String {
+fn format_value(metric: Metric, celsius_or_raw: u64, unit: TempUnit) -> String {
     match metric {
-        Metric::NetLoad => format_rate(value),
-        Metric::CpuTemp | Metric::GpuTemp => format!("{value}°"),
+        Metric::NetLoad => format_rate(celsius_or_raw),
+        Metric::CpuTemp | Metric::GpuTemp => match unit {
+            TempUnit::Celsius => format!("{celsius_or_raw}°C"),
+            TempUnit::Fahrenheit => format!("{}°F", celsius_to_fahrenheit(celsius_or_raw)),
+        },
         Metric::CpuLoad | Metric::GpuLoad | Metric::RamLoad | Metric::VramLoad => {
-            format!("{value}%")
+            format!("{celsius_or_raw}%")
         }
+    }
+}
+
+/// Bar value and its full-scale mark. History for a temperature stays in Celsius.
+fn plot_sample(metric: Metric, raw: u64, unit: TempUnit) -> (u64, u64) {
+    if metric.is_temp() && unit == TempUnit::Fahrenheit {
+        (celsius_to_fahrenheit(raw), 212)
+    } else if metric.is_temp() {
+        (raw, 100)
+    } else {
+        (raw, 100)
     }
 }
 
@@ -336,10 +382,22 @@ fn bar_from_bottom(value: u64, scale: u64, bottom: i32, plot_h: i32) -> i32 {
     h.clamp(0, plot_h).min(bottom)
 }
 
+/// Height of one half of the `net-load` chart. `half_h` is the room on one side of the midline.
+fn bar_from_center(value: u64, scale: u64, half_h: i32) -> i32 {
+    if scale == 0 || half_h <= 0 || value == 0 {
+        return 0;
+    }
+    let v = value.min(scale);
+    let h = ((v as f64 / scale as f64) * half_h as f64).round() as i32;
+    h.clamp(0, half_h)
+}
+
 struct GfInfo {
     host: HostApi,
     style: DockappStyle,
+    lang: &'static str,
     metric: Metric,
+    temp_unit: TempUnit,
     preferred_iface: Option<String>,
     selected_idx: usize,
     ifaces: Vec<NetSample>,
@@ -348,6 +406,8 @@ struct GfInfo {
     prev_cpu_total: u64,
     prev_cpu_idle: u64,
     hist: [u64; HISTORY_LEN],
+    rx_hist: [u64; HISTORY_LEN],
+    tx_hist: [u64; HISTORY_LEN],
     has_prev: bool,
     live: bool,
     led_on: bool,
@@ -423,19 +483,45 @@ impl GfInfo {
             DockappRgba::rgb(0x04, 0x04, 0x04),
         );
 
-        let scale = self
-            .metric
-            .fixed_scale()
-            .unwrap_or_else(|| self.hist.iter().copied().max().unwrap_or(1).max(1024));
         let bar_area_w = (graph_w - 2).max(1);
-        let plot_h = (graph_h - 2).max(2);
-        let bottom = graph_y + graph_h - 2;
-        for x in 0..bar_area_w {
-            let idx = (x as usize * HISTORY_LEN) / bar_area_w as usize;
-            let value = self.hist[idx.min(HISTORY_LEN - 1)];
-            let bh = bar_from_bottom(value, scale, bottom, plot_h);
-            if bh > 0 {
-                c.fill_rect(pad + 1 + x, bottom - bh + 1, 1, bh, series);
+        if self.metric == Metric::NetLoad {
+            let rx_col = series;
+            let tx_col = DockappRgba::rgb(0xf0, 0xb3, 0x57);
+            let max_rate = self
+                .rx_hist
+                .iter()
+                .chain(self.tx_hist.iter())
+                .copied()
+                .max()
+                .unwrap_or(1)
+                .max(1024);
+            let mid_y = graph_y + graph_h / 2;
+            c.fill_rect(pad + 1, mid_y, bar_area_w, 1, DockappRgba::rgb(0x2b, 0x33, 0x3d));
+            let half_h = (graph_h / 2 - 2).max(2);
+            for x in 0..bar_area_w {
+                let idx = (x as usize * HISTORY_LEN) / bar_area_w as usize;
+                let rx_v = self.rx_hist[idx.min(HISTORY_LEN - 1)];
+                let tx_v = self.tx_hist[idx.min(HISTORY_LEN - 1)];
+                let rh = bar_from_center(rx_v, max_rate, half_h);
+                let th = bar_from_center(tx_v, max_rate, half_h);
+                if rh > 0 {
+                    c.fill_rect(pad + 1 + x, mid_y - rh, 1, rh, rx_col);
+                }
+                if th > 0 {
+                    c.fill_rect(pad + 1 + x, mid_y + 1, 1, th, tx_col);
+                }
+            }
+        } else {
+            let plot_h = (graph_h - 2).max(2);
+            let bottom = graph_y + graph_h - 2;
+            for x in 0..bar_area_w {
+                let idx = (x as usize * HISTORY_LEN) / bar_area_w as usize;
+                let (value, scale) =
+                    plot_sample(self.metric, self.hist[idx.min(HISTORY_LEN - 1)], self.temp_unit);
+                let bh = bar_from_bottom(value, scale, bottom, plot_h);
+                if bh > 0 {
+                    c.fill_rect(pad + 1 + x, bottom - bh + 1, 1, bh, series);
+                }
             }
         }
         drop(c);
@@ -445,10 +531,10 @@ impl GfInfo {
             match self.current() {
                 Some(s) if s.name.len() > 6 => s.name[..6].to_string(),
                 Some(s) => s.name.clone(),
-                None => "N/A".to_string(),
+                None => i18n::phrases(self.lang).na.to_string(),
             }
         } else {
-            self.metric.header().to_string()
+            self.metric.label(self.lang).to_string()
         };
         self.host.draw_text_str(
             buf,
@@ -463,24 +549,57 @@ impl GfInfo {
             fg,
             DOCKAPP_JUSTIFY_LEFT,
         );
-        let foot = if self.live {
-            format_value(self.metric, self.hist[HISTORY_LEN - 1])
+        let foot_y = (hi - foot_h - 1) as f32;
+        let foot_px = (px * 0.92).max(6.0);
+        if self.metric == Metric::NetLoad && self.live {
+            let rx_col = series;
+            let tx_col = DockappRgba::rgb(0xf0, 0xb3, 0x57);
+            self.host.draw_text_str(
+                buf,
+                w,
+                h,
+                &format_rate(self.rx_hist[HISTORY_LEN - 1]),
+                pad as f32,
+                foot_y,
+                (graph_w / 2) as f32,
+                foot_h as f32,
+                foot_px,
+                rx_col,
+                DOCKAPP_JUSTIFY_LEFT,
+            );
+            self.host.draw_text_str(
+                buf,
+                w,
+                h,
+                &format_rate(self.tx_hist[HISTORY_LEN - 1]),
+                (pad + graph_w / 2) as f32,
+                foot_y,
+                (graph_w / 2) as f32,
+                foot_h as f32,
+                foot_px,
+                tx_col,
+                DOCKAPP_JUSTIFY_RIGHT,
+            );
         } else {
-            "N/A".to_string()
-        };
-        self.host.draw_text_str(
-            buf,
-            w,
-            h,
-            &foot,
-            pad as f32,
-            (hi - foot_h - 1) as f32,
-            graph_w as f32,
-            foot_h as f32,
-            (px * 0.92).max(6.0),
-            series,
-            DOCKAPP_JUSTIFY_CENTER,
-        );
+            let foot = if self.live {
+                format_value(self.metric, self.hist[HISTORY_LEN - 1], self.temp_unit)
+            } else {
+                i18n::phrases(self.lang).na.to_string()
+            };
+            self.host.draw_text_str(
+                buf,
+                w,
+                h,
+                &foot,
+                pad as f32,
+                foot_y,
+                graph_w as f32,
+                foot_h as f32,
+                foot_px,
+                series,
+                DOCKAPP_JUSTIFY_CENTER,
+            );
+        }
     }
 }
 
@@ -521,17 +640,21 @@ extern "C" fn create(
     } else {
         unsafe { std::slice::from_raw_parts(params_ptr, params_len) }
     };
-    let preferred_iface = unsafe { find_param(params, "interface") }
-        .or_else(|| unsafe { find_param(params, "iface") })
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-    let metric =
-        unsafe { find_param(params, "metric") }.map(parse_metric).unwrap_or(Metric::NetLoad);
+    let iface_raw = unsafe { find_param(params, "interface") }
+        .or_else(|| unsafe { find_param(params, "iface") });
+    let (metric, preferred_iface) =
+        resolve_selection(unsafe { find_param(params, "metric") }, iface_raw);
+    let temp_unit = unsafe { find_param(params, "unit") }
+        .or_else(|| unsafe { find_param(params, "temp-unit") })
+        .map(parse_temp_unit)
+        .unwrap_or(TempUnit::Celsius);
+    let lang = unsafe { i18n::lang_from_params(params) };
     let mut inst = Box::new(GfInfo {
         host,
         style,
+        lang,
         metric,
+        temp_unit,
         preferred_iface,
         selected_idx: 0,
         ifaces: Vec::new(),
@@ -540,6 +663,8 @@ extern "C" fn create(
         prev_cpu_total: 0,
         prev_cpu_idle: 0,
         hist: [0; HISTORY_LEN],
+        rx_hist: [0; HISTORY_LEN],
+        tx_hist: [0; HISTORY_LEN],
         has_prev: false,
         live: false,
         led_on: false,
@@ -619,8 +744,11 @@ fn apply_net(inst: &mut GfInfo, bytes: &[u8]) {
     };
     inst.led_on = up;
     if inst.has_prev {
-        let rate = rx.saturating_sub(inst.prev_rx).saturating_add(tx.saturating_sub(inst.prev_tx));
-        inst.push_hist(rate);
+        inst.rx_hist.rotate_left(1);
+        inst.tx_hist.rotate_left(1);
+        inst.rx_hist[HISTORY_LEN - 1] = rx.saturating_sub(inst.prev_rx);
+        inst.tx_hist[HISTORY_LEN - 1] = tx.saturating_sub(inst.prev_tx);
+        inst.live = true;
     }
     inst.prev_rx = rx;
     inst.prev_tx = tx;
@@ -682,6 +810,8 @@ extern "C" fn on_pointer(instance: *mut c_void, event: DockappPointerEvent) -> b
             inst.selected_idx = (inst.selected_idx + 1) % inst.ifaces.len();
             inst.has_prev = false;
             inst.hist = [0; HISTORY_LEN];
+            inst.rx_hist = [0; HISTORY_LEN];
+            inst.tx_hist = [0; HISTORY_LEN];
             inst.live = false;
             return true;
         }
@@ -726,14 +856,32 @@ mod tests {
 
     #[test]
     fn metric_names_map_to_one_series() {
-        assert_eq!(parse_metric("net-load"), Metric::NetLoad);
-        assert_eq!(parse_metric("CPU_TEMP"), Metric::CpuTemp);
-        assert_eq!(parse_metric("gpu-temp"), Metric::GpuTemp);
-        assert_eq!(parse_metric("cpu"), Metric::CpuLoad);
-        assert_eq!(parse_metric("gpu-load"), Metric::GpuLoad);
-        assert_eq!(parse_metric("ram"), Metric::RamLoad);
-        assert_eq!(parse_metric("vram-load"), Metric::VramLoad);
-        assert_eq!(parse_metric("nope"), Metric::NetLoad);
+        assert_eq!(parse_metric("net-load"), Some(Metric::NetLoad));
+        assert_eq!(parse_metric("CPU_TEMP"), Some(Metric::CpuTemp));
+        assert_eq!(parse_metric("gpu-temp"), Some(Metric::GpuTemp));
+        assert_eq!(parse_metric("cpu"), Some(Metric::CpuLoad));
+        assert_eq!(parse_metric("gpu-load"), Some(Metric::GpuLoad));
+        assert_eq!(parse_metric("ram"), Some(Metric::RamLoad));
+        assert_eq!(parse_metric("vram-load"), Some(Metric::VramLoad));
+        assert_eq!(parse_metric("nope"), None);
+        assert_eq!(parse_metric("lo"), None);
+    }
+
+    #[test]
+    fn interface_names_a_temperature_and_unit_picks_the_scale() {
+        assert_eq!(resolve_selection(None, Some("gpu-temp")), (Metric::GpuTemp, None));
+        assert_eq!(resolve_selection(None, Some("cpu-temp")), (Metric::CpuTemp, None));
+        assert_eq!(resolve_selection(Some("cpu-temp"), Some("lo")), (Metric::CpuTemp, None));
+        assert_eq!(resolve_selection(None, Some("lo")), (Metric::NetLoad, Some("lo".to_string())));
+        assert_eq!(parse_temp_unit("f"), TempUnit::Fahrenheit);
+        assert_eq!(parse_temp_unit("celsius"), TempUnit::Celsius);
+        assert_eq!(format_value(Metric::CpuTemp, 46, TempUnit::Celsius), "46°C");
+        assert_eq!(format_value(Metric::GpuTemp, 0, TempUnit::Fahrenheit), "32°F");
+        assert_eq!(format_value(Metric::CpuTemp, 100, TempUnit::Fahrenheit), "212°F");
+        assert_eq!(plot_sample(Metric::CpuTemp, 100, TempUnit::Fahrenheit), (212, 212));
+        assert_eq!(Metric::CpuTemp.label("en"), "cpu-temp");
+        assert_eq!(Metric::GpuTemp.label("en"), "gpu-temp");
+        assert_eq!(Metric::CpuTemp.label("ru"), "цп°");
     }
 
     #[test]
@@ -742,6 +890,132 @@ mod tests {
         assert_eq!(bar_from_bottom(100, 100, 40, 20), 20);
         assert_eq!(bar_from_bottom(0, 100, 40, 20), 0);
         assert_eq!(bar_from_bottom(500, 100, 40, 20), 20);
+    }
+
+    #[test]
+    fn net_bars_leave_the_center_and_stay_inside_one_half() {
+        assert_eq!(bar_from_center(50, 100, 10), 5);
+        assert_eq!(bar_from_center(100, 100, 10), 10);
+        assert_eq!(bar_from_center(0, 100, 10), 0);
+        assert_eq!(bar_from_center(500, 100, 10), 10);
+    }
+
+    fn silent_host() -> HostApi {
+        extern "C" fn submit(
+            _host_ctx: *mut std::ffi::c_void,
+            _task_id: u64,
+            _task_data: *mut std::ffi::c_void,
+            _run: gefach_dockapp_abi::WorkerTaskFn,
+            _drop_data: gefach_dockapp_abi::WorkerDropFn,
+        ) -> bool {
+            false
+        }
+        extern "C" fn draw_text(
+            _host_ctx: *mut std::ffi::c_void,
+            _rgba_buf: *mut u8,
+            _buf_w: u32,
+            _buf_h: u32,
+            _text_ptr: *const u8,
+            _text_len: usize,
+            _x: f32,
+            _y: f32,
+            _max_w: f32,
+            _height: f32,
+            _px_size: f32,
+            _color: DockappRgba,
+            _justify: u32,
+        ) {
+        }
+        extern "C" fn lookup_icon(
+            _host_ctx: *mut std::ffi::c_void,
+            _name_ptr: *const u8,
+            _name_len: usize,
+            _size: u32,
+            _out_rgba: *mut u8,
+        ) -> bool {
+            false
+        }
+        extern "C" fn request_redraw(_host_ctx: *mut std::ffi::c_void) {}
+        HostApi {
+            host_ctx: std::ptr::null_mut(),
+            submit_task: submit,
+            draw_text,
+            lookup_icon,
+            request_redraw,
+        }
+    }
+
+    fn blank_info(metric: Metric) -> GfInfo {
+        GfInfo {
+            host: silent_host(),
+            style: DockappStyle::default(),
+            lang: "en",
+            metric,
+            temp_unit: TempUnit::Celsius,
+            preferred_iface: None,
+            selected_idx: 0,
+            ifaces: Vec::new(),
+            prev_rx: 0,
+            prev_tx: 0,
+            prev_cpu_total: 0,
+            prev_cpu_idle: 0,
+            hist: [0; HISTORY_LEN],
+            rx_hist: [0; HISTORY_LEN],
+            tx_hist: [0; HISTORY_LEN],
+            has_prev: false,
+            live: false,
+            led_on: false,
+            in_flight: false,
+        }
+    }
+
+    fn count_color(buf: &[u8], w: u32, y0: i32, y1: i32, rgb: (u8, u8, u8)) -> usize {
+        let mut n = 0;
+        for y in y0..y1 {
+            for x in 0..w as i32 {
+                let i = ((y as u32 * w + x as u32) * 4) as usize;
+                if buf[i] == rgb.0 && buf[i + 1] == rgb.1 && buf[i + 2] == rgb.2 {
+                    n += 1;
+                }
+            }
+        }
+        n
+    }
+
+    #[test]
+    fn net_load_splits_receive_up_and_transmit_down() {
+        let mut inst = blank_info(Metric::NetLoad);
+        apply_sample(&mut inst, b"Neth0\t1\t100\t40\n");
+        assert!(!inst.live);
+        apply_sample(&mut inst, b"Neth0\t1\t1124\t1064\n");
+        assert!(inst.live);
+        assert_eq!(inst.rx_hist[HISTORY_LEN - 1], 1024);
+        assert_eq!(inst.tx_hist[HISTORY_LEN - 1], 1024);
+        assert_eq!(inst.hist[HISTORY_LEN - 1], 0);
+
+        let mut buf = vec![0u8; 64 * 64 * 4];
+        inst.render_into(&mut buf, 64, 64);
+        let rx = (0x63, 0xe6, 0x8d);
+        let tx = (0xf0, 0xb3, 0x57);
+        // graph_y = 16, graph_h = 33, mid_y = 32 on a 64px tile.
+        assert!(count_color(&buf, 64, 16, 32, rx) > 0);
+        assert_eq!(count_color(&buf, 64, 16, 32, tx), 0);
+        assert!(count_color(&buf, 64, 33, 49, tx) > 0);
+        assert_eq!(count_color(&buf, 64, 33, 49, rx), 0);
+    }
+
+    #[test]
+    fn other_metrics_still_rise_from_the_bottom() {
+        let mut inst = blank_info(Metric::CpuLoad);
+        inst.hist = [50; HISTORY_LEN];
+        inst.live = true;
+        let mut buf = vec![0u8; 64 * 64 * 4];
+        inst.render_into(&mut buf, 64, 64);
+        let series = (0x63, 0xe6, 0x8d);
+        let tx = (0xf0, 0xb3, 0x57);
+        assert_eq!(count_color(&buf, 64, 18, 30, series), 0);
+        assert!(count_color(&buf, 64, 34, 48, series) > 0);
+        assert_eq!(count_color(&buf, 64, 16, 49, tx), 0);
     }
 
     #[test]

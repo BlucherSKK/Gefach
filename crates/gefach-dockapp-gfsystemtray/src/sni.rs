@@ -8,6 +8,9 @@
 //! then the directory itself; symbolic PNG is tinted); if that misses, the largest
 //! `IconPixmap` (ARGB32, bytes A,R,G,B) is used; an overlay is drawn at half size
 //! in the bottom-right corner.
+//!
+//! A failed `GetAll` or a name that only briefly leaves the watcher does not
+//! drop the icon: the last snapshot stays while that bus name still has an owner.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -17,6 +20,8 @@ use gefach_dockapp_abi::DockappRgba;
 use serde_json::Value;
 
 pub const MAX_SHOWN: usize = 4;
+/// Successful watcher snapshots that may omit a still-owned item before it is dropped.
+pub const ABSENT_GRACE: u8 = 3;
 const MAX_QUERIED: usize = 32;
 const MAX_PIXMAP: u32 = 96;
 const MAX_ICON_FILE: u64 = 1024 * 1024;
@@ -54,14 +59,62 @@ pub struct TrayEntry {
     pub overlay_name: String,
     pub overlay: Raster,
     pub passive: bool,
+    /// Consecutive successful watcher reads that did not list this item.
+    pub absent_polls: u8,
+}
+
+/// One registered id from a successful watcher read.
+pub enum Listed {
+    Fresh(TrayEntry),
+    /// Still registered, but `GetAll` failed. Keep the previous snapshot.
+    Unreadable {
+        service: String,
+        path: String,
+    },
+    /// Registered id whose bus name no longer has an owner.
+    Gone {
+        service: String,
+        path: String,
+    },
+}
+
+impl Listed {
+    fn service(&self) -> &str {
+        match self {
+            Self::Fresh(entry) => &entry.service,
+            Self::Unreadable {
+                service,
+                ..
+            }
+            | Self::Gone {
+                service,
+                ..
+            } => service,
+        }
+    }
+
+    fn path(&self) -> &str {
+        match self {
+            Self::Fresh(entry) => &entry.path,
+            Self::Unreadable {
+                path,
+                ..
+            }
+            | Self::Gone {
+                path,
+                ..
+            } => path,
+        }
+    }
 }
 
 pub fn shown_entries(items: &[TrayEntry]) -> Vec<&TrayEntry> {
     items.iter().filter(|item| !item.passive).take(MAX_SHOWN).collect()
 }
 
-pub fn query_sni_items(font: DockappRgba) -> Vec<TrayEntry> {
-    let Some(registered) = busctl_json(&[
+/// `None` when the watcher itself could not be read. The caller keeps its last list.
+pub fn query_sni_items(font: DockappRgba, previous: &[TrayEntry]) -> Option<Vec<TrayEntry>> {
+    let registered = busctl_json(&[
         "--user",
         "--json=short",
         "get-property",
@@ -69,23 +122,106 @@ pub fn query_sni_items(font: DockappRgba) -> Vec<TrayEntry> {
         "/StatusNotifierWatcher",
         "org.kde.StatusNotifierWatcher",
         "RegisteredStatusNotifierItems",
-    ]) else {
-        return Vec::new();
-    };
-    let Some(list) = registered.get("data").and_then(Value::as_array) else {
-        return Vec::new();
-    };
-    let mut items = Vec::new();
+    ])?;
+    let list = registered.get("data").and_then(Value::as_array)?;
+    let mut listed = Vec::new();
     for token in list.iter().filter_map(Value::as_str).take(MAX_QUERIED) {
         let Some((service, path)) = split_sni_id(token) else {
             continue;
         };
-        let Some(props) = item_properties(&service, &path) else {
+        if let Some(props) = item_properties(&service, &path) {
+            listed.push(Listed::Fresh(entry_from_properties(&service, &path, &props, font)));
+        } else if bus_name_owned(&service) {
+            listed.push(Listed::Unreadable {
+                service,
+                path,
+            });
+        } else {
+            listed.push(Listed::Gone {
+                service,
+                path,
+            });
+        }
+    }
+    Some(assemble_tray(previous, &listed, bus_name_owned))
+}
+
+/// Keep a still-owned icon when this poll could not refresh it, and for a few
+/// polls after the watcher drops the id.
+pub fn assemble_tray(
+    previous: &[TrayEntry],
+    listed: &[Listed],
+    mut missing_still_owned: impl FnMut(&str) -> bool,
+) -> Vec<TrayEntry> {
+    let mut out = Vec::new();
+    let mut used = vec![false; listed.len()];
+    for prev in previous {
+        let Some(idx) = listed
+            .iter()
+            .position(|item| item.service() == prev.service && item.path() == prev.path)
+        else {
+            if missing_still_owned(&prev.service) {
+                let mut kept = prev.clone();
+                kept.absent_polls = prev.absent_polls.saturating_add(1);
+                if kept.absent_polls <= ABSENT_GRACE {
+                    out.push(kept);
+                }
+            }
             continue;
         };
-        items.push(entry_from_properties(&service, &path, &props, font));
+        used[idx] = true;
+        match &listed[idx] {
+            Listed::Fresh(entry) => {
+                let mut entry = entry.clone();
+                entry.absent_polls = 0;
+                out.push(entry);
+            }
+            Listed::Unreadable {
+                ..
+            } => {
+                let mut kept = prev.clone();
+                kept.absent_polls = 0;
+                out.push(kept);
+            }
+            Listed::Gone {
+                ..
+            } => {}
+        }
     }
-    items
+    for (idx, item) in listed.iter().enumerate() {
+        if used[idx] {
+            continue;
+        }
+        if let Listed::Fresh(entry) = item {
+            let mut entry = entry.clone();
+            entry.absent_polls = 0;
+            out.push(entry);
+        }
+    }
+    out
+}
+
+fn bus_name_owned(service: &str) -> bool {
+    let Some(value) = busctl_json(&[
+        "--user",
+        "--json=short",
+        "call",
+        "org.freedesktop.DBus",
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus",
+        "NameHasOwner",
+        "s",
+        service,
+    ]) else {
+        // A failed check must not drop a live icon.
+        return true;
+    };
+    json_bool(&value).unwrap_or(true)
+}
+
+fn json_bool(value: &Value) -> Option<bool> {
+    let data = value.get("data")?;
+    data.as_bool().or_else(|| data.as_array()?.first()?.as_bool())
 }
 
 fn split_sni_id(token: &str) -> Option<(String, String)> {
@@ -181,6 +317,7 @@ fn entry_from_properties(
         overlay_name,
         overlay,
         passive,
+        absent_polls: 0,
     }
 }
 
@@ -454,12 +591,18 @@ fn decode_png_straight(data: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
     Some((sw, sh, out))
 }
 
+/// Version 2: the watcher could not be read. The host keeps the icons it has.
+pub fn encode_watcher_failure() -> Vec<u8> {
+    vec![2]
+}
+
 pub fn encode_items(items: &[TrayEntry]) -> Vec<u8> {
     let mut out = Vec::new();
     out.push(1);
     out.extend_from_slice(&(items.len().min(MAX_QUERIED) as u16).to_le_bytes());
     for item in items.iter().take(MAX_QUERIED) {
         out.push(u8::from(item.passive));
+        out.push(item.absent_polls);
         push_str(&mut out, &item.service);
         push_str(&mut out, &item.path);
         push_str(&mut out, &item.title);
@@ -471,46 +614,61 @@ pub fn encode_items(items: &[TrayEntry]) -> Vec<u8> {
     out
 }
 
-pub fn decode_items(data: &[u8]) -> Vec<TrayEntry> {
+/// `None` keeps the previous icons: watcher failure, or a payload that did not finish.
+pub fn decode_poll(data: &[u8]) -> Option<Vec<TrayEntry>> {
     if data.first().copied() != Some(1) || data.len() < 3 {
-        return Vec::new();
+        return None;
+    }
+    decode_items(data)
+}
+
+pub fn decode_items(data: &[u8]) -> Option<Vec<TrayEntry>> {
+    if data.first().copied() != Some(1) || data.len() < 3 {
+        return None;
     }
     let count = u16::from_le_bytes([data[1], data[2]]) as usize;
     let mut rest = &data[3..];
     let mut out = Vec::new();
+    let mut parsed = 0usize;
     for _ in 0..count {
         let Some((passive, next)) = rest.split_first() else {
-            break;
+            return None;
         };
         rest = next;
+        let Some((absent_polls, next)) = rest.split_first() else {
+            return None;
+        };
+        let absent_polls = *absent_polls;
+        rest = next;
         let Some((service, next)) = pop_str(rest) else {
-            break;
+            return None;
         };
         rest = next;
         let Some((path, next)) = pop_str(rest) else {
-            break;
+            return None;
         };
         rest = next;
         let Some((title, next)) = pop_str(rest) else {
-            break;
+            return None;
         };
         rest = next;
         let Some((icon_name, next)) = pop_str(rest) else {
-            break;
+            return None;
         };
         rest = next;
         let Some((pixmap, next)) = pop_raster(rest) else {
-            break;
+            return None;
         };
         rest = next;
         let Some((overlay_name, next)) = pop_str(rest) else {
-            break;
+            return None;
         };
         rest = next;
         let Some((overlay, next)) = pop_raster(rest) else {
-            break;
+            return None;
         };
         rest = next;
+        parsed += 1;
         if service.is_empty() || path.is_empty() {
             continue;
         }
@@ -523,9 +681,10 @@ pub fn decode_items(data: &[u8]) -> Vec<TrayEntry> {
             overlay_name,
             overlay,
             passive: *passive != 0,
+            absent_polls,
         });
     }
-    out
+    (parsed == count).then_some(out)
 }
 
 fn push_str(out: &mut Vec<u8>, text: &str) {
@@ -646,6 +805,7 @@ mod tests {
                 overlay_name: String::new(),
                 overlay: Raster::default(),
                 passive: i == 1,
+                absent_polls: 0,
             })
             .collect();
         let shown = shown_entries(&items);
@@ -668,9 +828,77 @@ mod tests {
             overlay_name: "emblem".to_string(),
             overlay: Raster::default(),
             passive: false,
+            absent_polls: 2,
         };
-        let back = decode_items(&encode_items(&[item.clone()]));
+        let encoded = encode_items(&[item.clone()]);
+        let back = decode_items(&encoded).unwrap();
         assert_eq!(back, vec![item]);
+        assert!(decode_poll(&encode_watcher_failure()).is_none());
+        assert!(decode_poll(&[]).is_none());
+        let mut cut = encoded;
+        cut.pop();
+        assert!(decode_poll(&cut).is_none());
+    }
+
+    fn sample(service: &str, polls: u8) -> TrayEntry {
+        TrayEntry {
+            service: service.to_string(),
+            path: "/StatusNotifierItem".to_string(),
+            title: service.to_string(),
+            icon_name: String::new(),
+            pixmap: Raster {
+                w: 1,
+                h: 1,
+                rgba: vec![9, 8, 7, 6],
+            },
+            overlay_name: String::new(),
+            overlay: Raster::default(),
+            passive: false,
+            absent_polls: polls,
+        }
+    }
+
+    #[test]
+    fn failed_refresh_keeps_the_previous_icon_in_place() {
+        let previous = vec![sample("vesktop", 0), sample("throne", 0)];
+        let fresh = sample("throne", 9);
+        let listed = [
+            Listed::Unreadable {
+                service: "vesktop".to_string(),
+                path: "/StatusNotifierItem".to_string(),
+            },
+            Listed::Fresh(fresh),
+        ];
+        let next = assemble_tray(&previous, &listed, |_| panic!("owned check"));
+        assert_eq!(next[0].service, "vesktop");
+        assert_eq!(next[0].pixmap.rgba, vec![9, 8, 7, 6]);
+        assert_eq!(next[0].absent_polls, 0);
+        assert_eq!(next[1].service, "throne");
+        assert_eq!(next[1].absent_polls, 0);
+    }
+
+    #[test]
+    fn a_name_that_leaves_the_watcher_stays_until_the_grace_expires() {
+        let previous = vec![sample("vesktop", 0)];
+        let once = assemble_tray(&previous, &[], |_| true);
+        assert_eq!(once[0].absent_polls, 1);
+        let mut held = once.clone();
+        for _ in 0..ABSENT_GRACE - 1 {
+            held = assemble_tray(&held, &[], |_| true);
+        }
+        assert_eq!(held[0].absent_polls, ABSENT_GRACE);
+        assert!(assemble_tray(&held, &[], |_| true).is_empty());
+        assert!(assemble_tray(&previous, &[], |_| false).is_empty());
+    }
+
+    #[test]
+    fn a_dead_bus_name_drops_even_when_the_watcher_still_lists_it() {
+        let previous = vec![sample("vesktop", 0)];
+        let listed = [Listed::Gone {
+            service: "vesktop".to_string(),
+            path: "/StatusNotifierItem".to_string(),
+        }];
+        assert!(assemble_tray(&previous, &listed, |_| panic!("owned check")).is_empty());
     }
 
     #[test]

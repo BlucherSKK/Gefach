@@ -10,6 +10,7 @@
 use std::ffi::c_void;
 
 use gefach_dockapp_abi::canvas::Canvas;
+use gefach_dockapp_abi::i18n;
 use gefach_dockapp_abi::{
     DOCKAPP_BUTTON_LEFT, DOCKAPP_BUTTON_RIGHT, DOCKAPP_POINTER_CLICK, DockappDescriptor,
     DockappParam, DockappPointerEvent, DockappRgba, DockappStyle, GEFACH_DOCKAPP_ABI_VERSION,
@@ -295,6 +296,7 @@ fn render_saver(style: SaverStyle, w: u32, h: u32, t: f32) -> Vec<u8> {
 struct GfScreensaver {
     host: HostApi,
     style: DockappStyle,
+    lang: &'static str,
     saver: SaverStyle,
     paused: bool,
     time_sec: f32,
@@ -330,6 +332,7 @@ impl GfScreensaver {
     fn render_into(&self, buf: &mut [u8], w: u32, h: u32) {
         let wi = w as i32;
         let hi = h as i32;
+        let _lang = i18n::phrases(self.lang).id;
         let bg = self.style.bg_color;
         let mut c = Canvas::new(buf, w, h);
         c.clear(bg);
@@ -361,6 +364,7 @@ extern "C" fn create(
     let mut inst = Box::new(GfScreensaver {
         host,
         style,
+        lang: unsafe { i18n::lang_from_params(params) },
         saver,
         paused: false,
         time_sec: 0.0,

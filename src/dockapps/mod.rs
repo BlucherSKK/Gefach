@@ -70,6 +70,19 @@ pub struct DockappManager {
     epoch: Instant,
 }
 
+/// Core language replaces any per-dockapp `lang` so every tile uses one locale.
+fn params_with_lang(params: &[(String, String)], lang: &str) -> Vec<(String, String)> {
+    let mut out = Vec::with_capacity(params.len() + 1);
+    for (key, value) in params {
+        if key.eq_ignore_ascii_case("lang") || key.eq_ignore_ascii_case("language") {
+            continue;
+        }
+        out.push((key.clone(), value.clone()));
+    }
+    out.push(("lang".to_string(), lang.to_string()));
+    out
+}
+
 impl Default for DockappManager {
     fn default() -> Self {
         Self::new()
@@ -125,15 +138,17 @@ impl DockappManager {
         let Some(tx) = pool.sender() else {
             return;
         };
+        let lang = gefach_dockapp_abi::i18n::resolve_lang(rc.language.as_deref());
         let mut loaded = Vec::new();
         for entry in &rc.dockapps.items {
             let norm = normalize_dockapp_name(&entry.name);
             let id = self.next_instance_id;
             self.next_instance_id += 1;
+            let params = params_with_lang(&entry.params, lang);
             match DockappInstance::load(
                 id,
                 &norm,
-                &entry.params,
+                &params,
                 tx.clone(),
                 theme,
                 &dock_font,

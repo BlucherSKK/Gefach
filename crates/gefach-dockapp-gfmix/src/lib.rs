@@ -6,6 +6,7 @@ use std::ffi::c_void;
 use std::process::Command;
 
 use gefach_dockapp_abi::canvas::Canvas;
+use gefach_dockapp_abi::i18n::{self, Phrases};
 use gefach_dockapp_abi::{
     DOCKAPP_BUTTON_LEFT, DOCKAPP_BUTTON_RIGHT, DOCKAPP_JUSTIFY_CENTER, DOCKAPP_JUSTIFY_LEFT,
     DOCKAPP_POINTER_CLICK, DOCKAPP_POINTER_SCROLL, DockappDescriptor, DockappParam,
@@ -123,6 +124,7 @@ fn apply_audio(volume: u8, muted: bool) {
 struct GfMix {
     host: HostApi,
     style: DockappStyle,
+    phrases: Phrases,
     volume: u8,
     muted: bool,
     step: u8,
@@ -260,9 +262,9 @@ impl GfMix {
 
         let px = (self.style.font_size * 0.72).clamp(6.0, 12.0);
         let title = if self.muted {
-            "MUTE"
+            self.phrases.mute
         } else {
-            "VOL"
+            self.phrases.vol
         };
         self.host.draw_text_str(
             buf,
@@ -311,9 +313,11 @@ extern "C" fn create(
         .unwrap_or(5);
     let dummy = unsafe { find_param(params, "backend") }
         .is_some_and(|s| s.trim().eq_ignore_ascii_case("dummy"));
+    let lang = unsafe { i18n::lang_from_params(params) };
     let mut inst = Box::new(GfMix {
         host,
         style,
+        phrases: i18n::phrases(lang),
         volume: 50,
         muted: false,
         step,

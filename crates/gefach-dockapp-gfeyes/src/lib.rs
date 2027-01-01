@@ -5,6 +5,7 @@
 use std::ffi::c_void;
 
 use gefach_dockapp_abi::canvas::Canvas;
+use gefach_dockapp_abi::i18n;
 use gefach_dockapp_abi::{
     DOCKAPP_POINTER_CLICK, DOCKAPP_POINTER_MOVE_GLOBAL, DockappDescriptor, DockappParam,
     DockappPointerEvent, DockappRgba, DockappStyle, GEFACH_DOCKAPP_ABI_VERSION, HostApi,
@@ -19,6 +20,7 @@ const MOD_VERSION: &[u8] = match option_env!("GEFACH_VERSION") {
 struct GfEyes {
     host: HostApi,
     style: DockappStyle,
+    lang: &'static str,
     dx: f32,
     dy: f32,
     blink_ticks: u8,
@@ -79,6 +81,7 @@ impl GfEyes {
     fn render_into(&self, buf: &mut [u8], w: u32, h: u32) {
         let wi = w as i32;
         let hi = h as i32;
+        let _lang = i18n::phrases(self.lang).id;
         let bg = self.style.bg_color;
         let mut c = Canvas::new(buf, w, h);
         c.clear(bg);
@@ -98,12 +101,18 @@ impl GfEyes {
 extern "C" fn create(
     host: HostApi,
     style: DockappStyle,
-    _params_ptr: *const DockappParam,
-    _params_len: usize,
+    params_ptr: *const DockappParam,
+    params_len: usize,
 ) -> *mut c_void {
+    let params = if params_ptr.is_null() || params_len == 0 {
+        &[]
+    } else {
+        unsafe { std::slice::from_raw_parts(params_ptr, params_len) }
+    };
     let inst = Box::new(GfEyes {
         host,
         style,
+        lang: unsafe { i18n::lang_from_params(params) },
         dx: 0.0,
         dy: 0.0,
         blink_ticks: 0,
