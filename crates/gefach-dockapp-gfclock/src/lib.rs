@@ -41,6 +41,20 @@ impl Default for TimeSnap {
     }
 }
 
+/// Weekday and month pixel size. Twice the previous label
+/// (`row_h * 0.72`, capped at the dock font and at 6..=13).
+fn calendar_label_px(row_h: i32, font_size: f32) -> f32 {
+    (row_h as f32 * 0.72).min(font_size * 0.72).clamp(6.0, 13.0) * 2.0
+}
+
+/// Right column wide enough for three narrow capitals at `label_px`.
+fn calendar_right_width(box_w: i32, label_px: f32) -> i32 {
+    let month_w = (label_px * 1.56).ceil() as i32;
+    let right_min = (box_w * 46 / 100).max(1);
+    let right_max = (box_w - 8).max(right_min);
+    month_w.clamp(right_min, right_max)
+}
+
 fn read_local_time() -> TimeSnap {
     let mut now: libc::time_t = 0;
     let mut tm = unsafe { std::mem::zeroed::<libc::tm>() };
@@ -96,7 +110,15 @@ impl GfClock {
         c.draw_bevel_inset(0, 0, wi, hi, bg.lighten(42), bg.darken(42));
 
         let pad = (wi / 16).max(2);
-        let lcd_h = ((hi - pad * 3) * 42 / 100).max(16);
+        let lcd_span = ((hi - pad * 3) * 42 / 100).max(16);
+        let cal_span = (hi - (pad + lcd_span + pad) - pad).max(12);
+        let label_half = ((cal_span - 4).max(8) / 2).max(1);
+        // Two pixels move from the clock to the calendar so the doubled labels stay apart.
+        let lcd_h = if lcd_span > 16 {
+            lcd_span - 2
+        } else {
+            lcd_span
+        };
         let lcd_y = pad;
         let lcd_w = (wi - pad * 2).max(10);
         c.fill_rect(pad, lcd_y, lcd_w, lcd_h, lcd_bg);
@@ -168,18 +190,18 @@ impl GfClock {
         let day_num = format!("{}", self.time.mday);
 
         // Day number is vertically centered on the left. Month sits above the
-        // weekday in the right column.
+        // weekday. Those two labels are twice the previous pixel size.
         let inset = 2;
         let box_x = pad + inset;
         let box_y = cal_y + inset;
         let box_w = (lcd_w - inset * 2).max(8);
         let box_h = (cal_h - inset * 2).max(8);
-        let left_w = (box_w * 54 / 100).clamp(1, box_w - 1);
+        let small_px = calendar_label_px(label_half, self.style.font_size);
+        let right_w = calendar_right_width(box_w, small_px).clamp(1, box_w - 1);
+        let left_w = box_w - right_w;
         let right_x = box_x + left_w;
-        let right_w = box_w - left_w;
         let half = box_h / 2;
         let big_px = (box_h as f32 * 0.78).min(left_w as f32 * 0.78).clamp(8.0, 28.0);
-        let small_px = (half as f32 * 0.72).min(self.style.font_size * 0.72).clamp(6.0, 13.0);
         let accent = DockappRgba::rgb(0xbf, 0x61, 0x6a);
 
         self.host.draw_text_str(
@@ -347,4 +369,33 @@ static DESCRIPTOR: DockappDescriptor = DockappDescriptor {
 #[unsafe(no_mangle)]
 pub extern "C" fn gefach_dockapp_descriptor() -> *const DockappDescriptor {
     &DESCRIPTOR
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{calendar_label_px, calendar_right_width};
+
+    #[test]
+    fn weekday_and_month_are_twice_the_previous_label() {
+        // 64px tile: the calendar row that used to set the label size.
+        let row_h = 13;
+        let font_size = 24.0;
+        let previous = (row_h as f32 * 0.72).min(font_size * 0.72).clamp(6.0, 13.0);
+        let px = calendar_label_px(row_h, font_size);
+        assert!((px - previous * 2.0).abs() < f32::EPSILON);
+        assert!((px - 18.72).abs() < 0.01);
+    }
+
+    #[test]
+    fn month_column_fits_three_narrow_capitals() {
+        let px = calendar_label_px(13, 24.0);
+        let box_w = 52;
+        let right = calendar_right_width(box_w, px);
+        let three = px * 0.5 * 3.0;
+        assert!(
+            (right as f32) + 0.01 >= three,
+            "right {right} is narrower than three capitals {three}"
+        );
+        assert!(box_w - right >= 8);
+    }
 }

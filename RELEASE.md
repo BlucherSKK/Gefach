@@ -1,36 +1,14 @@
-# Gefach 1.0.21
+# Gefach 1.0.22
 
-1.0.21 changes the dockapps. Their words follow the session language. The tray keeps an icon when a read fails. The clock calendar puts the day on the left. `gfinfo` draws network traffic both ways and can show Fahrenheit. The tray face, the four-icon grid, and dock placement from 1.0.20 are unchanged. `Cargo.toml` stays 0.1.0.
-
-## Language
-
-- `<core><language>` sets dockapp text. `<lang>` and `<locale>` are the same element. An empty value follows `LANG`, then `LC_ALL`, then `LC_MESSAGES`.
-- A POSIX tag (`ru_RU.UTF-8`), an Archinstall code (`ru`, `pt_BR`, `zh-CN`), or the English or native name of a language in the Archinstall menu is accepted. An unknown value is English.
-- `gfclock` uses that language for the weekday and the month. `gfmix` uses it for mute and volume. `gfinfo` uses it for the metric header and for `N/A`. `gfeyes`, `gfscreensaver`, and `gfsystemtray` take the same language and draw no words.
-- Rates stay `K`/`M`/`G`, and temperatures stay `°C` / `°F`. A font without the glyphs still shows boxes. An old `rc.xml` without `<language>` still loads and follows `LANG`.
-
-## System tray
-
-- A failed watcher read leaves the icons that are already shown.
-- A failed property read keeps the last icon while that service still owns its bus name. A timeout on a busy Electron tray item no longer clears the tile.
-- A name that leaves the watcher for a moment stays for three successful polls if it is still owned. A name with no owner is dropped at once.
-- `Status=Passive` stays hidden. The flat face, the 2×2 grid, and the click actions from 1.0.20 are unchanged.
+1.0.22 draws the `gfclock` month and weekday at twice the previous size. The day number stays on the left. Language, the tray, and the meters from 1.0.21 are unchanged. `Cargo.toml` stays 0.1.0.
 
 ## Clock
 
-- The day-of-month number sits on the left, vertically centered. The month is above the weekday on the right. The weekday uses the accent color.
-- The 7-segment clock is unchanged. A click still toggles 12-hour and 24-hour time.
-
-## Meters
-
-- `net-load` draws receive upward in green and transmit downward in amber, both from a center line. The footer shows both rates. The scale follows the peak of either direction. A NIC name in `interface` still selects that interface, and a click still cycles interfaces.
-- `cpu-temp`, `gpu-temp`, `cpu-load`, `gpu-load`, `ram-load`, and `vram-load` rise from the bottom of the well. Loads stay on a fixed 0–100 scale.
-- `unit="c"` is the default. `unit="f"` (also `fahrenheit`) shows Fahrenheit. The bar is 0–100 °C or 32–212 °F.
-- A metric name in `interface` selects that meter. Any other `interface` value is a NIC name for `net-load`. `metric` wins. Underscores match hyphens. An unknown `metric` stays `net-load`.
-- In English the headers stay `cpu-temp`, `gpu-temp`, `cpu-load`, `gpu-load`, `ram-load`, and `vram-load`. Other languages use a short header. A missing sensor or a link that is down turns the mark red and the footer says `N/A` in the dockapp language. The last trace stays.
-- CPU temperature comes from `coretemp`, `k10temp`, or `zenpower`. GPU temperature, GPU load, and VRAM come from the DRM card with the largest VRAM. RAM comes from `MemAvailable`.
-
-The running compositor does not pick this up. Replace the dockapp modules and start a new session.
+- The month and the weekday are twice the previous pixel size. On a 64px tile with the usual dock font that is about 19px.
+- The right column fits three narrow capitals, so a short month name such as `ЯНВ` is not cut to an ellipsis.
+- The clock gives the calendar two pixels so the two lines stay apart. The 7-segment digits are two pixels shorter. A click still toggles 12-hour and 24-hour time.
+- The day number stays vertically centered on the left. The month stays above the weekday. The weekday still uses the accent color.
+- The running compositor does not pick this up. Replace `gefach-dockapp-gfclock` and start a new session.
 
 ## Install
 
