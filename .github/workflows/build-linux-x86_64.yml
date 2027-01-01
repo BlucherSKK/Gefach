@@ -116,49 +116,6 @@ jobs:
             echo "NOTE: '${VERSION}' is not strict SemVer; keeping Cargo.toml version and overriding binary version via GEFACH_VERSION=${VERSION}."
           fi
 
-      - name: Create GitHub Release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          IS_PRERELEASE: ${{ inputs.prerelease }}
-          OVERWRITE_RELEASE_MESSAGE: ${{ inputs.overwrite_release_message }}
-          NOTES_URL: ${{ inputs.url }}
-        run: |
-          set -euo pipefail
-          if gh release view "${TAG}" >/dev/null 2>&1; then
-            echo "Release ${TAG} already exists."
-            exit 0
-          fi
-          EXTRA_ARGS=()
-          if [[ "${IS_PRERELEASE}" == "true" ]]; then
-            EXTRA_ARGS+=(--prerelease)
-          fi
-          NOTES_ARGS=(--generate-notes)
-          if [[ "${OVERWRITE_RELEASE_MESSAGE}" == "true" ]]; then
-            if [[ -z "${NOTES_URL}" ]]; then
-              echo "ERROR: Overwrite release message is checked, but url is empty" >&2
-              exit 1
-            fi
-            case "${NOTES_URL}" in
-              https://github.com/*/blob/*)
-                NOTES_URL="https://raw.githubusercontent.com/${NOTES_URL#https://github.com/}"
-                NOTES_URL="${NOTES_URL/\/blob\//\/}"
-                ;;
-              https://*|http://*) ;;
-              *)
-                echo "ERROR: url must be an http(s) address of a Markdown file, got '${NOTES_URL}'" >&2
-                exit 1
-                ;;
-            esac
-            echo "Release notes: ${NOTES_URL}"
-            curl -fsSL --retry 3 -o /tmp/gefach-release-notes.md "${NOTES_URL}"
-            NOTES_ARGS=(--notes-file /tmp/gefach-release-notes.md)
-          fi
-          gh release create "${TAG}" \
-            --target "${{ github.sha }}" \
-            --title "Gefach ${TAG}" \
-            "${NOTES_ARGS[@]}" \
-            "${EXTRA_ARGS[@]}"
-
       - name: Install Linux build dependencies (no libxkbcommon-dev, no libpixman-1-dev)
         run: |
           sudo apt-get update
@@ -284,197 +241,6 @@ jobs:
             dist/gefach-${{ env.TAG }}-linux-x86_64.tar.gz
             dist/gefach-${{ env.TAG }}-linux-x86_64.tar.gz.sha256
           if-no-files-found: error
-
-      - name: Publish GitHub Release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          for attempt in $(seq 1 10); do
-            if gh release upload "${TAG}" \
-              "dist/gefach-${TAG}-linux-x86_64.tar.gz" \
-              "dist/gefach-${TAG}-linux-x86_64.tar.gz.sha256" \
-              --clobber; then
-              exit 0
-            fi
-            echo "Release ${TAG} is not ready yet (attempt ${attempt})."
-            sleep 10
-          done
-          echo "ERROR: could not upload the x86_64 archive to ${TAG}" >&2
-          exit 1
-
-      - name: Publish to AUR (gefach & gefach-bin)
-        if: ${{ inputs.publish_aur }}
-        env:
-          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
-          AUR_USERNAME: ${{ secrets.AUR_USERNAME }}
-          AUR_EMAIL: ${{ secrets.AUR_EMAIL }}
-        run: |
-          set -euo pipefail
-          if [[ -z "${AUR_SSH_PRIVATE_KEY}" ]]; then
-            echo "::notice::Secret AUR_SSH_PRIVATE_KEY is not set — skipping AUR publish. Add it under Settings -> Secrets and variables -> Actions."
-            exit 0
-          fi
-
-          REPO_ROOT="$(pwd)"
-          PKGVER="${VERSION//-/.}"
-          SRC_TARBALL_URL="https://github.com/BlucherSKK/Gefach/archive/refs/tags/${TAG}.tar.gz"
-          SRC_TARBALL="/tmp/gefach-${TAG}.tar.gz"
-          BIN_ASSET_NAME="gefach-${TAG}-linux-x86_64.tar.gz"
-          BIN_ASSET_URL="https://github.com/BlucherSKK/Gefach/releases/download/${TAG}/${BIN_ASSET_NAME}"
-
-          trap 'rm -f "${HOME}/.ssh/aur_key" /tmp/gefach-*.tar.gz' EXIT
-
-          echo "Downloading source tag archive: ${SRC_TARBALL_URL}"
-          for attempt in 1 2 3 4 5; do
-            if curl -fsSL -o "${SRC_TARBALL}" "${SRC_TARBALL_URL}"; then
-              break
-            fi
-            if [[ "${attempt}" -eq 5 ]]; then
-              echo "ERROR: Failed to download ${SRC_TARBALL_URL}" >&2
-              exit 1
-            fi
-            sleep 3
-          done
-          SRC_SHA256="$(sha256sum "${SRC_TARBALL}" | awk '{print $1}')"
-          echo "Source SHA256: ${SRC_SHA256}"
-
-          BIN_SHA256="$(awk '{print $1}' "dist/${BIN_ASSET_NAME}.sha256")"
-          echo "Binary release SHA256: ${BIN_SHA256}"
-          echo "Verifying release asset URL: ${BIN_ASSET_URL}"
-          for attempt in 1 2 3 4 5; do
-            if curl -fsIL "${BIN_ASSET_URL}" >/dev/null; then
-              break
-            fi
-            if [[ "${attempt}" -eq 5 ]]; then
-              echo "ERROR: Release asset not reachable at ${BIN_ASSET_URL}" >&2
-              exit 1
-            fi
-            sleep 3
-          done
-
-          mkdir -p "${HOME}/.ssh"
-          chmod 700 "${HOME}/.ssh"
-          printf '%s\n' "${AUR_SSH_PRIVATE_KEY}" > "${HOME}/.ssh/aur_key"
-          chmod 600 "${HOME}/.ssh/aur_key"
-          ssh-keyscan -H aur.archlinux.org >> "${HOME}/.ssh/known_hosts" 2>/dev/null
-
-          export GIT_SSH_COMMAND="ssh -i ${HOME}/.ssh/aur_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
-
-          publish_aur_pkg() {
-            local PKGNAME="$1"
-            local VARIANT="$2"
-            local SHA256="$3"
-            local AUR_DIR="/tmp/aur-${PKGNAME}"
-
-            rm -rf "${AUR_DIR}"
-            git clone "ssh://aur@aur.archlinux.org/${PKGNAME}.git" "${AUR_DIR}"
-
-            local PKGREL=1
-            if [[ -f "${AUR_DIR}/PKGBUILD" ]]; then
-              local OLD_VER OLD_REL
-              OLD_VER="$(sed -n 's/^pkgver=//p' "${AUR_DIR}/PKGBUILD" | head -n1)"
-              OLD_REL="$(sed -n 's/^pkgrel=//p' "${AUR_DIR}/PKGBUILD" | head -n1)"
-              if [[ "${OLD_VER}" == "${PKGVER}" && "${OLD_REL}" =~ ^[0-9]+$ ]]; then
-                PKGREL=$((OLD_REL + 1))
-              fi
-            fi
-
-            python3 "${REPO_ROOT}/packaging/aur/generate_aur.py" \
-              --out-dir "${AUR_DIR}" \
-              --pkgname "${PKGNAME}" \
-              --variant "${VARIANT}" \
-              --tag "${TAG}" \
-              --pkgver "${PKGVER}" \
-              --pkgrel "${PKGREL}" \
-              --sha256 "${SHA256}"
-
-            (
-              cd "${AUR_DIR}"
-              git checkout -B master
-              git config user.name "${AUR_USERNAME:-BlucherSKK}"
-              git config user.email "${AUR_EMAIL:-rus.bondarenko2007@gmail.com}"
-              git add PKGBUILD .SRCINFO
-              if git diff --cached --quiet; then
-                echo "AUR package ${PKGNAME} is already up to date at ${PKGVER}-${PKGREL}"
-              else
-                git commit -m "Update ${PKGNAME} to ${PKGVER}-${PKGREL}"
-                git push origin master
-                echo "Published ${PKGNAME} ${PKGVER}-${PKGREL} to AUR!"
-              fi
-            )
-          }
-
-          publish_aur_pkg "gefach" "source" "${SRC_SHA256}"
-          publish_aur_pkg "gefach-bin" "bin" "${BIN_SHA256}"
-
-      - name: Publish dockapps to AUR (gefach-dockapp-*)
-        if: ${{ inputs.publish_dockapps_aur }}
-        env:
-          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
-          AUR_USERNAME: ${{ secrets.AUR_USERNAME }}
-          AUR_EMAIL: ${{ secrets.AUR_EMAIL }}
-        run: |
-          set -euo pipefail
-          if [[ -z "${AUR_SSH_PRIVATE_KEY}" ]]; then
-            echo "::notice::Secret AUR_SSH_PRIVATE_KEY is not set — skipping dockapp AUR publish."
-            exit 0
-          fi
-
-          REPO_ROOT="$(pwd)"
-          PKGVER="${VERSION//-/.}"
-          SRC_TARBALL_URL="https://github.com/BlucherSKK/Gefach/archive/refs/tags/${TAG}.tar.gz"
-          SRC_TARBALL="/tmp/gefach-${TAG}.tar.gz"
-          trap 'rm -f "${HOME}/.ssh/aur_key" /tmp/gefach-*.tar.gz' EXIT
-
-          curl -fsSL --retry 5 -o "${SRC_TARBALL}" "${SRC_TARBALL_URL}"
-          SRC_SHA256="$(sha256sum "${SRC_TARBALL}" | awk '{print $1}')"
-
-          mkdir -p "${HOME}/.ssh"
-          chmod 700 "${HOME}/.ssh"
-          printf '%s\n' "${AUR_SSH_PRIVATE_KEY}" > "${HOME}/.ssh/aur_key"
-          chmod 600 "${HOME}/.ssh/aur_key"
-          ssh-keyscan -H aur.archlinux.org >> "${HOME}/.ssh/known_hosts" 2>/dev/null
-          export GIT_SSH_COMMAND="ssh -i ${HOME}/.ssh/aur_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
-
-          for DOCK in gfclock gfsystemtray gfinfo gfeyes gfscreensaver gfmix; do
-            PKGNAME="gefach-dockapp-${DOCK}"
-            AUR_DIR="/tmp/aur-${PKGNAME}"
-            rm -rf "${AUR_DIR}"
-            if ! git clone "ssh://aur@aur.archlinux.org/${PKGNAME}.git" "${AUR_DIR}"; then
-              echo "::warning::Could not clone AUR repo ${PKGNAME}; skipping."
-              continue
-            fi
-            PKGREL=1
-            if [[ -f "${AUR_DIR}/PKGBUILD" ]]; then
-              OLD_VER="$(sed -n 's/^pkgver=//p' "${AUR_DIR}/PKGBUILD" | head -n1)"
-              OLD_REL="$(sed -n 's/^pkgrel=//p' "${AUR_DIR}/PKGBUILD" | head -n1)"
-              if [[ "${OLD_VER}" == "${PKGVER}" && "${OLD_REL}" =~ ^[0-9]+$ ]]; then
-                PKGREL=$((OLD_REL + 1))
-              fi
-            fi
-            python3 "${REPO_ROOT}/packaging/aur/generate_dockapp_aur.py" \
-              --out-dir "${AUR_DIR}" \
-              --name "${DOCK}" \
-              --tag "${TAG}" \
-              --pkgver "${PKGVER}" \
-              --pkgrel "${PKGREL}" \
-              --sha256 "${SRC_SHA256}"
-            (
-              cd "${AUR_DIR}"
-              git checkout -B master
-              git config user.name "${AUR_USERNAME:-BlucherSKK}"
-              git config user.email "${AUR_EMAIL:-rus.bondarenko2007@gmail.com}"
-              git add PKGBUILD .SRCINFO
-              if git diff --cached --quiet; then
-                echo "AUR package ${PKGNAME} is already up to date at ${PKGVER}-${PKGREL}"
-              else
-                git commit -m "Update ${PKGNAME} to ${PKGVER}-${PKGREL}"
-                git push origin master
-                echo "Published ${PKGNAME} ${PKGVER}-${PKGREL} to AUR!"
-              fi
-            )
-          done
 
   build-linux-x86_64-musl:
     name: Build (x86_64-unknown-linux-musl)
@@ -658,23 +424,6 @@ jobs:
             dist/gefach-${{ env.TAG }}-linux-x86_64-musl.tar.gz
             dist/gefach-${{ env.TAG }}-linux-x86_64-musl.tar.gz.sha256
           if-no-files-found: error
-      - name: Upload to the GitHub Release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          for attempt in $(seq 1 40); do
-            if gh release upload "${TAG}" \
-              "dist/gefach-${TAG}-linux-x86_64-musl.tar.gz" \
-              "dist/gefach-${TAG}-linux-x86_64-musl.tar.gz.sha256" \
-              --clobber; then
-              exit 0
-            fi
-            echo "Release ${TAG} is not ready yet (attempt ${attempt})."
-            sleep 15
-          done
-          echo "ERROR: could not upload the x86_64 musl archive to ${TAG}" >&2
-          exit 1
 
 
   build-linux-aarch64:
@@ -817,23 +566,6 @@ jobs:
             dist/gefach-${{ env.TAG }}-linux-aarch64.tar.gz
             dist/gefach-${{ env.TAG }}-linux-aarch64.tar.gz.sha256
           if-no-files-found: error
-      - name: Upload to the GitHub Release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          for attempt in $(seq 1 40); do
-            if gh release upload "${TAG}" \
-              "dist/gefach-${TAG}-linux-aarch64.tar.gz" \
-              "dist/gefach-${TAG}-linux-aarch64.tar.gz.sha256" \
-              --clobber; then
-              exit 0
-            fi
-            echo "Release ${TAG} is not ready yet (attempt ${attempt})."
-            sleep 15
-          done
-          echo "ERROR: could not upload the aarch64 archive to ${TAG}" >&2
-          exit 1
 
   build-linux-aarch64-musl:
     name: Build (aarch64-unknown-linux-musl)
@@ -1017,23 +749,6 @@ jobs:
             dist/gefach-${{ env.TAG }}-linux-aarch64-musl.tar.gz
             dist/gefach-${{ env.TAG }}-linux-aarch64-musl.tar.gz.sha256
           if-no-files-found: error
-      - name: Upload to the GitHub Release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          for attempt in $(seq 1 40); do
-            if gh release upload "${TAG}" \
-              "dist/gefach-${TAG}-linux-aarch64-musl.tar.gz" \
-              "dist/gefach-${TAG}-linux-aarch64-musl.tar.gz.sha256" \
-              --clobber; then
-              exit 0
-            fi
-            echo "Release ${TAG} is not ready yet (attempt ${attempt})."
-            sleep 15
-          done
-          echo "ERROR: could not upload the aarch64 musl archive to ${TAG}" >&2
-          exit 1
 
   build-deb-debian:
     name: Build Debian .deb (amd64)
@@ -1191,23 +906,6 @@ jobs:
             dist/gefach_${{ env.DEB_VERSION }}-1_amd64.deb
             dist/gefach_${{ env.DEB_VERSION }}-1_amd64.deb.sha256
           if-no-files-found: error
-      - name: Upload to the GitHub Release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          for attempt in $(seq 1 40); do
-            if gh release upload "${TAG}" \
-              "dist/gefach_${DEB_VERSION}-1_amd64.deb" \
-              "dist/gefach_${DEB_VERSION}-1_amd64.deb.sha256" \
-              --clobber; then
-              exit 0
-            fi
-            echo "Release ${TAG} is not ready yet (attempt ${attempt})."
-            sleep 15
-          done
-          echo "ERROR: could not upload the Debian amd64 .deb to ${TAG}" >&2
-          exit 1
 
   build-deb-armbian:
     name: Build Armbian / Debian .deb (arm64)
@@ -1365,21 +1063,332 @@ jobs:
             dist/gefach_${{ env.DEB_VERSION }}-1_arm64.deb
             dist/gefach_${{ env.DEB_VERSION }}-1_arm64.deb.sha256
           if-no-files-found: error
-      - name: Upload to the GitHub Release
+
+
+  publish:
+    name: Publish GitHub Release
+    needs:
+      - build-linux-x86_64
+      - build-linux-x86_64-musl
+      - build-linux-aarch64
+      - build-linux-aarch64-musl
+      - build-deb-debian
+      - build-deb-armbian
+    if: success()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Prepare version from release notes
+        env:
+          OVERWRITE_RELEASE_MESSAGE: ${{ inputs.overwrite_release_message }}
+          NOTES_URL: ${{ inputs.url }}
+        run: |
+          set -euo pipefail
+          NOTES_FILE="RELEASE.md"
+          if [[ "${OVERWRITE_RELEASE_MESSAGE}" == "true" ]]; then
+            if [[ -z "${NOTES_URL}" ]]; then
+              echo "ERROR: Overwrite release message is checked, but url is empty" >&2
+              exit 1
+            fi
+            case "${NOTES_URL}" in
+              https://github.com/*/blob/*)
+                FETCH_URL="https://raw.githubusercontent.com/${NOTES_URL#https://github.com/}"
+                FETCH_URL="${FETCH_URL/\/blob\//\/}"
+                ;;
+              https://*|http://*) FETCH_URL="${NOTES_URL}" ;;
+              *)
+                echo "ERROR: url must be an http(s) address of a Markdown file, got '${NOTES_URL}'" >&2
+                exit 1
+                ;;
+            esac
+            NOTES_FILE="/tmp/gefach-release-notes.md"
+            echo "Release notes: ${FETCH_URL}"
+            curl -fsSL --retry 3 -o "${NOTES_FILE}" "${FETCH_URL}"
+          fi
+          TAG="$(python3 packaging/release_tag.py "${NOTES_FILE}")"
+          VERSION="${TAG#v}"
+          DEB_VERSION="${VERSION//-/\~}"
+          {
+            echo "TAG=${TAG}"
+            echo "VERSION=${VERSION}"
+            echo "DEB_VERSION=${DEB_VERSION}"
+          } >> "${GITHUB_ENV}"
+
+      - name: Download release assets
+        uses: actions/download-artifact@v4
+        with:
+          pattern: gefach-*
+          merge-multiple: true
+          path: dist
+
+      - name: Require every target archive
+        run: |
+          set -euo pipefail
+          missing=0
+          for f in \
+            "dist/gefach-${TAG}-linux-x86_64.tar.gz" \
+            "dist/gefach-${TAG}-linux-x86_64.tar.gz.sha256" \
+            "dist/gefach-${TAG}-linux-x86_64-musl.tar.gz" \
+            "dist/gefach-${TAG}-linux-x86_64-musl.tar.gz.sha256" \
+            "dist/gefach-${TAG}-linux-aarch64.tar.gz" \
+            "dist/gefach-${TAG}-linux-aarch64.tar.gz.sha256" \
+            "dist/gefach-${TAG}-linux-aarch64-musl.tar.gz" \
+            "dist/gefach-${TAG}-linux-aarch64-musl.tar.gz.sha256" \
+            "dist/gefach_${DEB_VERSION}-1_amd64.deb" \
+            "dist/gefach_${DEB_VERSION}-1_amd64.deb.sha256" \
+            "dist/gefach_${DEB_VERSION}-1_arm64.deb" \
+            "dist/gefach_${DEB_VERSION}-1_arm64.deb.sha256"
+          do
+            if [[ ! -f "${f}" ]]; then
+              echo "missing ${f}" >&2
+              missing=1
+            fi
+          done
+          find dist -type f | sort
+          if [[ "${missing}" -ne 0 ]]; then
+            exit 1
+          fi
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IS_PRERELEASE: ${{ inputs.prerelease }}
+          OVERWRITE_RELEASE_MESSAGE: ${{ inputs.overwrite_release_message }}
+          NOTES_URL: ${{ inputs.url }}
+        run: |
+          set -euo pipefail
+          rm -f /tmp/gefach-release-created /tmp/gefach-release-uploaded
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "ERROR: release ${TAG} already exists. Delete the release and the tag before running this workflow again." >&2
+            exit 1
+          fi
+          EXTRA_ARGS=()
+          if [[ "${IS_PRERELEASE}" == "true" ]]; then
+            EXTRA_ARGS+=(--prerelease)
+          fi
+          NOTES_ARGS=(--generate-notes)
+          if [[ "${OVERWRITE_RELEASE_MESSAGE}" == "true" ]]; then
+            if [[ -z "${NOTES_URL}" ]]; then
+              echo "ERROR: Overwrite release message is checked, but url is empty" >&2
+              exit 1
+            fi
+            case "${NOTES_URL}" in
+              https://github.com/*/blob/*)
+                NOTES_URL="https://raw.githubusercontent.com/${NOTES_URL#https://github.com/}"
+                NOTES_URL="${NOTES_URL/\/blob\//\/}"
+                ;;
+              https://*|http://*) ;;
+              *)
+                echo "ERROR: url must be an http(s) address of a Markdown file, got '${NOTES_URL}'" >&2
+                exit 1
+                ;;
+            esac
+            echo "Release notes: ${NOTES_URL}"
+            curl -fsSL --retry 3 -o /tmp/gefach-release-notes.md "${NOTES_URL}"
+            NOTES_ARGS=(--notes-file /tmp/gefach-release-notes.md)
+          fi
+          gh release create "${TAG}" \
+            --target "${{ github.sha }}" \
+            --title "Gefach ${TAG}" \
+            "${NOTES_ARGS[@]}" \
+            "${EXTRA_ARGS[@]}"
+          touch /tmp/gefach-release-created
+
+      - name: Upload release assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          for attempt in $(seq 1 40); do
-            if gh release upload "${TAG}" \
-              "dist/gefach_${DEB_VERSION}-1_arm64.deb" \
-              "dist/gefach_${DEB_VERSION}-1_arm64.deb.sha256" \
-              --clobber; then
-              exit 0
-            fi
-            echo "Release ${TAG} is not ready yet (attempt ${attempt})."
-            sleep 15
-          done
-          echo "ERROR: could not upload the Armbian arm64 .deb to ${TAG}" >&2
-          exit 1
+          shopt -s nullglob
+          assets=(dist/*)
+          if [[ "${#assets[@]}" -eq 0 ]]; then
+            echo "ERROR: no release assets in dist/" >&2
+            exit 1
+          fi
+          gh release upload "${TAG}" "${assets[@]}" --clobber
+          touch /tmp/gefach-release-uploaded
 
+      - name: Remove the release if the upload did not finish
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ -f /tmp/gefach-release-created && ! -f /tmp/gefach-release-uploaded ]]; then
+            gh release delete "${TAG}" --yes --cleanup-tag
+          fi
+
+      - name: Publish to AUR (gefach & gefach-bin)
+        if: ${{ inputs.publish_aur }}
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+          AUR_USERNAME: ${{ secrets.AUR_USERNAME }}
+          AUR_EMAIL: ${{ secrets.AUR_EMAIL }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${AUR_SSH_PRIVATE_KEY}" ]]; then
+            echo "::notice::Secret AUR_SSH_PRIVATE_KEY is not set — skipping AUR publish. Add it under Settings -> Secrets and variables -> Actions."
+            exit 0
+          fi
+
+          REPO_ROOT="$(pwd)"
+          PKGVER="${VERSION//-/.}"
+          SRC_TARBALL_URL="https://github.com/BlucherSKK/Gefach/archive/refs/tags/${TAG}.tar.gz"
+          SRC_TARBALL="/tmp/gefach-${TAG}.tar.gz"
+          BIN_ASSET_NAME="gefach-${TAG}-linux-x86_64.tar.gz"
+          BIN_ASSET_URL="https://github.com/BlucherSKK/Gefach/releases/download/${TAG}/${BIN_ASSET_NAME}"
+
+          trap 'rm -f "${HOME}/.ssh/aur_key" /tmp/gefach-*.tar.gz' EXIT
+
+          echo "Downloading source tag archive: ${SRC_TARBALL_URL}"
+          for attempt in 1 2 3 4 5; do
+            if curl -fsSL -o "${SRC_TARBALL}" "${SRC_TARBALL_URL}"; then
+              break
+            fi
+            if [[ "${attempt}" -eq 5 ]]; then
+              echo "ERROR: Failed to download ${SRC_TARBALL_URL}" >&2
+              exit 1
+            fi
+            sleep 3
+          done
+          SRC_SHA256="$(sha256sum "${SRC_TARBALL}" | awk '{print $1}')"
+          echo "Source SHA256: ${SRC_SHA256}"
+
+          BIN_SHA256="$(awk '{print $1}' "dist/${BIN_ASSET_NAME}.sha256")"
+          echo "Binary release SHA256: ${BIN_SHA256}"
+          echo "Verifying release asset URL: ${BIN_ASSET_URL}"
+          for attempt in 1 2 3 4 5; do
+            if curl -fsIL "${BIN_ASSET_URL}" >/dev/null; then
+              break
+            fi
+            if [[ "${attempt}" -eq 5 ]]; then
+              echo "ERROR: Release asset not reachable at ${BIN_ASSET_URL}" >&2
+              exit 1
+            fi
+            sleep 3
+          done
+
+          mkdir -p "${HOME}/.ssh"
+          chmod 700 "${HOME}/.ssh"
+          printf '%s\n' "${AUR_SSH_PRIVATE_KEY}" > "${HOME}/.ssh/aur_key"
+          chmod 600 "${HOME}/.ssh/aur_key"
+          ssh-keyscan -H aur.archlinux.org >> "${HOME}/.ssh/known_hosts" 2>/dev/null
+
+          export GIT_SSH_COMMAND="ssh -i ${HOME}/.ssh/aur_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
+
+          publish_aur_pkg() {
+            local PKGNAME="$1"
+            local VARIANT="$2"
+            local SHA256="$3"
+            local AUR_DIR="/tmp/aur-${PKGNAME}"
+
+            rm -rf "${AUR_DIR}"
+            git clone "ssh://aur@aur.archlinux.org/${PKGNAME}.git" "${AUR_DIR}"
+
+            local PKGREL=1
+            if [[ -f "${AUR_DIR}/PKGBUILD" ]]; then
+              local OLD_VER OLD_REL
+              OLD_VER="$(sed -n 's/^pkgver=//p' "${AUR_DIR}/PKGBUILD" | head -n1)"
+              OLD_REL="$(sed -n 's/^pkgrel=//p' "${AUR_DIR}/PKGBUILD" | head -n1)"
+              if [[ "${OLD_VER}" == "${PKGVER}" && "${OLD_REL}" =~ ^[0-9]+$ ]]; then
+                PKGREL=$((OLD_REL + 1))
+              fi
+            fi
+
+            python3 "${REPO_ROOT}/packaging/aur/generate_aur.py" \
+              --out-dir "${AUR_DIR}" \
+              --pkgname "${PKGNAME}" \
+              --variant "${VARIANT}" \
+              --tag "${TAG}" \
+              --pkgver "${PKGVER}" \
+              --pkgrel "${PKGREL}" \
+              --sha256 "${SHA256}"
+
+            (
+              cd "${AUR_DIR}"
+              git checkout -B master
+              git config user.name "${AUR_USERNAME:-BlucherSKK}"
+              git config user.email "${AUR_EMAIL:-rus.bondarenko2007@gmail.com}"
+              git add PKGBUILD .SRCINFO
+              if git diff --cached --quiet; then
+                echo "AUR package ${PKGNAME} is already up to date at ${PKGVER}-${PKGREL}"
+              else
+                git commit -m "Update ${PKGNAME} to ${PKGVER}-${PKGREL}"
+                git push origin master
+                echo "Published ${PKGNAME} ${PKGVER}-${PKGREL} to AUR!"
+              fi
+            )
+          }
+
+          publish_aur_pkg "gefach" "source" "${SRC_SHA256}"
+          publish_aur_pkg "gefach-bin" "bin" "${BIN_SHA256}"
+
+      - name: Publish dockapps to AUR (gefach-dockapp-*)
+        if: ${{ inputs.publish_dockapps_aur }}
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+          AUR_USERNAME: ${{ secrets.AUR_USERNAME }}
+          AUR_EMAIL: ${{ secrets.AUR_EMAIL }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${AUR_SSH_PRIVATE_KEY}" ]]; then
+            echo "::notice::Secret AUR_SSH_PRIVATE_KEY is not set — skipping dockapp AUR publish."
+            exit 0
+          fi
+
+          REPO_ROOT="$(pwd)"
+          PKGVER="${VERSION//-/.}"
+          SRC_TARBALL_URL="https://github.com/BlucherSKK/Gefach/archive/refs/tags/${TAG}.tar.gz"
+          SRC_TARBALL="/tmp/gefach-${TAG}.tar.gz"
+          trap 'rm -f "${HOME}/.ssh/aur_key" /tmp/gefach-*.tar.gz' EXIT
+
+          curl -fsSL --retry 5 -o "${SRC_TARBALL}" "${SRC_TARBALL_URL}"
+          SRC_SHA256="$(sha256sum "${SRC_TARBALL}" | awk '{print $1}')"
+
+          mkdir -p "${HOME}/.ssh"
+          chmod 700 "${HOME}/.ssh"
+          printf '%s\n' "${AUR_SSH_PRIVATE_KEY}" > "${HOME}/.ssh/aur_key"
+          chmod 600 "${HOME}/.ssh/aur_key"
+          ssh-keyscan -H aur.archlinux.org >> "${HOME}/.ssh/known_hosts" 2>/dev/null
+          export GIT_SSH_COMMAND="ssh -i ${HOME}/.ssh/aur_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
+
+          for DOCK in gfclock gfsystemtray gfinfo gfeyes gfscreensaver gfmix; do
+            PKGNAME="gefach-dockapp-${DOCK}"
+            AUR_DIR="/tmp/aur-${PKGNAME}"
+            rm -rf "${AUR_DIR}"
+            if ! git clone "ssh://aur@aur.archlinux.org/${PKGNAME}.git" "${AUR_DIR}"; then
+              echo "::warning::Could not clone AUR repo ${PKGNAME}; skipping."
+              continue
+            fi
+            PKGREL=1
+            if [[ -f "${AUR_DIR}/PKGBUILD" ]]; then
+              OLD_VER="$(sed -n 's/^pkgver=//p' "${AUR_DIR}/PKGBUILD" | head -n1)"
+              OLD_REL="$(sed -n 's/^pkgrel=//p' "${AUR_DIR}/PKGBUILD" | head -n1)"
+              if [[ "${OLD_VER}" == "${PKGVER}" && "${OLD_REL}" =~ ^[0-9]+$ ]]; then
+                PKGREL=$((OLD_REL + 1))
+              fi
+            fi
+            python3 "${REPO_ROOT}/packaging/aur/generate_dockapp_aur.py" \
+              --out-dir "${AUR_DIR}" \
+              --name "${DOCK}" \
+              --tag "${TAG}" \
+              --pkgver "${PKGVER}" \
+              --pkgrel "${PKGREL}" \
+              --sha256 "${SRC_SHA256}"
+            (
+              cd "${AUR_DIR}"
+              git checkout -B master
+              git config user.name "${AUR_USERNAME:-BlucherSKK}"
+              git config user.email "${AUR_EMAIL:-rus.bondarenko2007@gmail.com}"
+              git add PKGBUILD .SRCINFO
+              if git diff --cached --quiet; then
+                echo "AUR package ${PKGNAME} is already up to date at ${PKGVER}-${PKGREL}"
+              else
+                git commit -m "Update ${PKGNAME} to ${PKGVER}-${PKGREL}"
+                git push origin master
+                echo "Published ${PKGNAME} ${PKGVER}-${PKGREL} to AUR!"
+              fi
+            )
+          done
