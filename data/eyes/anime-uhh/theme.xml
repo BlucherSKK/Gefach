@@ -2,14 +2,9 @@
 <eyes size="220">
   <background file="background.png"/>
   <animation file="animation.gif"/>
-  <pupil file="pupil.png"/>
-  <rest x="6" y="-1"/>
-  <orbit r="7">
-    <svg xmlns="http://www.w3.org/2000/svg" width="14" height="14" viewBox="0 0 14 14">
-      <circle cx="7" cy="7" r="7" fill="none" stroke="#000" stroke-width="1"/>
-    </svg>
-  </orbit>
-  <eye cx="141" cy="69"/>
+  <eye cx="147" cy="68" pupil="pupil.png">
+    <arc rx="7" ry="7" start="-180" end="180" rest="-9.46"/>
+  </eye>
   <mask file="mask.svg">
     <blink x="122" y="58"/>
     <frame n="0" x="122" y="40"/>

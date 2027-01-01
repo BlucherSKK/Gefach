@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 BlucherSKK <rus.bondarenko2007@gmail.com>
 //! A picture eye theme is a directory with `theme.xml`, a square background
-//! PNG, a square GIF, one pupil PNG (drawn twice), and an SVG mask.
+//! PNG, a square GIF, one pupil PNG per eye, and an SVG mask. Each eye travels
+//! on its own elliptical arc.
 
 use std::fs;
 use std::io::Cursor;
@@ -19,17 +20,34 @@ pub struct RgbaImage {
     pub pixels: Vec<u8>,
 }
 
+/// Elliptical arc the pupil travels. Angles are degrees from `atan2(dy, dx)`
+/// with image +y downward. The sweep runs forward from `start_deg` and may
+/// cross ±180. A sweep of 360 is a full ellipse. At rest the pupil sits on
+/// `rest_deg`, which the loader places at the eye's `(cx, cy)`.
+#[derive(Clone, Debug)]
+pub struct PupilArc {
+    pub rx: f32,
+    pub ry: f32,
+    pub start_deg: f32,
+    pub sweep_deg: f32,
+    pub rest_deg: f32,
+}
+
+#[derive(Clone, Debug)]
+pub struct ThemeEye {
+    pub cx: f32,
+    pub cy: f32,
+    pub pupil: RgbaImage,
+    pub arc: PupilArc,
+}
+
 #[derive(Clone, Debug)]
 pub struct ImageTheme {
     pub size: u32,
     pub background: RgbaImage,
     pub frames: Vec<RgbaImage>,
     pub frame_ms: Vec<u16>,
-    pub pupil: RgbaImage,
-    pub rest_x: f32,
-    pub rest_y: f32,
-    pub orbit_r: f32,
-    pub eyes: Vec<(f32, f32)>,
+    pub eyes: Vec<ThemeEye>,
     pub mask: RgbaImage,
     pub mask_at: Vec<(f32, f32)>,
     pub blink_at: (f32, f32),
@@ -69,43 +87,45 @@ fn load_dir(dir: &Path) -> Option<ImageTheme> {
     } else {
         decode_gif_file(&dir.join(spec.animation)).unwrap_or_default()
     };
-    let pupil = decode_png_file(&dir.join(spec.pupil))?;
     let mask = raster_svg_file(&dir.join(spec.mask))?;
-    let orbit_r = if spec.orbit_r > 0.0 {
-        spec.orbit_r
-    } else {
-        circle_radius_from_svg(&spec.orbit_svg).unwrap_or(8.0)
-    };
     if spec.eyes.is_empty() {
         return None;
+    }
+    let mut eyes = Vec::with_capacity(spec.eyes.len());
+    for eye in spec.eyes {
+        let pupil = decode_png_file(&dir.join(&eye.pupil))?;
+        eyes.push(ThemeEye {
+            cx: eye.cx,
+            cy: eye.cy,
+            pupil,
+            arc: eye.arc,
+        });
     }
     Some(ImageTheme {
         size,
         background,
         frames,
         frame_ms,
-        pupil,
-        rest_x: spec.rest_x,
-        rest_y: spec.rest_y,
-        orbit_r,
-        eyes: spec.eyes,
+        eyes,
         mask,
         mask_at: spec.mask_at,
         blink_at: spec.blink_at,
     })
 }
 
+struct EyeSpec {
+    cx: f32,
+    cy: f32,
+    pupil: String,
+    arc: PupilArc,
+}
+
 struct ThemeSpec {
     size: Option<u32>,
     background: String,
     animation: String,
-    pupil: String,
     mask: String,
-    rest_x: f32,
-    rest_y: f32,
-    orbit_r: f32,
-    orbit_svg: String,
-    eyes: Vec<(f32, f32)>,
+    eyes: Vec<EyeSpec>,
     mask_at: Vec<(f32, f32)>,
     blink_at: (f32, f32),
 }
@@ -120,12 +140,7 @@ fn parse_theme_xml(xml: &str) -> Option<ThemeSpec> {
         size: root.attribute("size").and_then(|s| s.parse().ok()),
         background: String::new(),
         animation: String::new(),
-        pupil: String::new(),
         mask: String::new(),
-        rest_x: 0.0,
-        rest_y: 0.0,
-        orbit_r: 0.0,
-        orbit_svg: String::new(),
         eyes: Vec::new(),
         mask_at: Vec::new(),
         blink_at: (0.0, 0.0),
@@ -134,19 +149,10 @@ fn parse_theme_xml(xml: &str) -> Option<ThemeSpec> {
         match node.tag_name().name() {
             "background" => spec.background = file_attr(node),
             "animation" => spec.animation = file_attr(node),
-            "pupil" => spec.pupil = file_attr(node),
-            "rest" => {
-                spec.rest_x = num_attr(node, "x");
-                spec.rest_y = num_attr(node, "y");
+            "eye" => {
+                let eye = parse_eye(node)?;
+                spec.eyes.push(eye);
             }
-            "orbit" => {
-                spec.orbit_r = num_attr(node, "r");
-                spec.orbit_svg = node.text().unwrap_or("").to_string();
-                if let Some(svg) = node.children().find(|n| n.is_element()) {
-                    spec.orbit_svg = svg_text(svg);
-                }
-            }
-            "eye" => spec.eyes.push((num_attr(node, "cx"), num_attr(node, "cy"))),
             "mask" => {
                 spec.mask = file_attr(node);
                 spec.blink_at = (0.0, 0.0);
@@ -161,17 +167,48 @@ fn parse_theme_xml(xml: &str) -> Option<ThemeSpec> {
             _ => {}
         }
     }
-    if spec.background.is_empty() || spec.pupil.is_empty() || spec.mask.is_empty() {
+    if spec.background.is_empty() || spec.mask.is_empty() || spec.eyes.is_empty() {
         return None;
     }
     if !file_name_ok(&spec.background)
         || (!spec.animation.is_empty() && !file_name_ok(&spec.animation))
-        || !file_name_ok(&spec.pupil)
         || !file_name_ok(&spec.mask)
     {
         return None;
     }
+    if spec.eyes.iter().any(|eye| !file_name_ok(&eye.pupil)) {
+        return None;
+    }
     Some(spec)
+}
+
+fn parse_eye(node: roxmltree::Node<'_, '_>) -> Option<EyeSpec> {
+    let pupil = node.attribute("pupil").unwrap_or("").trim().to_string();
+    if pupil.is_empty() {
+        return None;
+    }
+    let arc_node = node.children().find(|n| n.is_element() && n.tag_name().name() == "arc")?;
+    let rx = pos_attr(arc_node, "rx")?;
+    let ry = pos_attr(arc_node, "ry")?;
+    let start = finite_attr(arc_node, "start")?;
+    let end = finite_attr(arc_node, "end")?;
+    let sweep = forward_sweep(start, end);
+    let rest = match finite_attr(arc_node, "rest") {
+        Some(rest) => rest,
+        None => wrap_deg(start + sweep * 0.5),
+    };
+    Some(EyeSpec {
+        cx: num_attr(node, "cx"),
+        cy: num_attr(node, "cy"),
+        pupil,
+        arc: PupilArc {
+            rx,
+            ry,
+            start_deg: start,
+            sweep_deg: sweep,
+            rest_deg: clamp_arc(rest, start, sweep),
+        },
+    })
 }
 
 fn file_attr(node: roxmltree::Node<'_, '_>) -> String {
@@ -179,34 +216,73 @@ fn file_attr(node: roxmltree::Node<'_, '_>) -> String {
 }
 
 fn num_attr(node: roxmltree::Node<'_, '_>, name: &str) -> f32 {
-    node.attribute(name).and_then(|s| s.parse().ok()).unwrap_or(0.0)
+    finite_attr(node, name).unwrap_or(0.0)
 }
 
-fn svg_text(node: roxmltree::Node<'_, '_>) -> String {
-    let mut out = String::new();
-    for desc in node.descendants() {
-        if desc.tag_name().name() == "circle" {
-            if let Some(r) = desc.attribute("r") {
-                out.push_str(r);
-                out.push(' ');
-            }
-        }
-    }
-    if out.is_empty() {
-        node.text().unwrap_or("").to_string()
+fn finite_attr(node: roxmltree::Node<'_, '_>, name: &str) -> Option<f32> {
+    let value = node.attribute(name)?.parse::<f32>().ok()?;
+    if value.is_finite() {
+        Some(value)
     } else {
-        out
+        None
     }
 }
 
-fn circle_radius_from_svg(text: &str) -> Option<f32> {
-    for token in text.split_whitespace() {
-        let r = token.trim().parse::<f32>().ok()?;
-        if r.is_finite() && r > 0.0 {
-            return Some(r);
-        }
+fn pos_attr(node: roxmltree::Node<'_, '_>, name: &str) -> Option<f32> {
+    let value = finite_attr(node, name)?;
+    if value > 0.0 {
+        Some(value)
+    } else {
+        None
     }
-    None
+}
+
+fn wrap_deg(angle: f32) -> f32 {
+    let mut wrapped = angle % 360.0;
+    if wrapped <= -180.0 {
+        wrapped += 360.0;
+    } else if wrapped > 180.0 {
+        wrapped -= 360.0;
+    }
+    wrapped
+}
+
+/// Degrees from `start` forward to `end`, in `(0, 360]`. Equal endpoints are a full turn.
+fn forward_sweep(start: f32, end: f32) -> f32 {
+    let mut sweep = (end - start) % 360.0;
+    if sweep < 0.0 {
+        sweep += 360.0;
+    }
+    if sweep == 0.0 {
+        360.0
+    } else {
+        sweep
+    }
+}
+
+fn forward_delta(start: f32, angle: f32) -> f32 {
+    let mut delta = (angle - start) % 360.0;
+    if delta < 0.0 {
+        delta += 360.0;
+    }
+    delta
+}
+
+fn clamp_arc(aim: f32, start: f32, sweep: f32) -> f32 {
+    if sweep >= 359.9 {
+        return wrap_deg(aim);
+    }
+    let delta = forward_delta(start, aim);
+    if delta <= sweep {
+        return wrap_deg(start + delta);
+    }
+    let past_end = delta - sweep;
+    let before_start = 360.0 - delta;
+    if past_end <= before_start {
+        wrap_deg(start + sweep)
+    } else {
+        wrap_deg(start)
+    }
 }
 
 fn file_name_ok(name: &str) -> bool {
@@ -373,23 +449,29 @@ impl ImageTheme {
     }
 
     pub fn pupil_center(&self, eye: usize, dx: f32, dy: f32) -> (f32, f32) {
-        let (cx, cy) = self.eyes[eye % self.eyes.len()];
+        self.eyes[eye % self.eyes.len()].pupil_center(dx, dy)
+    }
+}
+
+impl ThemeEye {
+    pub fn pupil_center(&self, dx: f32, dy: f32) -> (f32, f32) {
+        let arc = &self.arc;
         let dist = (dx * dx + dy * dy).sqrt();
-        let (nx, ny) = if dist > 1e-3 {
-            (dx / dist, dy / dist)
-        } else {
-            (0.0, 0.0)
-        };
         let mag = (dist / 80.0).clamp(0.0, 1.0);
-        let mut ox = self.rest_x + nx * self.orbit_r * mag;
-        let mut oy = self.rest_y + ny * self.orbit_r * mag;
-        let travel = (ox * ox + oy * oy).sqrt();
-        if travel > self.orbit_r && travel > 0.0 {
-            let scale = self.orbit_r / travel;
-            ox *= scale;
-            oy *= scale;
-        }
-        (cx + ox, cy + oy)
+        let aim = if dist > 1e-3 {
+            dy.atan2(dx).to_degrees()
+        } else {
+            arc.rest_deg
+        };
+        let aim = clamp_arc(aim, arc.start_deg, arc.sweep_deg);
+        let rest_t = forward_delta(arc.start_deg, arc.rest_deg).min(arc.sweep_deg);
+        let aim_t = forward_delta(arc.start_deg, aim).min(arc.sweep_deg);
+        let angle = arc.start_deg + rest_t + (aim_t - rest_t) * mag;
+        let rest_rad = arc.rest_deg.to_radians();
+        let origin_x = self.cx - arc.rx * rest_rad.cos();
+        let origin_y = self.cy - arc.ry * rest_rad.sin();
+        let rad = angle.to_radians();
+        (origin_x + arc.rx * rad.cos(), origin_y + arc.ry * rad.sin())
     }
 }
 
@@ -426,9 +508,9 @@ pub fn paint(
     } else {
         Vec::new()
     };
-    for eye in 0..theme.eyes.len() {
-        let (px, py) = theme.pupil_center(eye, dx, dy);
-        blit_centered(&theme.pupil, px, py, theme.size, dst, dst_w, dst_h);
+    for eye in &theme.eyes {
+        let (px, py) = eye.pupil_center(dx, dy);
+        blit_centered(&eye.pupil, px, py, theme.size, dst, dst_w, dst_h);
     }
     if let Some((mx, my)) = mask_at {
         cover_with_mask(&theme.mask, mx, my, theme.size, &under, dst, dst_w, dst_h);
@@ -570,19 +652,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn xml_reads_two_copies_of_one_circle_and_the_mask_path() {
+    fn xml_reads_two_pupils_on_their_own_arcs() {
         let spec = parse_theme_xml(
             r#"
             <eyes size="220">
               <background file="background.png"/>
               <animation file="animation.gif"/>
-              <pupil file="pupil.png"/>
-              <rest x="6" y="-1"/>
-              <orbit r="7">
-                <svg xmlns="http://www.w3.org/2000/svg"><circle cx="7" cy="7" r="7"/></svg>
-              </orbit>
-              <eye cx="141" cy="69"/>
-              <eye cx="112" cy="66"/>
+              <eye cx="55.5" cy="128.5" pupil="pupil-left.png">
+                <arc rx="6" ry="2" start="-60" end="60"/>
+              </eye>
+              <eye cx="111.5" cy="134.5" pupil="pupil-right.png">
+                <arc rx="6" ry="2" start="120" end="240" rest="180"/>
+              </eye>
               <mask file="mask.svg">
                 <blink x="120" y="58"/>
                 <frame n="0" x="120" y="40"/>
@@ -592,16 +673,20 @@ mod tests {
             "#,
         )
         .expect("xml");
-        assert_eq!(spec.eyes, vec![(141.0, 69.0), (112.0, 66.0)]);
-        assert!((spec.rest_x - 6.0).abs() < f32::EPSILON);
-        assert!((spec.orbit_r - 7.0).abs() < f32::EPSILON);
+        assert_eq!(spec.eyes.len(), 2);
+        assert_eq!(spec.eyes[0].pupil, "pupil-left.png");
+        assert_eq!(spec.eyes[1].pupil, "pupil-right.png");
+        assert!((spec.eyes[0].arc.rx - 6.0).abs() < f32::EPSILON);
+        assert!((spec.eyes[0].arc.ry - 2.0).abs() < f32::EPSILON);
+        assert!((spec.eyes[0].arc.rest_deg).abs() < 0.01);
+        assert!((spec.eyes[1].arc.rest_deg - 180.0).abs() < 0.01);
+        assert!((spec.eyes[1].arc.sweep_deg - 120.0).abs() < 0.01);
         assert_eq!(spec.mask_at.len(), 2);
         assert!((spec.blink_at.1 - 58.0).abs() < f32::EPSILON);
-        assert!(circle_radius_from_svg(&spec.orbit_svg).is_some());
     }
 
     #[test]
-    fn pupil_stays_on_the_circle_and_rests_at_the_default() {
+    fn pupil_rests_on_its_arc_and_the_other_eye_uses_another() {
         let theme = ImageTheme {
             size: 220,
             background: RgbaImage {
@@ -611,15 +696,40 @@ mod tests {
             },
             frames: Vec::new(),
             frame_ms: Vec::new(),
-            pupil: RgbaImage {
-                width: 1,
-                height: 1,
-                pixels: vec![0, 0, 0, 255],
-            },
-            rest_x: 4.0,
-            rest_y: 0.0,
-            orbit_r: 7.0,
-            eyes: vec![(141.0, 69.0), (100.0, 60.0)],
+            eyes: vec![
+                ThemeEye {
+                    cx: 55.5,
+                    cy: 128.5,
+                    pupil: RgbaImage {
+                        width: 1,
+                        height: 1,
+                        pixels: vec![0, 0, 0, 255],
+                    },
+                    arc: PupilArc {
+                        rx: 6.0,
+                        ry: 2.0,
+                        start_deg: -60.0,
+                        sweep_deg: 120.0,
+                        rest_deg: 0.0,
+                    },
+                },
+                ThemeEye {
+                    cx: 111.5,
+                    cy: 134.5,
+                    pupil: RgbaImage {
+                        width: 1,
+                        height: 1,
+                        pixels: vec![0, 0, 0, 255],
+                    },
+                    arc: PupilArc {
+                        rx: 6.0,
+                        ry: 2.0,
+                        start_deg: 120.0,
+                        sweep_deg: 120.0,
+                        rest_deg: 180.0,
+                    },
+                },
+            ],
             mask: RgbaImage {
                 width: 1,
                 height: 1,
@@ -629,16 +739,22 @@ mod tests {
             blink_at: (3.0, 4.0),
         };
         let (x, y) = theme.pupil_center(0, 0.0, 0.0);
-        assert!((x - 145.0).abs() < 0.01);
-        assert!((y - 69.0).abs() < 0.01);
-        let (x, y) = theme.pupil_center(0, 1000.0, 0.0);
-        let dx = x - 141.0;
-        let dy = y - 69.0;
-        assert!(dx * dx + dy * dy <= 7.0 * 7.0 + 0.05);
+        assert!((x - 55.5).abs() < 0.01);
+        assert!((y - 128.5).abs() < 0.01);
+        let (rx, ry) = theme.pupil_center(1, 0.0, 0.0);
+        assert!((rx - 111.5).abs() < 0.01);
+        assert!((ry - 134.5).abs() < 0.01);
+        let (x, y) = theme.pupil_center(0, -1000.0, 0.0);
+        assert!(x < 55.5);
+        assert!((x - 55.5).abs() <= 6.0 + 0.05);
+        assert!((y - 128.5).abs() <= 2.0 + 0.05);
+        let (rx, ry) = theme.pupil_center(1, -1000.0, 0.0);
+        assert!((rx - 111.5).abs() < 0.05);
+        assert!((ry - 134.5).abs() < 0.05);
+        let (rx, _) = theme.pupil_center(1, 1000.0, 0.0);
+        assert!(rx > 111.5);
         assert_eq!(theme.mask_origin(3, false), (1.0, 2.0));
         assert_eq!(theme.mask_origin(0, true), (3.0, 4.0));
-        let (x2, _) = theme.pupil_center(1, 0.0, 0.0);
-        assert!((x2 - 104.0).abs() < 0.01);
     }
 
     #[test]
@@ -649,10 +765,30 @@ mod tests {
         assert_eq!(theme.size, 220);
         assert_eq!(theme.background.width, 220);
         assert_eq!(theme.frames.len(), 25);
-        assert_eq!(theme.eyes, vec![(141.0, 69.0)]);
-        assert!((theme.orbit_r - 7.0).abs() < f32::EPSILON);
+        assert_eq!(theme.eyes.len(), 1);
+        assert!((theme.eyes[0].cx - 147.0).abs() < 0.01);
+        assert!((theme.eyes[0].cy - 68.0).abs() < 0.01);
+        assert!((theme.eyes[0].arc.rx - 7.0).abs() < f32::EPSILON);
+        assert!((theme.eyes[0].arc.sweep_deg - 360.0).abs() < 0.01);
         assert_eq!(theme.mask_at.len(), 25);
-        assert!(theme.pupil.width > 0);
+        assert!(theme.eyes[0].pupil.width > 0);
+    }
+
+    #[test]
+    fn furry_girl_theme_loads() {
+        let dir =
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/eyes/furry-girl");
+        let theme = load_dir(&dir).expect("furry-girl");
+        assert_eq!(theme.size, 220);
+        assert_eq!(theme.background.width, 220);
+        assert_eq!(theme.frames.len(), 52);
+        assert_eq!(theme.eyes.len(), 2);
+        assert_eq!(theme.mask_at.len(), 52);
+        assert!(theme.eyes[0].pupil.width > 0);
+        assert!(theme.eyes[1].pupil.width > 0);
+        assert!(theme.eyes[0].arc.sweep_deg > 0.0);
+        assert!(theme.eyes[1].arc.sweep_deg > 0.0);
+        assert_ne!(theme.eyes[0].arc.rest_deg, theme.eyes[1].arc.rest_deg);
     }
 
     fn solid(w: u32, h: u32, px: [u8; 4]) -> RgbaImage {
@@ -673,11 +809,18 @@ mod tests {
             background: solid(2, 2, [255, 0, 0, 255]),
             frames: vec![solid(2, 2, [0, 255, 0, 255])],
             frame_ms: vec![100],
-            pupil: solid(1, 1, [0, 0, 255, 255]),
-            rest_x: 0.0,
-            rest_y: 0.0,
-            orbit_r: 1.0,
-            eyes: vec![(0.0, 0.0)],
+            eyes: vec![ThemeEye {
+                cx: 0.0,
+                cy: 0.0,
+                pupil: solid(1, 1, [0, 0, 255, 255]),
+                arc: PupilArc {
+                    rx: 1.0,
+                    ry: 1.0,
+                    start_deg: -180.0,
+                    sweep_deg: 360.0,
+                    rest_deg: 0.0,
+                },
+            }],
             mask: solid(1, 1, [0, 0, 0, mask_alpha]),
             mask_at: vec![(0.0, 0.0)],
             blink_at: (1.0, 0.0),

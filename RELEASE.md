@@ -1,13 +1,15 @@
-# Gefach 1.0.25
+# Gefach 1.0.26
 
-1.0.25 plays a `gfeyes` picture-theme GIF as a separate animation over the still background. `Cargo.toml` stays 0.1.0.
+1.0.26 gives each `gfeyes` picture-theme eye its own pupil and its own arc. `Cargo.toml` stays 0.1.0.
 
 ## Eyes
 
-- Until the animation starts, the tile is the background and the pupils tracking the pointer. That can sit there indefinitely.
-- `every` on `<dockapp name="gfeyes">` (also `interval` and `frequency`) is how many seconds that quiet lasts before the GIF plays once, using each frame's own delay. The default is 15. `0` or `off` waits for a click. A click starts the same one-shot play.
-- The GIF is drawn over the background. The pupils stay above the GIF. While it plays, the mask sits at `<frame n x y>` and covers the pupils with the picture underneath. It is not a looping frame rate.
-- The built-in eyes ignore `every`. They still blink on the same timer.
+- A picture theme no longer shares one `pupil.png` and one circle. Each `<eye cx cy pupil>` names that eye's PNG. Inside it, `<arc rx ry start end>` is the ellipse the pupil travels. `rest` is optional and defaults to the middle of the arc.
+- `(cx, cy)` is where that pupil sits at rest. Angles are degrees from `atan2(dy, dx)`, with +y downward. `start` and `end` bound the arc. A full turn (`start="-180"` `end="180"`) is the whole ellipse.
+- The quiet tile, `every` (also `interval` and `frequency`), the one-shot GIF, and the mask are unchanged from 1.0.25. The default quiet is still 15 seconds. `0` or `off` waits for a click. The pupils stay above the GIF, and the mask covers them while it plays.
+- `data/eyes/furry-girl/` is the two-eye example: `pupil-left.png` travels left into the sclera, `pupil-right.png` travels right. `data/eyes/anime-uhh/` is still one eye, now on that same markup, resting at `(147, 68)` on an ellipse of radius 7.
+- A theme written for 1.0.24 or 1.0.25, with one shared `<pupil>` and `<orbit>`, does not load. Copy a theme directory to `~/.local/share/gefach/eyes/<name>/` or `~/.config/gefach/eyes/<name>/`. The install script does not copy `data/eyes/`.
+- The built-in eyes ignore `every` and this markup. They still blink on the same timer.
 - The running compositor does not pick this up. Replace `gefach-dockapp-gfeyes` and start a new session.
 
 ## Install
