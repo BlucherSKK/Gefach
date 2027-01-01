@@ -1,17 +1,20 @@
-# Gefach 1.0.26
+# Gefach 1.0.27
 
-1.0.26 gives a `gfeyes` picture theme a flat background color, pupils that follow curves from the theme file, and a top layer that swaps frames. `Cargo.toml` stays 0.1.0.
+1.0.27 keeps one `gfeyes` theme in the tree, `furry-girl`, and draws the `gfscreensaver` gears as solid objects. `Cargo.toml` stays 0.1.0.
 
 ## Eyes
 
-- `<background color>` is the flat color under the pupils. `#fff` is white.
-- Each `<eye pupil size>` names that eye's PNG and a `<curve rest>`. The curve is a list of `<point x y>`. `rest` is 0..1 along the path and defaults to the middle. The pupil sits on that point and slides toward the end the pointer looks along. `size` is the drawn width in theme pixels.
-- `<top file>` is the layer above the pupils. Its eye sockets are clear, so the pupils show through.
-- `<frames>` holds the animation. Each `<frame file delay>` replaces that top layer for `delay` milliseconds. A missing delay is 80. The list can be longer than three frames. `every` (also `interval` and `frequency`) is still the quiet time before the frames play once. The default is 15 seconds. `0` or `off` waits for a click. A click starts the same play.
-- `data/eyes/furry-girl/` is that theme: white background, `left.png` and `right.png` on short curves, `mask-default.png` on top, and `blink-1.png` through `blink-3.png` (100 ms, 233 ms, 100 ms).
-- A theme with `animation.gif`, an `<arc>` per eye, and `mask.svg` still loads. `data/eyes/anime-uhh/` is that older form.
+- The repository ships `data/eyes/furry-girl/` only. `anime-uhh` and `blood` are gone.
+- `furry-girl` is unchanged: a white `<background color>`, `left.png` and `right.png` on `<curve>` paths, `mask-default.png` on top, and `blink-1.png` through `blink-3.png` (100 ms, 233 ms, 100 ms). `<eye size>` is still the drawn width in theme pixels.
+- A directory you already have, with `animation.gif`, an `<arc>` per eye, and `mask.svg`, still loads. The GIF sits under the pupils and the mask covers them.
 - The built-in eyes ignore `every` and this markup. They still blink on the same timer.
 - The running compositor does not pick this up. Replace `gefach-dockapp-gfeyes` and reconfigure, or start a new session.
+
+## Screensaver
+
+- `gfscreensaver` style `gears` draws three extruded gears. Each has a front, a back, a toothed rim, and a hole. The view is tilted, and the faces are lit, so the thickness shows. Tooth counts are 12, 8, and 8, and the gears stay meshed while they spin.
+- `donut` and `snow` are unchanged. Left-click still cycles styles. Right-click still pauses.
+- The running compositor does not pick this up. Replace `gefach-dockapp-gfscreensaver` and reconfigure, or start a new session.
 
 ## Install
 

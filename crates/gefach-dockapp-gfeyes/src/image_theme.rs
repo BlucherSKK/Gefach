@@ -1343,26 +1343,6 @@ mod tests {
     }
 
     #[test]
-    fn anime_uhh_theme_loads() {
-        let dir =
-            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/eyes/anime-uhh");
-        let theme = load_dir(&dir).expect("anime-uhh");
-        assert_eq!(theme.size, 220);
-        assert_eq!(theme.background.width, 220);
-        assert_eq!(theme.frames.len(), 25);
-        assert_eq!(theme.eyes.len(), 1);
-        assert!((theme.eyes[0].cx - 147.0).abs() < 0.01);
-        assert!((theme.eyes[0].cy - 68.0).abs() < 0.01);
-        let EyeMotion::Arc(arc) = &theme.eyes[0].motion else {
-            panic!("arc");
-        };
-        assert!((arc.rx - 7.0).abs() < f32::EPSILON);
-        assert!((arc.sweep_deg - 360.0).abs() < 0.01);
-        assert_eq!(theme.mask_at.len(), 25);
-        assert!(theme.eyes[0].pupil.width > 0);
-    }
-
-    #[test]
     fn furry_girl_theme_loads() {
         let dir =
             std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/eyes/furry-girl");

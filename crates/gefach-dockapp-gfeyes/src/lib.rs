@@ -21,7 +21,7 @@ const MOD_VERSION: &[u8] = match option_env!("GEFACH_VERSION") {
     Some(v) => v.as_bytes(),
     None => env!("CARGO_PKG_VERSION").as_bytes(),
 };
-/// One GIF frame of `anime-uhh` is 100 ms. Idle ticks at the same pace and do not redraw.
+/// A 100 ms blink frame advances once per tick. Idle ticks at the same pace and do not redraw.
 const TICK_MS: u32 = 100;
 const BLINK_HOLD_MS: u32 = 300;
 const BLINK_CHECK_MS: u32 = 150;

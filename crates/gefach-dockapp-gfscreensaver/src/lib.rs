@@ -3,7 +3,7 @@
 //! `gfscreensaver` (`gfsreensaver`) — live runtime-rendered mini screensaver dockapp.
 //!
 //! Styles:
-//! - `gears`: 3 interlocking shaded toothed gears
+//! - `gears`: 3 interlocking extruded gears, tilted and lit in 3D
 //! - `donut`: live 3D spinning ASCII torus
 //! - `snow`: parallax falling snow with gentle drift accumulation
 
@@ -50,99 +50,431 @@ impl SaverStyle {
     }
 }
 
-fn draw_gear(
-    c: &mut Canvas<'_>,
-    cx: f32,
-    cy: f32,
-    outer_r: f32,
-    inner_r: f32,
-    teeth: u32,
-    angle: f32,
-    color: DockappRgba,
-    hole_bg: DockappRgba,
-) {
-    let base_r = (outer_r + inner_r) * 0.5;
-    let tooth_amp = (outer_r - inner_r) * 0.5;
-    let x0 = (cx - outer_r - 1.0).floor().max(0.0) as i32;
-    let y0 = (cy - outer_r - 1.0).floor().max(0.0) as i32;
-    let x1 = (cx + outer_r + 1.0).ceil().min(c.width as f32) as i32;
-    let y1 = (cy + outer_r + 1.0).ceil().min(c.height as f32) as i32;
-    let teeth_f = teeth as f32;
-    let hole_r = inner_r * 0.34;
-    for py in y0..y1 {
-        let dy = py as f32 + 0.5 - cy;
-        for px in x0..x1 {
-            let dx = px as f32 + 0.5 - cx;
-            let dist = (dx * dx + dy * dy).sqrt();
-            if dist > outer_r + 0.8 {
-                continue;
+#[derive(Clone, Copy)]
+struct Vec3 {
+    x: f32,
+    y: f32,
+    z: f32,
+}
+
+impl Vec3 {
+    fn dot(self, other: Self) -> f32 {
+        self.x * other.x + self.y * other.y + self.z * other.z
+    }
+
+    fn normalized(self) -> Self {
+        let len = self.dot(self).sqrt();
+        if len < 1e-6 {
+            Self {
+                x: 0.0,
+                y: 0.0,
+                z: 1.0,
             }
-            let th = dy.atan2(dx) + angle;
-            let wave = (th * teeth_f).cos().clamp(-1.0, 1.0);
-            let tooth_shape = (wave * 2.4).clamp(-1.0, 1.0);
-            let edge_r = base_r + tooth_amp * tooth_shape;
-            let cov = (edge_r + 0.5 - dist).clamp(0.0, 1.0);
-            if cov <= 0.0 {
-                continue;
+        } else {
+            Self {
+                x: self.x / len,
+                y: self.y / len,
+                z: self.z / len,
             }
-            if dist < hole_r {
-                c.blend_pixel(px, py, hole_bg, (hole_r + 0.5 - dist).clamp(0.0, 1.0));
-                continue;
-            }
-            let shade = (0.72 + 0.28 * (-dx - dy) / outer_r.max(1.0)).clamp(0.45, 1.15);
-            let shaded = DockappRgba::rgb(
-                (color.r as f32 * shade).round().clamp(0.0, 255.0) as u8,
-                (color.g as f32 * shade).round().clamp(0.0, 255.0) as u8,
-                (color.b as f32 * shade).round().clamp(0.0, 255.0) as u8,
-            );
-            c.blend_pixel(px, py, shaded, cov);
         }
     }
-    c.draw_circle(cx, cy, inner_r * 0.62, 1.2, color.darken(40));
+}
+
+struct GearTri {
+    p: [Vec3; 3],
+    n: Vec3,
+    color: [u8; 3],
+}
+
+fn rot_x(v: Vec3, s: f32, c: f32) -> Vec3 {
+    Vec3 {
+        x: v.x,
+        y: v.y * c - v.z * s,
+        z: v.y * s + v.z * c,
+    }
+}
+
+fn rot_y(v: Vec3, s: f32, c: f32) -> Vec3 {
+    Vec3 {
+        x: v.x * c + v.z * s,
+        y: v.y,
+        z: -v.x * s + v.z * c,
+    }
+}
+
+fn rot_z(v: Vec3, s: f32, c: f32) -> Vec3 {
+    Vec3 {
+        x: v.x * c - v.y * s,
+        y: v.x * s + v.y * c,
+        z: v.z,
+    }
+}
+
+/// Spin around Z, move to `center`, then tilt like glxgears (`rotx` then `roty`).
+fn place(
+    v: Vec3,
+    spin_s: f32,
+    spin_c: f32,
+    center: Vec3,
+    view_x: (f32, f32),
+    view_y: (f32, f32),
+) -> Vec3 {
+    let spun = rot_z(v, spin_s, spin_c);
+    let moved = Vec3 {
+        x: spun.x + center.x,
+        y: spun.y + center.y,
+        z: spun.z + center.z,
+    };
+    rot_x(rot_y(moved, view_y.0, view_y.1), view_x.0, view_x.1)
+}
+
+fn place_dir(v: Vec3, spin_s: f32, spin_c: f32, view_x: (f32, f32), view_y: (f32, f32)) -> Vec3 {
+    rot_x(rot_y(rot_z(v, spin_s, spin_c), view_y.0, view_y.1), view_x.0, view_x.1).normalized()
+}
+
+fn push_quad(tris: &mut Vec<GearTri>, a: Vec3, b: Vec3, c: Vec3, d: Vec3, n: Vec3, color: [u8; 3]) {
+    tris.push(GearTri {
+        p: [a, b, c],
+        n,
+        color,
+    });
+    tris.push(GearTri {
+        p: [a, c, d],
+        n,
+        color,
+    });
+}
+
+/// Extruded spur gear. `outer` is the pitch radius; teeth extend by `depth`.
+fn push_gear(
+    tris: &mut Vec<GearTri>,
+    center: Vec3,
+    spin: f32,
+    inner: f32,
+    outer: f32,
+    width: f32,
+    teeth: u32,
+    depth: f32,
+    color: [u8; 3],
+    view_x: (f32, f32),
+    view_y: (f32, f32),
+) {
+    let teeth = teeth.max(4);
+    let (spin_s, spin_c) = spin.sin_cos();
+    let steps = teeth * 4;
+    let tau = std::f32::consts::TAU;
+    let da = tau / steps as f32;
+    let half = width * 0.5;
+    let root = outer - depth * 0.5;
+    let tip = outer + depth * 0.5;
+    let mut front = Vec::with_capacity(steps as usize);
+    let mut back = Vec::with_capacity(steps as usize);
+    let mut hole_f = Vec::with_capacity(steps as usize);
+    let mut hole_b = Vec::with_capacity(steps as usize);
+    for i in 0..steps {
+        let ang = i as f32 * da;
+        let (s, c) = ang.sin_cos();
+        let radius = if i % 4 == 1 || i % 4 == 2 {
+            tip
+        } else {
+            root
+        };
+        let front_p = place(
+            Vec3 {
+                x: c * radius,
+                y: s * radius,
+                z: half,
+            },
+            spin_s,
+            spin_c,
+            center,
+            view_x,
+            view_y,
+        );
+        let back_p = place(
+            Vec3 {
+                x: c * radius,
+                y: s * radius,
+                z: -half,
+            },
+            spin_s,
+            spin_c,
+            center,
+            view_x,
+            view_y,
+        );
+        let hole_front = place(
+            Vec3 {
+                x: c * inner,
+                y: s * inner,
+                z: half,
+            },
+            spin_s,
+            spin_c,
+            center,
+            view_x,
+            view_y,
+        );
+        let hole_back = place(
+            Vec3 {
+                x: c * inner,
+                y: s * inner,
+                z: -half,
+            },
+            spin_s,
+            spin_c,
+            center,
+            view_x,
+            view_y,
+        );
+        front.push(front_p);
+        back.push(back_p);
+        hole_f.push(hole_front);
+        hole_b.push(hole_back);
+    }
+    for i in 0..steps as usize {
+        let j = (i + 1) % steps as usize;
+        let mid = (i as f32 + 0.5) * da;
+        let (ms, mc) = mid.sin_cos();
+        let face = 0.55;
+        let n_front = place_dir(
+            Vec3 {
+                x: mc * face,
+                y: ms * face,
+                z: 1.0,
+            },
+            spin_s,
+            spin_c,
+            view_x,
+            view_y,
+        );
+        let n_back = place_dir(
+            Vec3 {
+                x: mc * face,
+                y: ms * face,
+                z: -1.0,
+            },
+            spin_s,
+            spin_c,
+            view_x,
+            view_y,
+        );
+        push_quad(tris, hole_f[i], front[i], front[j], hole_f[j], n_front, color);
+        push_quad(tris, hole_b[i], hole_b[j], back[j], back[i], n_back, color);
+        let ang_i = i as f32 * da;
+        let ang_j = j as f32 * da;
+        let rad_i = if i % 4 == 1 || i % 4 == 2 {
+            tip
+        } else {
+            root
+        };
+        let rad_j = if j % 4 == 1 || j % 4 == 2 {
+            tip
+        } else {
+            root
+        };
+        let (s0, c0) = ang_i.sin_cos();
+        let (s1, c1) = ang_j.sin_cos();
+        let tx = c1 * rad_j - c0 * rad_i;
+        let ty = s1 * rad_j - s0 * rad_i;
+        let mx = (c0 * rad_i + c1 * rad_j) * 0.5;
+        let my = (s0 * rad_i + s1 * rad_j) * 0.5;
+        let sign = if (-ty) * mx + tx * my >= 0.0 {
+            1.0
+        } else {
+            -1.0
+        };
+        let n_out = place_dir(
+            Vec3 {
+                x: -ty * sign,
+                y: tx * sign,
+                z: 0.0,
+            },
+            spin_s,
+            spin_c,
+            view_x,
+            view_y,
+        );
+        let n_in = place_dir(
+            Vec3 {
+                x: -mc,
+                y: -ms,
+                z: 0.0,
+            },
+            spin_s,
+            spin_c,
+            view_x,
+            view_y,
+        );
+        push_quad(tris, front[i], back[i], back[j], front[j], n_out, color);
+        push_quad(tris, hole_f[i], hole_f[j], hole_b[j], hole_b[i], n_in, color);
+    }
+}
+
+fn shade_gear(normal: Vec3, color: [u8; 3]) -> [u8; 3] {
+    let key = Vec3 {
+        x: -0.32,
+        y: 0.74,
+        z: -0.59,
+    }
+    .normalized();
+    let fill = Vec3 {
+        x: 0.62,
+        y: -0.18,
+        z: -0.76,
+    }
+    .normalized();
+    let mut nd = normal.dot(key);
+    if nd < 0.0 {
+        nd = 0.0;
+    }
+    let nf = normal.dot(fill).max(0.0);
+    let spec = nd.powf(28.0);
+    let light = 0.16 + 0.82 * nd + 0.20 * nf;
+    let chan = |c: u8| (c as f32 * light + 255.0 * spec * 0.42).round().clamp(0.0, 255.0) as u8;
+    [chan(color[0]), chan(color[1]), chan(color[2])]
+}
+
+fn edge(ax: f32, ay: f32, bx: f32, by: f32, px: f32, py: f32) -> f32 {
+    (px - ax) * (by - ay) - (py - ay) * (bx - ax)
+}
+
+fn draw_gear_tri(
+    tri: &GearTri,
+    shaded: [u8; 3],
+    zbuf: &mut [f32],
+    pix: &mut [u8],
+    w: u32,
+    h: u32,
+    focal: f32,
+    z_push: f32,
+) {
+    let project = |p: Vec3| -> (f32, f32, f32) {
+        let depth = (p.z + z_push).max(0.35);
+        let sx = w as f32 * 0.5 + p.x * focal / depth;
+        let sy = h as f32 * 0.5 - p.y * focal / depth;
+        (sx, sy, depth)
+    };
+    let (ax, ay, az) = project(tri.p[0]);
+    let (mut bx, mut by, mut bz) = project(tri.p[1]);
+    let (mut cx, mut cy, mut cz) = project(tri.p[2]);
+    let mut area = edge(ax, ay, bx, by, cx, cy);
+    if area < 0.0 {
+        std::mem::swap(&mut bx, &mut cx);
+        std::mem::swap(&mut by, &mut cy);
+        std::mem::swap(&mut bz, &mut cz);
+        area = -area;
+    }
+    if area < 0.15 {
+        return;
+    }
+    let inv = 1.0 / area;
+    let min_x = ax.min(bx).min(cx).floor().max(0.0) as i32;
+    let max_x = ax.max(bx).max(cx).ceil().min(w as f32 - 1.0) as i32;
+    let min_y = ay.min(by).min(cy).floor().max(0.0) as i32;
+    let max_y = ay.max(by).max(cy).ceil().min(h as f32 - 1.0) as i32;
+    if min_x > max_x || min_y > max_y {
+        return;
+    }
+    for y in min_y..=max_y {
+        let py = y as f32 + 0.5;
+        for x in min_x..=max_x {
+            let px = x as f32 + 0.5;
+            let w0 = edge(bx, by, cx, cy, px, py);
+            let w1 = edge(cx, cy, ax, ay, px, py);
+            let w2 = edge(ax, ay, bx, by, px, py);
+            if w0 < 0.0 || w1 < 0.0 || w2 < 0.0 {
+                continue;
+            }
+            let depth = (az * w0 + bz * w1 + cz * w2) * inv;
+            let idx = y as usize * w as usize + x as usize;
+            if depth >= zbuf[idx] {
+                continue;
+            }
+            zbuf[idx] = depth;
+            let di = idx * 4;
+            pix[di] = shaded[0];
+            pix[di + 1] = shaded[1];
+            pix[di + 2] = shaded[2];
+            pix[di + 3] = 255;
+        }
+    }
 }
 
 fn render_gears(w: u32, h: u32, t: f32) -> Vec<u8> {
     let mut buf = vec![0u8; (w as usize) * (h as usize) * 4];
-    let bg = DockappRgba::rgb(0x11, 0x15, 0x1c);
-    let mut c = Canvas::new(&mut buf, w, h);
-    c.clear(bg);
-    let s = w.min(h) as f32;
-    let a1 = t * 1.1;
-    let a2 = -a1 * (12.0 / 8.0) + 0.25;
-    let a3 = -a1 * (12.0 / 10.0) + 0.1;
-    draw_gear(
-        &mut c,
-        s * 0.33,
-        s * 0.37,
-        s * 0.28,
-        s * 0.20,
+    if w == 0 || h == 0 {
+        return buf;
+    }
+    let bg = [0x11u8, 0x15, 0x1c, 255];
+    for px in buf.chunks_exact_mut(4) {
+        px.copy_from_slice(&bg);
+    }
+    let mut zbuf = vec![f32::MAX; (w as usize) * (h as usize)];
+    let spin = t * 1.15;
+    let (vx_s, vx_c) = 22.0_f32.to_radians().sin_cos();
+    let (vy_s, vy_c) = 32.0_f32.to_radians().sin_cos();
+    let view_x = (vx_s, vx_c);
+    let view_y = (vy_s, vy_c);
+    let mut tris = Vec::with_capacity(3 * 12 * 4 * 8);
+    // Pitch radii 1.15 / 0.77 / 0.77 and tooth counts 12 / 8 / 8 keep the mesh.
+    push_gear(
+        &mut tris,
+        Vec3 {
+            x: -1.08,
+            y: -0.36,
+            z: 0.0,
+        },
+        spin,
+        0.38,
+        1.15,
+        0.46,
         12,
-        a1,
-        DockappRgba::rgb(0x88, 0xc0, 0xd0),
-        bg,
+        0.24,
+        [0xc4, 0x3c, 0x3c],
+        view_x,
+        view_y,
     );
-    draw_gear(
-        &mut c,
-        s * 0.72,
-        s * 0.28,
-        s * 0.20,
-        s * 0.13,
+    push_gear(
+        &mut tris,
+        Vec3 {
+            x: 0.84,
+            y: -0.36,
+            z: 0.0,
+        },
+        -spin * (12.0 / 8.0) + 2.160,
+        0.26,
+        0.77,
+        0.46,
         8,
-        a2,
-        DockappRgba::rgb(0xeb, 0xcb, 0x8b),
-        bg,
+        0.18,
+        [0x3e, 0xa5, 0x6b],
+        view_x,
+        view_y,
     );
-    draw_gear(
-        &mut c,
-        s * 0.64,
-        s * 0.71,
-        s * 0.24,
-        s * 0.16,
-        10,
-        a3,
-        DockappRgba::rgb(0xbf, 0x61, 0x6a),
-        bg,
+    push_gear(
+        &mut tris,
+        Vec3 {
+            x: -1.08,
+            y: 1.56,
+            z: 0.08,
+        },
+        -spin * (12.0 / 8.0) + 6.087,
+        0.24,
+        0.77,
+        0.28,
+        8,
+        0.18,
+        [0x4c, 0x78, 0xd4],
+        view_x,
+        view_y,
     );
+    let focal = w.min(h) as f32 * 1.22;
+    let z_push = 5.15;
+    for tri in &tris {
+        let shaded = shade_gear(tri.n, tri.color);
+        draw_gear_tri(&tri, shaded, &mut zbuf, &mut buf, w, h, focal, z_push);
+    }
     buf
 }
 
@@ -501,5 +833,43 @@ mod tests {
             assert_eq!(f1.len(), 48 * 48 * 4);
             assert_ne!(f1, f2, "{style:?} should animate");
         }
+    }
+
+    #[test]
+    fn gears_are_extruded_and_lit_from_more_than_one_side() {
+        let frame = render_gears(64, 64, 0.7);
+        let mut red = 0u32;
+        let mut green = 0u32;
+        let mut blue = 0u32;
+        let mut bg = 0u32;
+        let mut red_lo = 255u8;
+        let mut red_hi = 0u8;
+        for px in frame.chunks_exact(4) {
+            let (r, g, b) = (px[0], px[1], px[2]);
+            if r < 28 && g < 32 && b < 40 {
+                bg += 1;
+            } else if r > g.saturating_add(28) && r > b.saturating_add(28) {
+                red += 1;
+                let luma = ((u16::from(r) * 3 + u16::from(g) + u16::from(b)) / 5) as u8;
+                red_lo = red_lo.min(luma);
+                red_hi = red_hi.max(luma);
+            } else if g > r.saturating_add(12) && g > b.saturating_add(8) {
+                green += 1;
+            } else if b > r.saturating_add(12) && b > g.saturating_add(8) {
+                blue += 1;
+            }
+        }
+        assert!(red > 80, "red gear pixels {red}");
+        assert!(green > 40, "green gear pixels {green}");
+        assert!(blue > 40, "blue gear pixels {blue}");
+        assert!(bg > 200, "hole and margin should stay dark, bg {bg}");
+        assert!(
+            u16::from(red_hi) - u16::from(red_lo) > 50,
+            "one flat tint, luma {red_lo}..{red_hi}"
+        );
+        let later = render_gears(64, 64, 1.8);
+        let changed =
+            frame.chunks_exact(4).zip(later.chunks_exact(4)).filter(|(a, b)| a != b).count();
+        assert!(changed > 150, "spin should move the teeth, changed {changed}");
     }
 }
