@@ -1,14 +1,11 @@
-# Gefach 1.0.24
+# Gefach 1.0.25
 
-1.0.24 lets `gfeyes` load a picture theme from a directory, the same way a cursor theme is a directory. The built-in eyes stay the default. The clock, language, tray, and meters from 1.0.23 are unchanged. `Cargo.toml` stays 0.1.0.
+1.0.25 adds an animation rate to `gfeyes` picture themes. The directory theme from 1.0.24 is unchanged. `Cargo.toml` stays 0.1.0.
 
 ## Eyes
 
-- `theme="name"` on `<dockapp name="gfeyes">` loads `~/.local/share/gefach/eyes/<name>/`, then `~/.config/gefach/eyes/<name>/`, then `gefach/eyes/<name>/` under `XDG_DATA_DIRS`.
-- The directory holds `theme.xml`, a square `background.png`, a square `animation.gif`, one `pupil.png`, and a `mask.svg`. The pupil image is drawn on every eye.
-- `theme.xml` sets the pupil rest offset, one SVG circle, and an `<eye cx cy>` for each copy of that circle. The pupil follows the cursor and stays inside the circle.
-- The mask is not painted. `<frame n x y>` moves it with the GIF, and `<blink x y>` is the click position. Where the mask is opaque, the pupil is covered by the frame underneath.
-- A missing name, `default`, or `builtin` keeps the drawn eyes. `data/eyes/anime-uhh/` is an example made from one visible eye.
+- `fps` on `<dockapp name="gfeyes">` (also `frequency` and `rate`) is how many GIF frames play each second, from 1 to 30. Omit it, or set `gif`, and each frame keeps the delay stored in the GIF.
+- The built-in eyes ignore `fps`. They still blink on the same timer.
 - The running compositor does not pick this up. Replace `gefach-dockapp-gfeyes` and start a new session.
 
 ## Install

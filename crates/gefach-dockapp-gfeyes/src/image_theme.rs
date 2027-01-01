@@ -361,10 +361,6 @@ impl ImageTheme {
         }
     }
 
-    pub fn delay_ms(&self, index: usize) -> u16 {
-        self.frame_ms.get(index).copied().unwrap_or(100)
-    }
-
     pub fn mask_origin(&self, frame: usize, blinking: bool) -> (f32, f32) {
         if blinking {
             return self.blink_at;
