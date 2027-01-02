@@ -36,10 +36,10 @@
       every (also interval, frequency): seconds before the top-layer frames play once. Default 15. 0 or off waits for a click. Frame delays live in the theme.
       <dockapp name="gfeyes" />
       <dockapp name="gfscreensaver" style="gears" />
-      <!-- type="volume" (default) controls the default output sink; type="microphone" controls the default input source. -->
+      type="volume" (default) controls the default output sink; type="microphone" controls the default input source.
       <dockapp name="gfmix" step="5" />
-      <!-- Keyboard layout from the layout IPC socket (socket="..." overrides GEFACH_LAYOUT_SOCKET).
-           LMB next layout, RMB previous. CAPS and NUM light while Caps Lock / Num Lock are active. -->
+      Keyboard layout from the layout IPC socket (socket="..." overrides GEFACH_LAYOUT_SOCKET).
+      LMB next layout, RMB previous. CAPS and NUM light while Caps Lock / Num Lock are active.
       <dockapp name="gflayout" />
     </dock>
   </dockapps>
