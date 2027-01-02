@@ -15,9 +15,10 @@ use std::path::Path;
 use gefach_dockapp_abi::canvas::Canvas;
 use gefach_dockapp_abi::i18n;
 use gefach_dockapp_abi::{
-    DOCKAPP_BUTTON_LEFT, DOCKAPP_JUSTIFY_CENTER, DOCKAPP_JUSTIFY_LEFT, DOCKAPP_JUSTIFY_RIGHT,
-    DOCKAPP_POINTER_CLICK, DockappDescriptor, DockappParam, DockappPointerEvent, DockappRgba,
-    DockappStyle, GEFACH_DOCKAPP_ABI_VERSION, HostApi, find_param,
+    DOCKAPP_BUTTON_LEFT, DOCKAPP_BUTTON_RIGHT, DOCKAPP_JUSTIFY_CENTER, DOCKAPP_JUSTIFY_LEFT,
+    DOCKAPP_JUSTIFY_RIGHT, DOCKAPP_POINTER_CLICK, DOCKAPP_POINTER_SCROLL, DockappDescriptor,
+    DockappParam, DockappPointerEvent, DockappRgba, DockappStyle, GEFACH_DOCKAPP_ABI_VERSION,
+    HostApi, find_param,
 };
 
 const MOD_NAME: &[u8] = b"gfinfo";
@@ -39,6 +40,32 @@ enum Metric {
 }
 
 impl Metric {
+    const ALL: [Self; 7] = [
+        Self::NetLoad,
+        Self::CpuTemp,
+        Self::GpuTemp,
+        Self::CpuLoad,
+        Self::GpuLoad,
+        Self::RamLoad,
+        Self::VramLoad,
+    ];
+
+    fn index(self) -> usize {
+        match self {
+            Self::NetLoad => 0,
+            Self::CpuTemp => 1,
+            Self::GpuTemp => 2,
+            Self::CpuLoad => 3,
+            Self::GpuLoad => 4,
+            Self::RamLoad => 5,
+            Self::VramLoad => 6,
+        }
+    }
+
+    fn from_index(idx: u8) -> Option<Self> {
+        Self::ALL.get(idx as usize).copied()
+    }
+
     fn label(self, lang: &str) -> &'static str {
         let phrases = i18n::phrases(lang);
         match self {
@@ -77,7 +104,117 @@ fn parse_metric(raw: &str) -> Option<Metric> {
     }
 }
 
+fn is_sandwich_keyword(raw: &str) -> bool {
+    let key = raw.trim().to_ascii_lowercase().replace('_', "-");
+    matches!(
+        key.as_str(),
+        "sandwich" | "stack" | "stacked" | "cycle" | "carousel" | "pager" | "all"
+    )
+}
+
+fn is_truthy(raw: &str) -> bool {
+    matches!(raw.trim().to_ascii_lowercase().as_str(), "yes" | "true" | "1" | "on")
+}
+
+fn push_unique_metric(out: &mut Vec<Metric>, metric: Metric) {
+    if !out.contains(&metric) {
+        out.push(metric);
+    }
+}
+
+fn parse_metric_tokens(raw: &str, out: &mut Vec<Metric>, explicit_sandwich: &mut bool) -> bool {
+    let mut matched_any = false;
+    for tok in raw.split(|c: char| c == ',' || c == ';' || c.is_whitespace()) {
+        let tok = tok.trim();
+        if tok.is_empty() {
+            continue;
+        }
+        if is_sandwich_keyword(tok) {
+            *explicit_sandwich = true;
+            matched_any = true;
+        } else if let Some(m) = parse_metric(tok) {
+            push_unique_metric(out, m);
+            matched_any = true;
+        }
+    }
+    matched_any
+}
+
+/// Resolve single-metric or sandwich (stacked cycler) configuration from module params.
+fn resolve_config(params: &[DockappParam]) -> (Vec<Metric>, bool, Option<String>) {
+    let mut explicit_sandwich = false;
+    let mut saw_metric_param = false;
+    let mut listed: Vec<Metric> = Vec::new();
+    let mut iface_raw: Option<&str> = None;
+
+    for p in params {
+        let key = unsafe { p.key() };
+        let val = unsafe { p.val() }.trim();
+        if key.eq_ignore_ascii_case("mode")
+            || key.eq_ignore_ascii_case("layout")
+            || key.eq_ignore_ascii_case("display")
+        {
+            if is_sandwich_keyword(val) {
+                explicit_sandwich = true;
+            }
+        } else if key.eq_ignore_ascii_case("sandwich")
+            || key.eq_ignore_ascii_case("stack")
+            || key.eq_ignore_ascii_case("stacked")
+        {
+            if is_truthy(val) {
+                explicit_sandwich = true;
+            }
+        } else if key.eq_ignore_ascii_case("metric") || key.eq_ignore_ascii_case("metrics") {
+            saw_metric_param = true;
+            parse_metric_tokens(val, &mut listed, &mut explicit_sandwich);
+        } else if key.eq_ignore_ascii_case("interface") || key.eq_ignore_ascii_case("iface") {
+            if !val.is_empty() {
+                iface_raw = Some(val);
+            }
+        }
+    }
+
+    let mut preferred_iface: Option<String> = None;
+    if let Some(iface) = iface_raw {
+        if !saw_metric_param && listed.is_empty() {
+            let mut iface_metrics = Vec::new();
+            let mut iface_sandwich = false;
+            if parse_metric_tokens(iface, &mut iface_metrics, &mut iface_sandwich) {
+                explicit_sandwich |= iface_sandwich;
+                for m in iface_metrics {
+                    push_unique_metric(&mut listed, m);
+                }
+            } else {
+                preferred_iface = Some(iface.to_string());
+            }
+        } else if parse_metric(iface).is_none() && !is_sandwich_keyword(iface) {
+            preferred_iface = Some(iface.to_string());
+        }
+    }
+
+    let (metrics, sandwich) = if listed.len() > 1 {
+        (listed, true)
+    } else if explicit_sandwich && listed.len() == 1 {
+        let first = listed[0];
+        let start = first.index();
+        let mut rotated = Vec::with_capacity(Metric::ALL.len());
+        for offset in 0..Metric::ALL.len() {
+            rotated.push(Metric::ALL[(start + offset) % Metric::ALL.len()]);
+        }
+        (rotated, true)
+    } else if explicit_sandwich {
+        (Metric::ALL.to_vec(), true)
+    } else if listed.len() == 1 {
+        (listed, false)
+    } else {
+        (vec![Metric::NetLoad], false)
+    };
+
+    (metrics, sandwich, preferred_iface)
+}
+
 /// `metric` wins. A metric name in `interface` selects that meter; anything else is a NIC name.
+#[cfg_attr(not(test), allow(dead_code))]
 fn resolve_selection(
     metric_raw: Option<&str>,
     iface_raw: Option<&str>,
@@ -392,11 +529,37 @@ fn bar_from_center(value: u64, scale: u64, half_h: i32) -> i32 {
     h.clamp(0, half_h)
 }
 
+#[derive(Clone, Copy)]
+struct MetricSeries {
+    hist: [u64; HISTORY_LEN],
+    rx_hist: [u64; HISTORY_LEN],
+    tx_hist: [u64; HISTORY_LEN],
+    has_prev: bool,
+    live: bool,
+    led_on: bool,
+}
+
+impl Default for MetricSeries {
+    fn default() -> Self {
+        Self {
+            hist: [0; HISTORY_LEN],
+            rx_hist: [0; HISTORY_LEN],
+            tx_hist: [0; HISTORY_LEN],
+            has_prev: false,
+            live: false,
+            led_on: false,
+        }
+    }
+}
+
 struct GfInfo {
     host: HostApi,
     style: DockappStyle,
     lang: &'static str,
     metric: Metric,
+    metrics: Vec<Metric>,
+    metric_idx: usize,
+    sandwich: bool,
     temp_unit: TempUnit,
     preferred_iface: Option<String>,
     selected_idx: usize,
@@ -405,12 +568,7 @@ struct GfInfo {
     prev_tx: u64,
     prev_cpu_total: u64,
     prev_cpu_idle: u64,
-    hist: [u64; HISTORY_LEN],
-    rx_hist: [u64; HISTORY_LEN],
-    tx_hist: [u64; HISTORY_LEN],
-    has_prev: bool,
-    live: bool,
-    led_on: bool,
+    series: [MetricSeries; 7],
     in_flight: bool,
 }
 
@@ -420,12 +578,22 @@ impl GfInfo {
             return;
         }
         self.in_flight = true;
-        let metric = self.metric;
-        let ok = self.host.submit_boxed_task::<(), _>(1, move |emit| {
-            emit(&read_metric(metric));
-        });
-        if !ok {
-            self.in_flight = false;
+        if self.sandwich {
+            let metrics = self.metrics.clone();
+            let ok = self.host.submit_boxed_task::<(), _>(1, move |emit| {
+                emit(&read_metrics_batch(&metrics));
+            });
+            if !ok {
+                self.in_flight = false;
+            }
+        } else {
+            let metric = self.metric;
+            let ok = self.host.submit_boxed_task::<(), _>(1, move |emit| {
+                emit(&read_metric(metric));
+            });
+            if !ok {
+                self.in_flight = false;
+            }
         }
     }
 
@@ -441,10 +609,28 @@ impl GfInfo {
         self.ifaces.get(self.selected_idx % self.ifaces.len())
     }
 
-    fn push_hist(&mut self, value: u64) {
-        self.hist.rotate_left(1);
-        self.hist[HISTORY_LEN - 1] = value;
-        self.live = true;
+    fn push_hist_for(&mut self, metric: Metric, value: u64) {
+        let s = &mut self.series[metric.index()];
+        s.hist.rotate_left(1);
+        s.hist[HISTORY_LEN - 1] = value;
+        s.live = true;
+    }
+
+    fn active_series(&self) -> &MetricSeries {
+        &self.series[self.metric.index()]
+    }
+
+    fn step_metric(&mut self, forward: bool) {
+        let len = self.metrics.len();
+        if len <= 1 {
+            return;
+        }
+        self.metric_idx = if forward {
+            (self.metric_idx + 1) % len
+        } else {
+            (self.metric_idx + len - 1) % len
+        };
+        self.metric = self.metrics[self.metric_idx];
     }
 
     fn render_into(&self, buf: &mut [u8], w: u32, h: u32) {
@@ -453,7 +639,8 @@ impl GfInfo {
         let bg = self.style.bg_color;
         let fg = self.style.font_color;
         let panel_bg = DockappRgba::rgb(0x10, 0x16, 0x1d);
-        let series = DockappRgba::rgb(0x63, 0xe6, 0x8d);
+        let series_col = DockappRgba::rgb(0x63, 0xe6, 0x8d);
+        let active = self.active_series();
 
         let mut c = Canvas::new(buf, w, h);
         c.clear(bg);
@@ -466,8 +653,8 @@ impl GfInfo {
         let graph_h = (hi - graph_y - foot_h - pad).max(10);
         let graph_w = (wi - pad * 2).max(10);
 
-        let led_col = if self.led_on {
-            series
+        let led_col = if active.led_on {
+            series_col
         } else {
             DockappRgba::rgb(0xd9, 0x53, 0x4f)
         };
@@ -485,12 +672,12 @@ impl GfInfo {
 
         let bar_area_w = (graph_w - 2).max(1);
         if self.metric == Metric::NetLoad {
-            let rx_col = series;
+            let rx_col = series_col;
             let tx_col = DockappRgba::rgb(0xf0, 0xb3, 0x57);
-            let max_rate = self
+            let max_rate = active
                 .rx_hist
                 .iter()
-                .chain(self.tx_hist.iter())
+                .chain(active.tx_hist.iter())
                 .copied()
                 .max()
                 .unwrap_or(1)
@@ -500,8 +687,8 @@ impl GfInfo {
             let half_h = (graph_h / 2 - 2).max(2);
             for x in 0..bar_area_w {
                 let idx = (x as usize * HISTORY_LEN) / bar_area_w as usize;
-                let rx_v = self.rx_hist[idx.min(HISTORY_LEN - 1)];
-                let tx_v = self.tx_hist[idx.min(HISTORY_LEN - 1)];
+                let rx_v = active.rx_hist[idx.min(HISTORY_LEN - 1)];
+                let tx_v = active.tx_hist[idx.min(HISTORY_LEN - 1)];
                 let rh = bar_from_center(rx_v, max_rate, half_h);
                 let th = bar_from_center(tx_v, max_rate, half_h);
                 if rh > 0 {
@@ -517,10 +704,10 @@ impl GfInfo {
             for x in 0..bar_area_w {
                 let idx = (x as usize * HISTORY_LEN) / bar_area_w as usize;
                 let (value, scale) =
-                    plot_sample(self.metric, self.hist[idx.min(HISTORY_LEN - 1)], self.temp_unit);
+                    plot_sample(self.metric, active.hist[idx.min(HISTORY_LEN - 1)], self.temp_unit);
                 let bh = bar_from_bottom(value, scale, bottom, plot_h);
                 if bh > 0 {
-                    c.fill_rect(pad + 1 + x, bottom - bh + 1, 1, bh, series);
+                    c.fill_rect(pad + 1 + x, bottom - bh + 1, 1, bh, series_col);
                 }
             }
         }
@@ -551,14 +738,14 @@ impl GfInfo {
         );
         let foot_y = (hi - foot_h - 1) as f32;
         let foot_px = (px * 0.92).max(6.0);
-        if self.metric == Metric::NetLoad && self.live {
-            let rx_col = series;
+        if self.metric == Metric::NetLoad && active.live {
+            let rx_col = series_col;
             let tx_col = DockappRgba::rgb(0xf0, 0xb3, 0x57);
             self.host.draw_text_str(
                 buf,
                 w,
                 h,
-                &format_rate(self.rx_hist[HISTORY_LEN - 1]),
+                &format_rate(active.rx_hist[HISTORY_LEN - 1]),
                 pad as f32,
                 foot_y,
                 (graph_w / 2) as f32,
@@ -571,7 +758,7 @@ impl GfInfo {
                 buf,
                 w,
                 h,
-                &format_rate(self.tx_hist[HISTORY_LEN - 1]),
+                &format_rate(active.tx_hist[HISTORY_LEN - 1]),
                 (pad + graph_w / 2) as f32,
                 foot_y,
                 (graph_w / 2) as f32,
@@ -581,8 +768,8 @@ impl GfInfo {
                 DOCKAPP_JUSTIFY_RIGHT,
             );
         } else {
-            let foot = if self.live {
-                format_value(self.metric, self.hist[HISTORY_LEN - 1], self.temp_unit)
+            let foot = if active.live {
+                format_value(self.metric, active.hist[HISTORY_LEN - 1], self.temp_unit)
             } else {
                 i18n::phrases(self.lang).na.to_string()
             };
@@ -596,14 +783,14 @@ impl GfInfo {
                 graph_w as f32,
                 foot_h as f32,
                 foot_px,
-                series,
+                series_col,
                 DOCKAPP_JUSTIFY_CENTER,
             );
         }
     }
 }
 
-fn read_metric(metric: Metric) -> Vec<u8> {
+fn read_metric_with_gpu(metric: Metric, gpu: Option<&GpuReading>) -> Vec<u8> {
     match metric {
         Metric::NetLoad => encode_samples(&read_net_samples()),
         Metric::CpuLoad => {
@@ -616,10 +803,31 @@ fn read_metric(metric: Metric) -> Vec<u8> {
         Metric::RamLoad => encode_instant(
             fs::read_to_string("/proc/meminfo").ok().as_deref().and_then(ram_used_percent),
         ),
-        Metric::GpuTemp => encode_instant(gpu_reading().temp_c),
-        Metric::GpuLoad => encode_instant(gpu_reading().busy),
-        Metric::VramLoad => encode_instant(gpu_reading().vram_pct),
+        Metric::GpuTemp => encode_instant(gpu.and_then(|g| g.temp_c)),
+        Metric::GpuLoad => encode_instant(gpu.and_then(|g| g.busy)),
+        Metric::VramLoad => encode_instant(gpu.and_then(|g| g.vram_pct)),
     }
+}
+
+fn read_metric(metric: Metric) -> Vec<u8> {
+    let gpu =
+        matches!(metric, Metric::GpuTemp | Metric::GpuLoad | Metric::VramLoad).then(gpu_reading);
+    read_metric_with_gpu(metric, gpu.as_ref())
+}
+
+fn read_metrics_batch(metrics: &[Metric]) -> Vec<u8> {
+    let need_gpu =
+        metrics.iter().any(|m| matches!(m, Metric::GpuTemp | Metric::GpuLoad | Metric::VramLoad));
+    let gpu = need_gpu.then(gpu_reading);
+    let mut out = Vec::with_capacity(1 + metrics.len() * 24);
+    out.push(b'B');
+    for &m in metrics {
+        let payload = read_metric_with_gpu(m, gpu.as_ref());
+        out.push(m.index() as u8);
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(&payload);
+    }
+    out
 }
 
 fn encode_instant(value: Option<u64>) -> Vec<u8> {
@@ -640,10 +848,8 @@ extern "C" fn create(
     } else {
         unsafe { std::slice::from_raw_parts(params_ptr, params_len) }
     };
-    let iface_raw = unsafe { find_param(params, "interface") }
-        .or_else(|| unsafe { find_param(params, "iface") });
-    let (metric, preferred_iface) =
-        resolve_selection(unsafe { find_param(params, "metric") }, iface_raw);
+    let (metrics, sandwich, preferred_iface) = resolve_config(params);
+    let metric = metrics[0];
     let temp_unit = unsafe { find_param(params, "unit") }
         .or_else(|| unsafe { find_param(params, "temp-unit") })
         .map(parse_temp_unit)
@@ -654,6 +860,9 @@ extern "C" fn create(
         style,
         lang,
         metric,
+        metrics,
+        metric_idx: 0,
+        sandwich,
         temp_unit,
         preferred_iface,
         selected_idx: 0,
@@ -662,12 +871,7 @@ extern "C" fn create(
         prev_tx: 0,
         prev_cpu_total: 0,
         prev_cpu_idle: 0,
-        hist: [0; HISTORY_LEN],
-        rx_hist: [0; HISTORY_LEN],
-        tx_hist: [0; HISTORY_LEN],
-        has_prev: false,
-        live: false,
-        led_on: false,
+        series: [MetricSeries::default(); 7],
         in_flight: false,
     });
     inst.submit_poll();
@@ -720,12 +924,33 @@ extern "C" fn on_task_result(
 }
 
 fn apply_sample(inst: &mut GfInfo, bytes: &[u8]) {
+    if bytes.first().copied() == Some(b'B') {
+        let mut cursor = &bytes[1..];
+        while cursor.len() >= 5 {
+            let metric_id = cursor[0];
+            let len = u32::from_le_bytes([cursor[1], cursor[2], cursor[3], cursor[4]]) as usize;
+            cursor = &cursor[5..];
+            if cursor.len() < len {
+                break;
+            }
+            let payload = &cursor[..len];
+            cursor = &cursor[len..];
+            if let Some(m) = Metric::from_index(metric_id) {
+                apply_metric_sample(inst, m, payload);
+            }
+        }
+        return;
+    }
+    apply_metric_sample(inst, inst.metric, bytes);
+}
+
+fn apply_metric_sample(inst: &mut GfInfo, metric: Metric, bytes: &[u8]) {
     match bytes.first().copied() {
         Some(b'N') => apply_net(inst, bytes),
         Some(b'C') => apply_cpu(inst, bytes),
-        Some(b'I') => apply_instant(inst, bytes),
+        Some(b'I') => apply_instant(inst, metric, bytes),
         _ => {
-            inst.led_on = false;
+            inst.series[metric.index()].led_on = false;
         }
     }
 }
@@ -742,17 +967,18 @@ fn apply_net(inst: &mut GfInfo, bytes: &[u8]) {
         Some(s) => (s.rx_bytes, s.tx_bytes, s.up),
         None => (0, 0, false),
     };
-    inst.led_on = up;
-    if inst.has_prev {
-        inst.rx_hist.rotate_left(1);
-        inst.tx_hist.rotate_left(1);
-        inst.rx_hist[HISTORY_LEN - 1] = rx.saturating_sub(inst.prev_rx);
-        inst.tx_hist[HISTORY_LEN - 1] = tx.saturating_sub(inst.prev_tx);
-        inst.live = true;
+    let s = &mut inst.series[Metric::NetLoad.index()];
+    s.led_on = up;
+    if s.has_prev {
+        s.rx_hist.rotate_left(1);
+        s.tx_hist.rotate_left(1);
+        s.rx_hist[HISTORY_LEN - 1] = rx.saturating_sub(inst.prev_rx);
+        s.tx_hist[HISTORY_LEN - 1] = tx.saturating_sub(inst.prev_tx);
+        s.live = true;
     }
     inst.prev_rx = rx;
     inst.prev_tx = tx;
-    inst.has_prev = true;
+    s.has_prev = true;
 }
 
 fn apply_cpu(inst: &mut GfInfo, bytes: &[u8]) {
@@ -760,61 +986,87 @@ fn apply_cpu(inst: &mut GfInfo, bytes: &[u8]) {
     let body = text.trim_start_matches('C').trim();
     let mut parts = body.split('\t');
     let (Some(total), Some(idle)) = (parts.next(), parts.next()) else {
-        inst.led_on = false;
+        inst.series[Metric::CpuLoad.index()].led_on = false;
         return;
     };
     let Ok(total) = total.parse::<u64>() else {
-        inst.led_on = false;
+        inst.series[Metric::CpuLoad.index()].led_on = false;
         return;
     };
     let Ok(idle) = idle.parse::<u64>() else {
-        inst.led_on = false;
+        inst.series[Metric::CpuLoad.index()].led_on = false;
         return;
     };
     if total == 0 && idle == 0 {
-        inst.led_on = false;
+        inst.series[Metric::CpuLoad.index()].led_on = false;
         return;
     }
-    if inst.has_prev {
-        inst.push_hist(cpu_load_percent(inst.prev_cpu_total, inst.prev_cpu_idle, total, idle));
-        inst.led_on = true;
+    let had_prev = inst.series[Metric::CpuLoad.index()].has_prev;
+    if had_prev {
+        let pct = cpu_load_percent(inst.prev_cpu_total, inst.prev_cpu_idle, total, idle);
+        inst.push_hist_for(Metric::CpuLoad, pct);
+        inst.series[Metric::CpuLoad.index()].led_on = true;
     }
     inst.prev_cpu_total = total;
     inst.prev_cpu_idle = idle;
-    inst.has_prev = true;
+    inst.series[Metric::CpuLoad.index()].has_prev = true;
 }
 
-fn apply_instant(inst: &mut GfInfo, bytes: &[u8]) {
+fn apply_instant(inst: &mut GfInfo, metric: Metric, bytes: &[u8]) {
     let text = String::from_utf8_lossy(bytes);
     let body = text.trim_start_matches('I').trim();
     if body.is_empty() {
-        inst.led_on = false;
+        inst.series[metric.index()].led_on = false;
         return;
     }
     let Ok(value) = body.parse::<u64>() else {
-        inst.led_on = false;
+        inst.series[metric.index()].led_on = false;
         return;
     };
-    inst.push_hist(value);
-    inst.led_on = true;
+    inst.push_hist_for(metric, value);
+    inst.series[metric.index()].led_on = true;
+}
+
+fn cycle_net_iface(inst: &mut GfInfo) -> bool {
+    if inst.ifaces.is_empty() {
+        return false;
+    }
+    inst.preferred_iface = None;
+    inst.selected_idx = (inst.selected_idx + 1) % inst.ifaces.len();
+    inst.series[Metric::NetLoad.index()] = MetricSeries::default();
+    true
 }
 
 extern "C" fn on_pointer(instance: *mut c_void, event: DockappPointerEvent) -> bool {
     if instance.is_null() {
         return false;
     }
-    if event.kind == DOCKAPP_POINTER_CLICK && event.button == DOCKAPP_BUTTON_LEFT {
-        let inst = unsafe { &mut *(instance as *mut GfInfo) };
-        if inst.metric == Metric::NetLoad && !inst.ifaces.is_empty() {
-            inst.preferred_iface = None;
-            inst.selected_idx = (inst.selected_idx + 1) % inst.ifaces.len();
-            inst.has_prev = false;
-            inst.hist = [0; HISTORY_LEN];
-            inst.rx_hist = [0; HISTORY_LEN];
-            inst.tx_hist = [0; HISTORY_LEN];
-            inst.live = false;
-            return true;
+    let inst = unsafe { &mut *(instance as *mut GfInfo) };
+    if inst.sandwich && inst.metrics.len() > 1 {
+        match event.kind {
+            DOCKAPP_POINTER_CLICK => match event.button {
+                DOCKAPP_BUTTON_RIGHT => {
+                    inst.step_metric(true);
+                    return true;
+                }
+                DOCKAPP_BUTTON_LEFT => {
+                    inst.step_metric(false);
+                    return true;
+                }
+                _ => {}
+            },
+            DOCKAPP_POINTER_SCROLL if inst.metric == Metric::NetLoad => {
+                return cycle_net_iface(inst);
+            }
+            _ => {}
         }
+        return false;
+    }
+    if event.kind == DOCKAPP_POINTER_CLICK
+        && event.button == DOCKAPP_BUTTON_LEFT
+        && inst.metric == Metric::NetLoad
+    {
+        return cycle_net_iface(inst);
     }
     false
 }
@@ -951,6 +1203,9 @@ mod tests {
             style: DockappStyle::default(),
             lang: "en",
             metric,
+            metrics: vec![metric],
+            metric_idx: 0,
+            sandwich: false,
             temp_unit: TempUnit::Celsius,
             preferred_iface: None,
             selected_idx: 0,
@@ -959,12 +1214,7 @@ mod tests {
             prev_tx: 0,
             prev_cpu_total: 0,
             prev_cpu_idle: 0,
-            hist: [0; HISTORY_LEN],
-            rx_hist: [0; HISTORY_LEN],
-            tx_hist: [0; HISTORY_LEN],
-            has_prev: false,
-            live: false,
-            led_on: false,
+            series: [MetricSeries::default(); 7],
             in_flight: false,
         }
     }
@@ -986,12 +1236,12 @@ mod tests {
     fn net_load_splits_receive_up_and_transmit_down() {
         let mut inst = blank_info(Metric::NetLoad);
         apply_sample(&mut inst, b"Neth0\t1\t100\t40\n");
-        assert!(!inst.live);
+        assert!(!inst.active_series().live);
         apply_sample(&mut inst, b"Neth0\t1\t1124\t1064\n");
-        assert!(inst.live);
-        assert_eq!(inst.rx_hist[HISTORY_LEN - 1], 1024);
-        assert_eq!(inst.tx_hist[HISTORY_LEN - 1], 1024);
-        assert_eq!(inst.hist[HISTORY_LEN - 1], 0);
+        assert!(inst.active_series().live);
+        assert_eq!(inst.active_series().rx_hist[HISTORY_LEN - 1], 1024);
+        assert_eq!(inst.active_series().tx_hist[HISTORY_LEN - 1], 1024);
+        assert_eq!(inst.active_series().hist[HISTORY_LEN - 1], 0);
 
         let mut buf = vec![0u8; 64 * 64 * 4];
         inst.render_into(&mut buf, 64, 64);
@@ -1007,8 +1257,8 @@ mod tests {
     #[test]
     fn other_metrics_still_rise_from_the_bottom() {
         let mut inst = blank_info(Metric::CpuLoad);
-        inst.hist = [50; HISTORY_LEN];
-        inst.live = true;
+        inst.series[Metric::CpuLoad.index()].hist = [50; HISTORY_LEN];
+        inst.series[Metric::CpuLoad.index()].live = true;
         let mut buf = vec![0u8; 64 * 64 * 4];
         inst.render_into(&mut buf, 64, 64);
         let series = (0x63, 0xe6, 0x8d);
@@ -1016,6 +1266,93 @@ mod tests {
         assert_eq!(count_color(&buf, 64, 18, 30, series), 0);
         assert!(count_color(&buf, 64, 34, 48, series) > 0);
         assert_eq!(count_color(&buf, 64, 16, 49, tx), 0);
+    }
+
+    fn make_param(k: &str, v: &str) -> DockappParam {
+        DockappParam {
+            key_ptr: k.as_ptr(),
+            key_len: k.len(),
+            val_ptr: v.as_ptr(),
+            val_len: v.len(),
+        }
+    }
+
+    #[test]
+    fn sandwich_config_parsing_and_rmb_lmb_cycling() {
+        let p_mode = [make_param("mode", "sandwich")];
+        let (m, sw, iface) = resolve_config(&p_mode);
+        assert!(sw);
+        assert_eq!(m, Metric::ALL.to_vec());
+        assert_eq!(iface, None);
+
+        let p_flag = [make_param("sandwich", "yes")];
+        let (m, sw, _) = resolve_config(&p_flag);
+        assert!(sw);
+        assert_eq!(m.len(), 7);
+
+        let p_all = [make_param("metric", "all")];
+        let (m, sw, _) = resolve_config(&p_all);
+        assert!(sw);
+        assert_eq!(m, Metric::ALL.to_vec());
+
+        let p_list = [make_param("metric", "cpu-load,ram-load,gpu-temp")];
+        let (m, sw, _) = resolve_config(&p_list);
+        assert!(sw);
+        assert_eq!(m, vec![Metric::CpuLoad, Metric::RamLoad, Metric::GpuTemp]);
+
+        let p_rot = [make_param("mode", "sandwich"), make_param("metric", "gpu-load")];
+        let (m, sw, _) = resolve_config(&p_rot);
+        assert!(sw);
+        assert_eq!(m[0], Metric::GpuLoad);
+        assert_eq!(m.len(), 7);
+
+        let p_single = [make_param("metric", "cpu-temp")];
+        let (m, sw, _) = resolve_config(&p_single);
+        assert!(!sw);
+        assert_eq!(m, vec![Metric::CpuTemp]);
+
+        let p_iface = [make_param("interface", "eth0")];
+        let (m, sw, iface) = resolve_config(&p_iface);
+        assert!(!sw);
+        assert_eq!(m, vec![Metric::NetLoad]);
+        assert_eq!(iface.as_deref(), Some("eth0"));
+
+        // Verify RMB cycles next and LMB cycles previous with wrap-around, keeping batch histories.
+        let mut inst = blank_info(Metric::CpuLoad);
+        inst.metrics = vec![Metric::CpuLoad, Metric::RamLoad, Metric::GpuTemp];
+        inst.sandwich = true;
+
+        let mut batch = vec![b'B'];
+        let push_item = |buf: &mut Vec<u8>, m: Metric, payload: &[u8]| {
+            buf.push(m.index() as u8);
+            buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            buf.extend_from_slice(payload);
+        };
+        push_item(&mut batch, Metric::RamLoad, b"I55\n");
+        push_item(&mut batch, Metric::GpuTemp, b"I67\n");
+        apply_sample(&mut inst, &batch);
+
+        let click = |button: u32| DockappPointerEvent {
+            kind: DOCKAPP_POINTER_CLICK,
+            button,
+            ..Default::default()
+        };
+        let ptr = (&mut inst as *mut GfInfo).cast();
+        // Starts at CpuLoad (index 0). RMB -> RamLoad (1).
+        assert!(on_pointer(ptr, click(DOCKAPP_BUTTON_RIGHT)));
+        assert_eq!(inst.metric, Metric::RamLoad);
+        assert_eq!(inst.active_series().hist[HISTORY_LEN - 1], 55);
+        // RMB -> GpuTemp (2).
+        assert!(on_pointer(ptr, click(DOCKAPP_BUTTON_RIGHT)));
+        assert_eq!(inst.metric, Metric::GpuTemp);
+        assert_eq!(inst.active_series().hist[HISTORY_LEN - 1], 67);
+        // RMB wraps -> CpuLoad (0).
+        assert!(on_pointer(ptr, click(DOCKAPP_BUTTON_RIGHT)));
+        assert_eq!(inst.metric, Metric::CpuLoad);
+        // LMB wraps back -> GpuTemp (2).
+        assert!(on_pointer(ptr, click(DOCKAPP_BUTTON_LEFT)));
+        assert_eq!(inst.metric, Metric::GpuTemp);
+        assert!(inst.active_series().live);
     }
 
     #[test]

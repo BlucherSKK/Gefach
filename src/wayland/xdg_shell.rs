@@ -1263,10 +1263,11 @@ impl Dispatch<XdgActivationV1, ()> for GefachState {
                 if !allowed {
                     return;
                 }
-                if let Some(idx) = state.view_index_by_surface(&surface) {
+                let root = state.root_surface(&surface);
+                if let Some(idx) = state.view_index_by_surface(&root) {
                     let id = state.views[idx].id;
-                    state.raise_view(id);
-                    state.focus_view(Some(id));
+                    state.dismiss_grabbed_popups();
+                    state.activate_view(id);
                 }
             }
             _ => {}
@@ -1291,10 +1292,16 @@ impl Dispatch<XdgActivationTokenV1, ()> for GefachState {
             } => {
                 state.activation_pending.insert(resource.id(), Some(serial));
             }
+            xdg_activation_token_v1::Request::SetSurface {
+                surface,
+            } => {
+                state.activation_pending_surfaces.insert(resource.id(), surface);
+            }
             xdg_activation_token_v1::Request::Commit => {
                 let serial = state.activation_pending.get(&resource.id()).copied().flatten();
+                let src_surface = state.activation_pending_surfaces.remove(&resource.id());
                 let name = format!("gefach-tok-{}", next_serial());
-                if state.user_serial_is_fresh(serial) {
+                if state.activation_token_allowed(serial, src_surface.as_ref()) {
                     state.valid_activation.push_back(name.clone());
                     while state.valid_activation.len() > 32 {
                         state.valid_activation.pop_front();
@@ -1304,6 +1311,7 @@ impl Dispatch<XdgActivationTokenV1, ()> for GefachState {
             }
             xdg_activation_token_v1::Request::Destroy => {
                 state.activation_pending.remove(&resource.id());
+                state.activation_pending_surfaces.remove(&resource.id());
             }
             _ => {}
         }
@@ -1316,6 +1324,7 @@ impl Dispatch<XdgActivationTokenV1, ()> for GefachState {
         _data: &(),
     ) {
         state.activation_pending.remove(&resource.id());
+        state.activation_pending_surfaces.remove(&resource.id());
     }
 }
 

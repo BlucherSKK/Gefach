@@ -22,17 +22,22 @@
   </burnMyWindow>
 
   <!-- Optional Window Maker-style dockapps (loaded as gefach-dockapp-<name>.so modules).
-       behavior is a word: reserve (default), below, or above.
-  <dockapps enabled="yes" size="64" position="right-center" resistance="8" gap="2" behavior="reserve">
-    <dockapp name="gfclock" format="24h" />
-    <dockapp name="gfsystemtray" />
-    metric or interface: net-load, cpu-temp, gpu-temp, cpu-load, gpu-load, ram-load, vram-load.
-    unit="c" (default) or unit="f" for a temperature.
-    <dockapp name="gfinfo" metric="net-load" />
-    every (also interval, frequency): seconds before the top-layer frames play once. Default 15. 0 or off waits for a click. Frame delays live in the theme.
-    <dockapp name="gfeyes" />
-    <dockapp name="gfscreensaver" style="gears" />
-    <dockapp name="gfmix" step="5" />
+       behavior is a word: reserve (default), reserve-below-fullscreen,
+       reserve-below-focused-fullscreen, below, or above.
+       Use <dock> sub-tags to create multiple docks; two docks cannot share the same position.
+  <dockapps enabled="yes" size="64" resistance="8" gap="2">
+    <dock position="right-center" behavior="reserve">
+      <dockapp name="gfclock" format="24h" />
+      <dockapp name="gfsystemtray" />
+      metric or interface: net-load, cpu-temp, gpu-temp, cpu-load, gpu-load, ram-load, vram-load.
+      Sandwich mode: mode="sandwich" or comma-separated metric="cpu-load,ram-load,gpu-temp" (RMB next, LMB previous).
+      unit="c" (default) or unit="f" for a temperature.
+      <dockapp name="gfinfo" metric="net-load" />
+      every (also interval, frequency): seconds before the top-layer frames play once. Default 15. 0 or off waits for a click. Frame delays live in the theme.
+      <dockapp name="gfeyes" />
+      <dockapp name="gfscreensaver" style="gears" />
+      <dockapp name="gfmix" step="5" />
+    </dock>
   </dockapps>
   -->
 

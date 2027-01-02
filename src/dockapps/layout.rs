@@ -85,6 +85,112 @@ pub fn tile_rect_at(
     Rectangle::new(loc, Size::new(tile_size.max(1), tile_size.max(1)))
 }
 
+/// Per-edge dock reservation and drag resistance on a single output.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OutputDockInsets {
+    pub top: i32,
+    pub bottom: i32,
+    pub left: i32,
+    pub right: i32,
+    pub resist_top: i32,
+    pub resist_bottom: i32,
+    pub resist_left: i32,
+    pub resist_right: i32,
+}
+
+impl OutputDockInsets {
+    pub fn active_edges(self) -> Vec<DockEdge> {
+        let mut edges = Vec::with_capacity(4);
+        if self.top > 0 {
+            edges.push(DockEdge::Top);
+        }
+        if self.bottom > 0 {
+            edges.push(DockEdge::Bottom);
+        }
+        if self.left > 0 {
+            edges.push(DockEdge::Left);
+        }
+        if self.right > 0 {
+            edges.push(DockEdge::Right);
+        }
+        edges
+    }
+}
+
+/// Apply reserved dock insets from all four edges of `base_area`.
+pub fn reserve_dock_insets(
+    base_area: Rectangle<i32, Logical>,
+    insets: OutputDockInsets,
+) -> Rectangle<i32, Logical> {
+    let mut r = base_area;
+    if insets.top > 0 {
+        r = reserve_dock_usable_area(r, DockEdge::Top, insets.top, 0);
+    }
+    if insets.bottom > 0 {
+        r = reserve_dock_usable_area(r, DockEdge::Bottom, insets.bottom, 0);
+    }
+    if insets.left > 0 {
+        r = reserve_dock_usable_area(r, DockEdge::Left, insets.left, 0);
+    }
+    if insets.right > 0 {
+        r = reserve_dock_usable_area(r, DockEdge::Right, insets.right, 0);
+    }
+    r
+}
+
+/// Border anchor coordinate for a dock position on `base_area`.
+pub fn dock_anchor_point(
+    pos: DockPosition,
+    base_area: Rectangle<i32, Logical>,
+) -> Point<f64, Logical> {
+    let left = base_area.loc.x as f64;
+    let top = base_area.loc.y as f64;
+    let w = base_area.size.w.max(1) as f64;
+    let h = base_area.size.h.max(1) as f64;
+    let u = match pos.anchor {
+        DockAnchor::Start => 0.0,
+        DockAnchor::Quarter => 0.25,
+        DockAnchor::Center => 0.5,
+        DockAnchor::ThreeQuarters => 0.75,
+        DockAnchor::End => 1.0,
+    };
+    match pos.edge {
+        DockEdge::Top => Point::new(left + w * u, top),
+        DockEdge::Bottom => Point::new(left + w * u, top + h),
+        DockEdge::Left => Point::new(left, top + h * u),
+        DockEdge::Right => Point::new(left + w, top + h * u),
+    }
+}
+
+/// Pick the nearest unoccupied dock position to `cursor` on `base_area`.
+pub fn nearest_free_dock_position<F>(
+    cursor: Point<f64, Logical>,
+    base_area: Rectangle<i32, Logical>,
+    mut is_occupied: F,
+) -> Option<DockPosition>
+where
+    F: FnMut(DockPosition) -> bool,
+{
+    let preferred = nearest_dock_position(cursor, base_area);
+    if !is_occupied(preferred) {
+        return Some(preferred);
+    }
+    let mut best: Option<(f64, DockPosition)> = None;
+    for pos in DockPosition::ALL {
+        if is_occupied(pos) {
+            continue;
+        }
+        let anchor = dock_anchor_point(pos, base_area);
+        let dx = cursor.x - anchor.x;
+        let dy = cursor.y - anchor.y;
+        let dist2 = dx * dx + dy * dy;
+        if best.is_none_or(|(best_d, _)| dist2 < best_d) {
+            best = Some((dist2, pos));
+        }
+    }
+    best.map(|(_, pos)| pos)
+}
+
 /// Pick the nearest of the 20 dock positions to `cursor` on `base_area`.
 pub fn nearest_dock_position(
     cursor: Point<f64, Logical>,
@@ -250,8 +356,23 @@ pub fn relocate_outer_for_usable_change(
     new_usable: Rectangle<i32, Logical>,
     dock_edge: Option<DockEdge>,
 ) -> Option<Rectangle<i32, Logical>> {
+    match dock_edge {
+        Some(edge) => {
+            relocate_outer_for_usable_change_edges(outer, old_usable, new_usable, &[edge])
+        }
+        None => relocate_outer_for_usable_change_edges(outer, old_usable, new_usable, &[]),
+    }
+}
+
+/// Like [`relocate_outer_for_usable_change`], pushing clear of every active dock edge.
+pub fn relocate_outer_for_usable_change_edges(
+    outer: Rectangle<i32, Logical>,
+    old_usable: Rectangle<i32, Logical>,
+    new_usable: Rectangle<i32, Logical>,
+    dock_edges: &[DockEdge],
+) -> Option<Rectangle<i32, Logical>> {
     const SLACK: i32 = 1;
-    if old_usable == new_usable && dock_edge.is_none() {
+    if old_usable == new_usable && dock_edges.is_empty() {
         return None;
     }
     let mut next = outer;
@@ -287,7 +408,7 @@ pub fn relocate_outer_for_usable_change(
         next.loc.y += new_bottom - old_bottom;
     }
 
-    if let Some(edge) = dock_edge {
+    for &edge in dock_edges {
         if let Some(loc) = shift_rect_into_usable(next, new_usable, edge) {
             next.loc = loc;
         }
@@ -552,23 +673,112 @@ mod tests {
     }
 
     #[test]
-    fn dock_behavior_parse_matches_the_three_modes() {
+    fn dock_behavior_parse_matches_the_five_modes() {
         use crate::dockapps::DockBehavior;
         assert_eq!(DockBehavior::parse("reserve"), Some(DockBehavior::Reserve));
         assert_eq!(DockBehavior::parse("default"), Some(DockBehavior::Reserve));
         assert!(DockBehavior::Reserve.reserves());
         assert!(DockBehavior::Reserve.draws_above());
+        assert!(DockBehavior::Reserve.draws_above_with_fullscreen(true, true));
+
+        assert_eq!(
+            DockBehavior::parse("reserve-below-fullscreen"),
+            Some(DockBehavior::ReserveBelowFullscreen)
+        );
+        assert_eq!(
+            DockBehavior::parse("below_fullscreen"),
+            Some(DockBehavior::ReserveBelowFullscreen)
+        );
+        assert!(DockBehavior::ReserveBelowFullscreen.reserves());
+        assert!(DockBehavior::ReserveBelowFullscreen.draws_above_with_fullscreen(false, false));
+        assert!(!DockBehavior::ReserveBelowFullscreen.draws_above_with_fullscreen(true, false));
+        assert!(!DockBehavior::ReserveBelowFullscreen.draws_above_with_fullscreen(true, true));
+
+        assert_eq!(
+            DockBehavior::parse("reserve-below-focused-fullscreen"),
+            Some(DockBehavior::ReserveBelowFocusedFullscreen)
+        );
+        assert_eq!(
+            DockBehavior::parse("below-active-fullscreen"),
+            Some(DockBehavior::ReserveBelowFocusedFullscreen)
+        );
+        assert!(DockBehavior::ReserveBelowFocusedFullscreen.reserves());
+        assert!(
+            DockBehavior::ReserveBelowFocusedFullscreen.draws_above_with_fullscreen(false, false)
+        );
+        assert!(
+            DockBehavior::ReserveBelowFocusedFullscreen.draws_above_with_fullscreen(true, false)
+        );
+        assert!(
+            !DockBehavior::ReserveBelowFocusedFullscreen.draws_above_with_fullscreen(true, true)
+        );
+
         assert_eq!(DockBehavior::parse("below"), Some(DockBehavior::Below));
         assert_eq!(DockBehavior::parse("under"), Some(DockBehavior::Below));
         assert!(!DockBehavior::Below.reserves());
         assert!(!DockBehavior::Below.draws_above());
+        assert!(!DockBehavior::Below.draws_above_with_fullscreen(false, false));
+
         assert_eq!(DockBehavior::parse("above"), Some(DockBehavior::Above));
         assert_eq!(DockBehavior::parse("ABOVE"), Some(DockBehavior::Above));
         assert!(!DockBehavior::Above.reserves());
         assert!(DockBehavior::Above.draws_above());
+        assert!(DockBehavior::Above.draws_above_with_fullscreen(true, true));
+
         assert_eq!(DockBehavior::parse("1"), None);
         assert_eq!(DockBehavior::parse("2"), None);
         assert_eq!(DockBehavior::parse("3"), None);
         assert_eq!(DockBehavior::parse("sideways"), None);
+    }
+
+    #[test]
+    fn multi_edge_insets_and_edge_relocation() {
+        let base = rect(0, 0, 1280, 720);
+        let insets = OutputDockInsets {
+            top: 40,
+            bottom: 0,
+            left: 80,
+            right: 72,
+            resist_top: 8,
+            resist_bottom: 0,
+            resist_left: 16,
+            resist_right: 8,
+        };
+        let usable = reserve_dock_insets(base, insets);
+        assert_eq!(usable, rect(80, 40, 1128, 680));
+        assert_eq!(insets.active_edges(), vec![DockEdge::Top, DockEdge::Left, DockEdge::Right]);
+
+        let moved = relocate_outer_for_usable_change_edges(
+            rect(10, 10, 200, 100),
+            base,
+            usable,
+            &insets.active_edges(),
+        )
+        .expect("window overlapping top+left should be pushed clear");
+        assert_eq!(moved.loc, Point::new(80, 40));
+    }
+
+    #[test]
+    fn nearest_free_dock_position_skips_occupied_slots() {
+        let base = rect(0, 0, 1200, 800);
+        let left_center = DockPosition {
+            edge: DockEdge::Left,
+            anchor: DockAnchor::Center,
+        };
+        let cursor_near_left_center = Point::new(5.0, 410.0);
+        assert_eq!(
+            nearest_free_dock_position(cursor_near_left_center, base, |_| false),
+            Some(left_center)
+        );
+        // Occupy left-center; cursor slightly below midpoint should pick left-three-quarters.
+        let picked =
+            nearest_free_dock_position(cursor_near_left_center, base, |p| p == left_center)
+                .expect("should pick nearest free position");
+        assert_ne!(picked, left_center);
+        assert_eq!(picked.edge, DockEdge::Left);
+        assert_eq!(picked.anchor, DockAnchor::ThreeQuarters);
+
+        // All 20 positions occupied returns None.
+        assert_eq!(nearest_free_dock_position(cursor_near_left_center, base, |_| true), None);
     }
 }

@@ -47,9 +47,9 @@ use crate::config::session::{apply_environment, spawn_async};
 use crate::config::{ensure_user_config_initialized, find_config_file};
 use crate::cycle::{CycleEntry, CycleState, SwitcherRestore, classic_icon_px};
 use crate::dockapps::{
-    DockDragState, DockEdge, DockappManager, PendingDockPress, dock_rect_for, dock_snap_edge,
-    follow_stacked_outer, nearest_dock_position, relocate_outer_for_usable_change,
-    reserve_dock_usable_area,
+    DockDragState, DockappManager, PendingDockPress, dock_anchor_point, dock_rect_for,
+    dock_snap_edge, follow_stacked_outer, nearest_free_dock_position,
+    relocate_outer_for_usable_change_edges, reserve_dock_insets,
 };
 use crate::icons::AppIconCache;
 use crate::input::cursor::CursorManager;
@@ -256,6 +256,8 @@ pub struct GefachState {
     pub valid_activation: VecDeque<String>,
     /// In-progress activation tokens, keyed by the token object's protocol id.
     pub activation_pending: HashMap<ObjectId, Option<u32>>,
+    /// Source surfaces passed to `xdg_activation_token_v1.set_surface`.
+    pub activation_pending_surfaces: HashMap<ObjectId, WlSurface>,
 
     // Session lock
     pub session_locked: bool,
@@ -403,6 +405,7 @@ impl GefachState {
             user_serials: VecDeque::new(),
             valid_activation: VecDeque::new(),
             activation_pending: HashMap::new(),
+            activation_pending_surfaces: HashMap::new(),
             session_locked: false,
             lock_surfaces: HashMap::new(),
             pending_vt_switch: None,
@@ -889,11 +892,8 @@ impl GefachState {
         let mut changed_outputs: Vec<(usize, Rectangle<i32, Logical>, Rectangle<i32, Logical>)> =
             Vec::new();
         for (oi, out) in self.outputs.iter_mut().enumerate() {
-            let mut usable = base_areas[oi].3;
-            if let Some((edge, tile_size, resistance)) = self.dockapps.reserved_edge_for_output(oi)
-            {
-                usable = reserve_dock_usable_area(usable, edge, tile_size, resistance);
-            }
+            let insets = self.dockapps.reserved_insets_for_output(oi);
+            let usable = reserve_dock_insets(base_areas[oi].3, insets);
             if out.usable_area != usable {
                 changed_outputs.push((oi, usable, out_geos[oi]));
             }
@@ -1536,6 +1536,92 @@ impl GefachState {
         };
         self.prune_user_serials();
         self.user_serials.iter().any(|(stored, _)| *stored == serial)
+    }
+
+    pub fn has_fresh_user_serial(&mut self) -> bool {
+        self.prune_user_serials();
+        !self.user_serials.is_empty()
+    }
+
+    pub fn root_surface(&self, surface: &WlSurface) -> WlSurface {
+        let mut cur = surface.clone();
+        for _ in 0..32 {
+            let parent = SurfaceData::of(&cur).and_then(|sd| {
+                sd.inner.lock().unwrap().subsurface_parent.as_ref().and_then(|w| w.upgrade().ok())
+            });
+            match parent {
+                Some(p) => cur = p,
+                None => break,
+            }
+        }
+        cur
+    }
+
+    pub fn surface_is_currently_focused(&self, surface: &WlSurface) -> bool {
+        let root = self.root_surface(surface);
+        let focused_view = self
+            .active_view_id
+            .and_then(|id| self.view_index_by_id(id))
+            .is_some_and(|i| self.views[i].toplevel.same_surface(&root));
+        focused_view || self.focused_layer_surface.as_ref() == Some(&root)
+    }
+
+    pub fn activation_token_allowed(
+        &mut self,
+        serial: Option<u32>,
+        surface: Option<&WlSurface>,
+    ) -> bool {
+        if self.user_serial_is_fresh(serial) {
+            return true;
+        }
+        surface.is_some_and(|s| self.surface_is_currently_focused(s))
+            && self.has_fresh_user_serial()
+    }
+
+    pub fn output_has_fullscreen_view(&self, out_idx: usize) -> bool {
+        let Some(out) = self.outputs.get(out_idx) else {
+            return false;
+        };
+        let out_geo = out.logical_geometry();
+        let ws = self.workspaces.current;
+        self.views
+            .iter()
+            .any(|v| view_is_fullscreen_on_output(v, ws, out_geo, &self.theme, &self.rc))
+    }
+
+    pub fn output_has_focused_fullscreen_view(&self, out_idx: usize) -> bool {
+        if self.focused_layer_surface.is_some() {
+            return false;
+        }
+        let Some(out) = self.outputs.get(out_idx) else {
+            return false;
+        };
+        let Some(active_id) = self.active_view_id else {
+            return false;
+        };
+        let Some(view) = self.views.iter().find(|v| v.id == active_id) else {
+            return false;
+        };
+        view_is_fullscreen_on_output(
+            view,
+            self.workspaces.current,
+            out.logical_geometry(),
+            &self.theme,
+            &self.rc,
+        )
+    }
+
+    pub fn dock_draws_above(&self, dock_idx: usize) -> bool {
+        if self.dock_drag.is_some_and(|d| d.dock_idx == dock_idx) {
+            return true;
+        }
+        let Some(panel) = self.dockapps.panels.get(dock_idx) else {
+            return false;
+        };
+        panel.config.behavior.draws_above_with_fullscreen(
+            self.output_has_fullscreen_view(panel.output_index),
+            self.output_has_focused_fullscreen_view(panel.output_index),
+        )
     }
 
     pub fn exclusive_layer_surface(&self) -> Option<WlSurface> {
@@ -2300,16 +2386,11 @@ impl GefachState {
                     let proposed_outer = metrics.outer_rect(Rectangle::new(proposed_client, size));
                     let mut edge_strength = EdgeResistance::uniform(self.rc.screen_edge_strength);
                     if let Some(oi) = self.output_index_at_point(cursor) {
-                        if let Some((edge, _, dock_res)) =
-                            self.dockapps.reserved_edge_for_output(oi)
-                        {
-                            match edge {
-                                DockEdge::Left => edge_strength.left += dock_res,
-                                DockEdge::Right => edge_strength.right += dock_res,
-                                DockEdge::Top => edge_strength.top += dock_res,
-                                DockEdge::Bottom => edge_strength.bottom += dock_res,
-                            }
-                        }
+                        let insets = self.dockapps.reserved_insets_for_output(oi);
+                        edge_strength.left += insets.resist_left;
+                        edge_strength.right += insets.resist_right;
+                        edge_strength.top += insets.resist_top;
+                        edge_strength.bottom += insets.resist_bottom;
                     }
                     let resisted_outer = apply_screen_edge_resistance_per_edge(
                         proposed_outer,
@@ -2589,20 +2670,36 @@ impl GefachState {
         }
     }
 
-    pub fn start_dock_drag(&mut self, cursor: Point<f64, Logical>) {
-        if !self.dockapps.is_visible() {
+    pub fn start_dock_drag_panel(&mut self, dock_idx: usize, cursor: Point<f64, Logical>) {
+        let Some(panel) = self.dockapps.panels.get(dock_idx) else {
+            return;
+        };
+        if !panel.is_visible() {
             return;
         }
         self.dock_drag = Some(DockDragState {
+            dock_idx,
             start_cursor: cursor,
-            start_dock_loc: self.dockapps.dock_rect.loc,
-            candidate_output: self.dockapps.output_index,
-            candidate_pos: self.dockapps.position,
-            target_rect: self.dockapps.dock_rect,
+            start_dock_loc: panel.dock_rect.loc,
+            candidate_output: panel.output_index,
+            candidate_pos: panel.position,
+            target_rect: panel.dock_rect,
+            has_candidate: true,
         });
         self.cursor_from_client = false;
         self.cursor_icon = CursorIcon::Grabbing;
         self.mark_all_outputs_dirty();
+    }
+
+    pub fn start_dock_drag(&mut self, cursor: Point<f64, Logical>) {
+        let dock_idx = self
+            .dockapps
+            .hit_test_panel(cursor)
+            .map(|(d, _, _)| d)
+            .or_else(|| self.dockapps.panels.iter().position(|p| p.is_visible()));
+        if let Some(idx) = dock_idx {
+            self.start_dock_drag_panel(idx, cursor);
+        }
     }
 
     fn output_base_usable(&self, output_index: usize) -> Rectangle<i32, Logical> {
@@ -2638,28 +2735,64 @@ impl GefachState {
         let Some(mut drag) = self.dock_drag.take() else {
             return;
         };
+        let Some(panel) = self.dockapps.panels.get(drag.dock_idx) else {
+            self.snap_preview = None;
+            return;
+        };
+        let tile_count = panel.len();
+        let tile_size = panel.config.size;
+        let gap = panel.config.gap;
+
         let target_oi = self
             .output_index_at_point(cursor)
             .or_else(|| self.primary_output_index())
             .unwrap_or(drag.candidate_output);
         let base_area = self.output_base_usable(target_oi);
-        let candidate_pos = nearest_dock_position(cursor, base_area);
-        let target_rect = dock_rect_for(
-            base_area,
-            candidate_pos,
-            self.dockapps.len(),
-            self.dockapps.config.size,
-            self.dockapps.config.gap,
-        );
-        drag.candidate_output = target_oi;
-        drag.candidate_pos = candidate_pos;
-        drag.target_rect = target_rect;
+        let mut best: Option<(usize, crate::dockapps::DockPosition, Rectangle<i32, Logical>)> =
+            nearest_free_dock_position(cursor, base_area, |pos| {
+                self.dockapps.is_position_occupied_by_other(target_oi, pos, drag.dock_idx)
+            })
+            .map(|pos| (target_oi, pos, base_area));
 
-        let edge = dock_snap_edge(candidate_pos);
-        self.snap_preview = match self.snap_preview {
-            Some(prev) if prev.edge == edge && prev.target == target_rect => Some(prev),
-            _ => Some(SnapPreview::start(edge, target_rect, Instant::now(), &self.rc)),
-        };
+        if best.is_none() {
+            let mut best_dist2 = f64::INFINITY;
+            for (oi, out) in self.outputs.iter().enumerate() {
+                if !out.enabled || oi == target_oi {
+                    continue;
+                }
+                let area = self.output_base_usable(oi);
+                let Some(pos) = nearest_free_dock_position(cursor, area, |p| {
+                    self.dockapps.is_position_occupied_by_other(oi, p, drag.dock_idx)
+                }) else {
+                    continue;
+                };
+                let anchor = dock_anchor_point(pos, area);
+                let dx = cursor.x - anchor.x;
+                let dy = cursor.y - anchor.y;
+                let d2 = dx * dx + dy * dy;
+                if d2 < best_dist2 {
+                    best_dist2 = d2;
+                    best = Some((oi, pos, area));
+                }
+            }
+        }
+
+        if let Some((best_oi, best_pos, best_area)) = best {
+            let target_rect = dock_rect_for(best_area, best_pos, tile_count, tile_size, gap);
+            drag.candidate_output = best_oi;
+            drag.candidate_pos = best_pos;
+            drag.target_rect = target_rect;
+            drag.has_candidate = true;
+
+            let edge = dock_snap_edge(best_pos);
+            self.snap_preview = match self.snap_preview {
+                Some(prev) if prev.edge == edge && prev.target == target_rect => Some(prev),
+                _ => Some(SnapPreview::start(edge, target_rect, Instant::now(), &self.rc)),
+            };
+        } else {
+            drag.has_candidate = false;
+            self.snap_preview = None;
+        }
         self.dock_drag = Some(drag);
         self.cursor_from_client = false;
         self.cursor_icon = CursorIcon::Grabbing;
@@ -2672,7 +2805,19 @@ impl GefachState {
         };
         self.snap_preview = None;
         self.assign_compositor_cursor(CursorIcon::Default);
-        self.dockapps.set_runtime_placement(drag.candidate_output, drag.candidate_pos);
+        if drag.has_candidate
+            && !self.dockapps.is_position_occupied_by_other(
+                drag.candidate_output,
+                drag.candidate_pos,
+                drag.dock_idx,
+            )
+        {
+            self.dockapps.set_panel_placement(
+                drag.dock_idx,
+                drag.candidate_output,
+                drag.candidate_pos,
+            );
+        }
         self.refresh_outputs_and_notify();
         self.mark_desktop_dirty();
     }
@@ -2687,9 +2832,6 @@ impl GefachState {
         old_usables: &[Rectangle<i32, Logical>],
         donors: &[(Rectangle<i32, Logical>, Rectangle<i32, Logical>)],
     ) {
-        let dock_oi = self.dockapps.output_index;
-        let dock_edge = (self.dockapps.is_visible() && self.dockapps.config.behavior.reserves())
-            .then_some(self.dockapps.position.edge);
         let mut moved: Vec<(Rectangle<i32, Logical>, Rectangle<i32, Logical>)> = donors.to_vec();
         let mut updated = vec![false; self.views.len()];
         for idx in 0..self.views.len() {
@@ -2714,13 +2856,9 @@ impl GefachState {
                 continue;
             };
             let old_usable = old_usables.get(oi).copied().unwrap_or(new_usable);
-            let edge = if oi == dock_oi {
-                dock_edge
-            } else {
-                None
-            };
+            let edges = self.dockapps.reserved_insets_for_output(oi).active_edges();
             let Some(new_outer) =
-                relocate_outer_for_usable_change(outer, old_usable, new_usable, edge)
+                relocate_outer_for_usable_change_edges(outer, old_usable, new_usable, &edges)
             else {
                 continue;
             };
@@ -4407,4 +4545,18 @@ fn collect_burn_surface_parts(
             depth + 1,
         );
     }
+}
+
+fn view_is_fullscreen_on_output(
+    view: &View,
+    current_ws: usize,
+    out_geo: Rectangle<i32, Logical>,
+    theme: &Theme,
+    rc: &RcXml,
+) -> bool {
+    if !view.fullscreen || view.shaded || !view.is_visible_on_workspace(current_ws) {
+        return false;
+    }
+    let rect = view.constrained_outer.unwrap_or_else(|| view.outer_geometry(theme, rc));
+    rect.size.w > 0 && rect.size.h > 0 && rect.intersection(out_geo).is_some()
 }

@@ -279,8 +279,8 @@ fn all_six_dockapp_modules_load_render_run_mpsc_drag_and_shift_windows() {
     assert_eq!(state.snap_preview.map(|p| p.target), Some(expected_snap));
     state.finish_dock_drag();
     assert!(state.snap_preview.is_none());
-    assert_eq!(state.dockapps.position.edge, DockEdge::Left);
-    assert_eq!(state.dockapps.position.anchor, DockAnchor::Quarter);
+    assert_eq!(state.dockapps.panels[0].position.edge, DockEdge::Left);
+    assert_eq!(state.dockapps.panels[0].position.anchor, DockAnchor::Quarter);
 
     // Floating window must have been shifted rightward past dock (64) + resistance (16) = 80 px.
     let v = state.views.iter().find(|v| v.id == vid).unwrap();
@@ -388,4 +388,214 @@ fn ssd_renders_sidecolor_and_texture_borders_and_window_drag_uses_additive_dock_
     let proposed_40 = Rectangle::new(Point::new(940, 100), Size::new(300, 200));
     let res_comb_40 = apply_screen_edge_resistance_per_edge(proposed_40, usable, combined);
     assert_eq!(res_comb_40.x, 940);
+}
+
+#[test]
+fn rcxml_parses_multi_dock_panels_and_fullscreen_behaviors() {
+    let xml = r#"
+    <gefach_config>
+      <dockapps enabled="yes" size="64" resistance="8" gap="2">
+        <dock position="right-center" behavior="reserve-below-fullscreen">
+          <dockapp name="gfclock" />
+        </dock>
+        <dock position="left-center" size="48" behavior="reserve-below-focused-fullscreen">
+          <dockapp name="gfinfo" mode="sandwich" />
+        </dock>
+      </dockapps>
+    </gefach_config>
+    "#;
+    let mut rc = RcXml::default();
+    rc.merge_xml(xml).unwrap();
+    let docks = rc.dockapps.resolved_docks();
+    assert_eq!(docks.len(), 2);
+    assert_eq!(docks[0].size, 64);
+    assert_eq!(docks[0].resistance, 8);
+    assert_eq!(docks[0].gap, 2);
+    assert_eq!(
+        docks[0].position,
+        DockPosition {
+            edge: DockEdge::Right,
+            anchor: DockAnchor::Center,
+        }
+    );
+    assert_eq!(docks[0].behavior, DockBehavior::ReserveBelowFullscreen);
+    assert_eq!(docks[1].size, 48);
+    assert_eq!(docks[1].resistance, 8);
+    assert_eq!(
+        docks[1].position,
+        DockPosition {
+            edge: DockEdge::Left,
+            anchor: DockAnchor::Center,
+        }
+    );
+    assert_eq!(docks[1].behavior, DockBehavior::ReserveBelowFocusedFullscreen);
+    assert_eq!(docks[1].items[0].name, "gfinfo");
+}
+
+#[test]
+fn fullscreen_reserve_behaviors_overlap_rejection_nearest_snap_and_gfinfo_sandwich() {
+    let dock_dir = find_dockapp_dir();
+    let all_present = ["gfclock", "gfinfo", "gfeyes"]
+        .iter()
+        .all(|n| dock_dir.join(format!("libgefach_dockapp_{n}.so")).is_file());
+    if !all_present {
+        eprintln!(
+            "Skipping dynamic dlopen test because dockapp .so files are not built yet in {}",
+            dock_dir.display()
+        );
+        return;
+    }
+    unsafe {
+        std::env::set_var("GEFACH_DOCKAPP_DIR", &dock_dir);
+    }
+
+    // 1. Two docks at the same position: 1st is visible, 2nd is hidden due to overlap.
+    let overlap_xml = r#"
+    <gefach_config>
+      <dockapps enabled="yes" size="64">
+        <dock position="right-center" behavior="reserve-below-fullscreen">
+          <dockapp name="gfclock" />
+        </dock>
+        <dock position="right-center">
+          <dockapp name="gfeyes" />
+        </dock>
+      </dockapps>
+    </gefach_config>
+    "#;
+    let (_display, mut state, _tmp) = make_state_with_config(overlap_xml);
+    assert_eq!(state.dockapps.panels.len(), 2);
+    assert!(state.dockapps.panels[0].is_visible());
+    assert!(!state.dockapps.panels[1].is_visible());
+    assert!(state.dockapps.panels[1].config_conflict);
+    let items = collect_output_render_items(&mut state, "HEADLESS-1", false);
+    let pixel_items = items
+        .iter()
+        .filter(|i| matches!(i, gefach::render::RenderItem::Pixel { size, .. } if *size == Size::new(64, 64)))
+        .count();
+    assert_eq!(pixel_items, 1, "only non-overlapping first dock should render");
+
+    // 2. Two docks at different positions + fullscreen visibility behaviors + second monitor.
+    let multi_xml = r#"
+    <gefach_config>
+      <dockapps enabled="yes" size="64" resistance="8">
+        <dock position="right-center" behavior="reserve-below-fullscreen">
+          <dockapp name="gfclock" />
+        </dock>
+        <dock position="left-center" behavior="reserve-below-focused-fullscreen">
+          <dockapp name="gfinfo" metric="cpu-load,ram-load,gpu-temp" />
+        </dock>
+      </dockapps>
+    </gefach_config>
+    "#;
+    let (display, mut state, _tmp) = make_state_with_config(multi_xml);
+    let mode = OutputModeInfo {
+        width: 1280,
+        height: 720,
+        refresh_mhz: 60_000,
+        preferred: true,
+    };
+    let out2 = OutputState::new(
+        &display.handle(),
+        "HEADLESS-2".to_string(),
+        "Second Output".to_string(),
+        (320, 180),
+        Subpixel::Unknown,
+        vec![mode],
+        mode,
+        Point::new(1280, 0),
+        Transform::Normal,
+        1.0,
+        false,
+    );
+    state.outputs.push(out2);
+    state.refresh_outputs_and_notify();
+
+    assert!(state.dockapps.panels[0].is_visible());
+    assert!(state.dockapps.panels[1].is_visible());
+    // Both reserve 64 + 8 = 72 px on HEADLESS-1.
+    assert_eq!(
+        state.outputs[0].usable_area,
+        Rectangle::new(Point::new(72, 0), Size::new(1136, 720))
+    );
+    assert!(state.dock_draws_above(0));
+    assert!(state.dock_draws_above(1));
+
+    // Add a fullscreen window on HEADLESS-1 and a normal window on HEADLESS-2.
+    let fs_id = add_window(&mut state, 0, 0, 1280, 720);
+    state.set_view_fullscreen(fs_id, true);
+    let other_id = add_window(&mut state, 1400, 100, 400, 300);
+
+    // Fullscreen focused on HEADLESS-1: both reserve docks drop below windows.
+    state.focus_view(Some(fs_id));
+    assert!(!state.dock_draws_above(0));
+    assert!(!state.dock_draws_above(1));
+    assert_eq!(
+        state.outputs[0].usable_area,
+        Rectangle::new(Point::new(72, 0), Size::new(1136, 720))
+    );
+
+    // Pointer click over dock 1 while focused fullscreen is covering it hits the window, not dock.
+    let dock1_center = Point::new(
+        state.dockapps.panels[1].dock_rect.loc.x as f64 + 16.0,
+        state.dockapps.panels[1].dock_rect.loc.y as f64 + 16.0,
+    );
+    assert!(state.view_under(dock1_center).is_some());
+
+    // Move focus to HEADLESS-2: dock 0 stays below fullscreen, dock 1 returns above!
+    state.focus_view(Some(other_id));
+    assert!(!state.dock_draws_above(0));
+    assert!(state.dock_draws_above(1));
+
+    // Confirm render list includes dock 1 (above) even when dock 0 is below.
+    let items = collect_output_render_items(&mut state, "HEADLESS-1", false);
+    let dock_pixels = items
+        .iter()
+        .filter(|i| matches!(i, gefach::render::RenderItem::Pixel { size, .. } if *size == Size::new(64, 64)))
+        .count();
+    assert!(dock_pixels >= 1);
+
+    // 3. Dragging dock 0 onto dock 1's occupied left-center snaps to nearest free position instead.
+    let left_center = DockPosition {
+        edge: DockEdge::Left,
+        anchor: DockAnchor::Center,
+    };
+    state.start_dock_drag_panel(0, Point::new(1248.0, 360.0));
+    state.update_dock_drag(Point::new(8.0, 360.0));
+    let drag = state.dock_drag.expect("drag active");
+    assert!(drag.has_candidate);
+    assert_ne!(drag.candidate_pos, left_center);
+    let expected_snap = dock_rect_for(
+        Rectangle::new(Point::new(0, 0), Size::new(1280, 720)),
+        drag.candidate_pos,
+        1,
+        64,
+        0,
+    );
+    assert_eq!(state.snap_preview.map(|p| p.target), Some(expected_snap));
+    state.finish_dock_drag();
+    assert_eq!(state.dockapps.panels[1].position, left_center);
+    assert_ne!(state.dockapps.panels[0].position, left_center);
+    assert!(state.dockapps.panels[0].is_visible());
+    assert!(state.dockapps.panels[1].is_visible());
+
+    // 4. gfinfo sandwich mode cycles metrics on RMB (next) and LMB (prev) via dlopen module.
+    assert!(state.dockapps.on_pointer_click_panel(
+        1,
+        0,
+        Point::new(20.0, 20.0),
+        dock1_center,
+        gefach_dockapp_abi::DOCKAPP_BUTTON_RIGHT,
+        &state.theme,
+    ));
+    assert!(state.dockapps.on_pointer_click_panel(
+        1,
+        0,
+        Point::new(20.0, 20.0),
+        dock1_center,
+        gefach_dockapp_abi::DOCKAPP_BUTTON_LEFT,
+        &state.theme,
+    ));
+
+    state.dockapps.clear();
+    assert!(state.dockapps.is_empty());
 }

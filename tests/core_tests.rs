@@ -7958,3 +7958,430 @@ fn burn_my_window_disabled_by_default_and_lifecycle() {
     assert!(state.burn_animations.is_empty());
     assert!(state.views[0].pending_close_burn.is_none());
 }
+
+#[test]
+fn clicking_link_transfers_focus_to_browser_via_xdg_activation() {
+    use std::os::unix::io::AsFd;
+    use std::os::unix::net::UnixStream;
+    use std::sync::Arc;
+
+    use gefach::input::{ButtonState, InputEvent, handle_input_event};
+    use gefach::output::{OutputModeInfo, OutputState};
+    use gefach::state::{GefachClientState, GefachState};
+    use wayland_client::protocol::{
+        wl_buffer, wl_compositor, wl_keyboard, wl_pointer, wl_registry, wl_seat, wl_shm,
+        wl_shm_pool, wl_surface,
+    };
+    use wayland_client::{Connection, Dispatch, QueueHandle, WEnum};
+    use wayland_protocols::xdg::activation::v1::client::{
+        xdg_activation_token_v1, xdg_activation_v1,
+    };
+    use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
+    use wayland_server::Display;
+
+    #[derive(Default)]
+    struct Client {
+        compositor: Option<wl_compositor::WlCompositor>,
+        shm: Option<wl_shm::WlShm>,
+        wm_base: Option<xdg_wm_base::XdgWmBase>,
+        seat: Option<wl_seat::WlSeat>,
+        pointer: Option<wl_pointer::WlPointer>,
+        keyboard: Option<wl_keyboard::WlKeyboard>,
+        activation: Option<xdg_activation_v1::XdgActivationV1>,
+        press_serial: Option<u32>,
+        token: Option<String>,
+        entered_keyboard: bool,
+    }
+
+    impl Dispatch<wl_registry::WlRegistry, ()> for Client {
+        fn event(
+            s: &mut Self,
+            reg: &wl_registry::WlRegistry,
+            ev: wl_registry::Event,
+            _: &(),
+            _: &Connection,
+            qh: &QueueHandle<Self>,
+        ) {
+            if let wl_registry::Event::Global {
+                name,
+                interface,
+                version,
+            } = ev
+            {
+                match interface.as_str() {
+                    "wl_compositor" => {
+                        s.compositor = Some(reg.bind(name, version.min(6), qh, ()));
+                    }
+                    "wl_shm" => s.shm = Some(reg.bind(name, version.min(1), qh, ())),
+                    "xdg_wm_base" => s.wm_base = Some(reg.bind(name, version.min(1), qh, ())),
+                    "wl_seat" => {
+                        let seat: wl_seat::WlSeat = reg.bind(name, version.min(5), qh, ());
+                        s.pointer = Some(seat.get_pointer(qh, ()));
+                        s.keyboard = Some(seat.get_keyboard(qh, ()));
+                        s.seat = Some(seat);
+                    }
+                    "xdg_activation_v1" => {
+                        s.activation = Some(reg.bind(name, version.min(1), qh, ()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    impl Dispatch<wl_compositor::WlCompositor, ()> for Client {
+        fn event(
+            _: &mut Self,
+            _: &wl_compositor::WlCompositor,
+            _: wl_compositor::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<wl_shm::WlShm, ()> for Client {
+        fn event(
+            _: &mut Self,
+            _: &wl_shm::WlShm,
+            _: wl_shm::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<wl_shm_pool::WlShmPool, ()> for Client {
+        fn event(
+            _: &mut Self,
+            _: &wl_shm_pool::WlShmPool,
+            _: wl_shm_pool::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<wl_buffer::WlBuffer, ()> for Client {
+        fn event(
+            _: &mut Self,
+            _: &wl_buffer::WlBuffer,
+            _: wl_buffer::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<wl_surface::WlSurface, ()> for Client {
+        fn event(
+            _: &mut Self,
+            _: &wl_surface::WlSurface,
+            _: wl_surface::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<wl_seat::WlSeat, ()> for Client {
+        fn event(
+            _: &mut Self,
+            _: &wl_seat::WlSeat,
+            _: wl_seat::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<wl_pointer::WlPointer, ()> for Client {
+        fn event(
+            s: &mut Self,
+            _: &wl_pointer::WlPointer,
+            ev: wl_pointer::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let wl_pointer::Event::Button {
+                serial,
+                state: WEnum::Value(wl_pointer::ButtonState::Pressed),
+                ..
+            } = ev
+            {
+                s.press_serial = Some(serial);
+            }
+        }
+    }
+    impl Dispatch<wl_keyboard::WlKeyboard, ()> for Client {
+        fn event(
+            s: &mut Self,
+            _: &wl_keyboard::WlKeyboard,
+            ev: wl_keyboard::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if matches!(ev, wl_keyboard::Event::Enter { .. }) {
+                s.entered_keyboard = true;
+            }
+        }
+    }
+    impl Dispatch<xdg_wm_base::XdgWmBase, ()> for Client {
+        fn event(
+            _: &mut Self,
+            wm: &xdg_wm_base::XdgWmBase,
+            ev: xdg_wm_base::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let xdg_wm_base::Event::Ping {
+                serial,
+            } = ev
+            {
+                wm.pong(serial);
+            }
+        }
+    }
+    impl Dispatch<xdg_surface::XdgSurface, ()> for Client {
+        fn event(
+            _: &mut Self,
+            xs: &xdg_surface::XdgSurface,
+            ev: xdg_surface::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let xdg_surface::Event::Configure {
+                serial,
+            } = ev
+            {
+                xs.ack_configure(serial);
+            }
+        }
+    }
+    impl Dispatch<xdg_toplevel::XdgToplevel, ()> for Client {
+        fn event(
+            _: &mut Self,
+            _: &xdg_toplevel::XdgToplevel,
+            _: xdg_toplevel::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<xdg_activation_v1::XdgActivationV1, ()> for Client {
+        fn event(
+            _: &mut Self,
+            _: &xdg_activation_v1::XdgActivationV1,
+            _: xdg_activation_v1::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+        }
+    }
+    impl Dispatch<xdg_activation_token_v1::XdgActivationTokenV1, ()> for Client {
+        fn event(
+            s: &mut Self,
+            _: &xdg_activation_token_v1::XdgActivationTokenV1,
+            ev: xdg_activation_token_v1::Event,
+            _: &(),
+            _: &Connection,
+            _: &QueueHandle<Self>,
+        ) {
+            if let xdg_activation_token_v1::Event::Done {
+                token,
+            } = ev
+            {
+                s.token = Some(token);
+            }
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let rc_path = tmp.path().join("rc.xml");
+    std::fs::write(&rc_path, "<gefach_config><desktops number=\"2\"/></gefach_config>").unwrap();
+    let mut display: Display<GefachState> = Display::new().unwrap();
+    let dh = display.handle();
+    let mut state = GefachState::new(
+        dh.clone(),
+        "act-test".into(),
+        Some(rc_path),
+        Some(tmp.path().to_path_buf()),
+        false,
+    );
+    let mode = OutputModeInfo {
+        width: 1280,
+        height: 720,
+        refresh_mhz: 60_000,
+        preferred: true,
+    };
+    state.outputs.push(OutputState::new(
+        &dh,
+        "HEADLESS-1".into(),
+        "Test".into(),
+        (320, 180),
+        gefach::types::Subpixel::Unknown,
+        vec![mode],
+        mode,
+        Point::new(0, 0),
+        Transform::Normal,
+        1.0,
+        true,
+    ));
+    state.refresh_outputs_and_notify();
+
+    let connect = |display: &mut Display<GefachState>| {
+        let (srv, cli) = UnixStream::pair().unwrap();
+        display.handle().insert_client(srv, Arc::new(GefachClientState::default())).unwrap();
+        let conn = Connection::from_socket(cli).unwrap();
+        let eq = conn.new_event_queue::<Client>();
+        let _reg = conn.display().get_registry(&eq.handle(), ());
+        (conn, eq, Client::default())
+    };
+    let pump_both = |display: &mut Display<GefachState>,
+                     state: &mut GefachState,
+                     ca: &Connection,
+                     ea: &mut wayland_client::EventQueue<Client>,
+                     sa: &mut Client,
+                     cb: &Connection,
+                     eb: &mut wayland_client::EventQueue<Client>,
+                     sb: &mut Client| {
+        for _ in 0..4 {
+            let _ = ca.flush();
+            let _ = cb.flush();
+            display.dispatch_clients(state).unwrap();
+            state.after_dispatch();
+            let _ = display.flush_clients();
+            let _ = ea.dispatch_pending(sa);
+            if let Some(g) = ca.prepare_read() {
+                let _ = g.read();
+            }
+            let _ = ea.dispatch_pending(sa);
+            let _ = eb.dispatch_pending(sb);
+            if let Some(g) = cb.prepare_read() {
+                let _ = g.read();
+            }
+            let _ = eb.dispatch_pending(sb);
+        }
+    };
+    let make_toplevel = |conn: &Connection,
+                         eq: &mut wayland_client::EventQueue<Client>,
+                         cli: &mut Client,
+                         display: &mut Display<GefachState>,
+                         state: &mut GefachState| {
+        let qh = eq.handle();
+        let surf = cli.compositor.as_ref().unwrap().create_surface(&qh, ());
+        let xs = cli.wm_base.as_ref().unwrap().get_xdg_surface(&surf, &qh, ());
+        let tl = xs.get_toplevel(&qh, ());
+        surf.commit();
+        let f = tempfile::tempfile().unwrap();
+        f.set_len(200 * 200 * 4).unwrap();
+        let pool = cli.shm.as_ref().unwrap().create_pool(f.as_fd(), 200 * 200 * 4, &qh, ());
+        let buf = pool.create_buffer(0, 200, 200, 200 * 4, wl_shm::Format::Xrgb8888, &qh, ());
+        let _ = (conn, display, state);
+        (surf, xs, tl, pool, buf)
+    };
+
+    let (ca, mut ea, mut sa) = connect(&mut display);
+    let (cb, mut eb, mut sb) = connect(&mut display);
+    pump_both(&mut display, &mut state, &ca, &mut ea, &mut sa, &cb, &mut eb, &mut sb);
+
+    let (surf_a, _xs_a, _tl_a, _pool_a, buf_a) =
+        make_toplevel(&ca, &mut ea, &mut sa, &mut display, &mut state);
+    surf_a.attach(Some(&buf_a), 0, 0);
+    surf_a.commit();
+    pump_both(&mut display, &mut state, &ca, &mut ea, &mut sa, &cb, &mut eb, &mut sb);
+    let app_a_id = state.views[0].id;
+    state.views[0].location = Point::new(100, 100);
+    state.views[0].placed = true;
+    state.views[0].workspace = 0;
+
+    let (surf_b, _xs_b, _tl_b, _pool_b, buf_b) =
+        make_toplevel(&cb, &mut eb, &mut sb, &mut display, &mut state);
+    surf_b.attach(Some(&buf_b), 0, 0);
+    surf_b.commit();
+    pump_both(&mut display, &mut state, &ca, &mut ea, &mut sa, &cb, &mut eb, &mut sb);
+    let browser_b_id = state.views[1].id;
+    state.views[1].workspace = 1;
+    state.views[1].minimized = false;
+    state.focus_view(Some(app_a_id));
+    pump_both(&mut display, &mut state, &ca, &mut ea, &mut sa, &cb, &mut eb, &mut sb);
+    sb.entered_keyboard = false;
+
+    // 1. Move cursor over app_a and click (real press + release).
+    handle_input_event(
+        &mut state,
+        InputEvent::PointerMotionAbsolute {
+            norm_x: 150.0 / 1280.0,
+            norm_y: 150.0 / 720.0,
+            time_msec: 10,
+        },
+    );
+    handle_input_event(
+        &mut state,
+        InputEvent::PointerButton {
+            button_code: 0x110,
+            state: ButtonState::Pressed,
+            time_msec: 11,
+        },
+    );
+    handle_input_event(
+        &mut state,
+        InputEvent::PointerButton {
+            button_code: 0x110,
+            state: ButtonState::Released,
+            time_msec: 12,
+        },
+    );
+    pump_both(&mut display, &mut state, &ca, &mut ea, &mut sa, &cb, &mut eb, &mut sb);
+    let click_serial = sa.press_serial.expect("app_a received wl_pointer.button press serial");
+    assert!(
+        state.user_serial_is_fresh(Some(click_serial)),
+        "client press serial MUST be recorded as a fresh user serial"
+    );
+
+    // 2. app_a mints an xdg_activation token using that press serial; browser_b activates with it.
+    let tok = sa.activation.as_ref().unwrap().get_activation_token(&ea.handle(), ());
+    tok.set_serial(click_serial, sa.seat.as_ref().unwrap());
+    tok.commit();
+    pump_both(&mut display, &mut state, &ca, &mut ea, &mut sa, &cb, &mut eb, &mut sb);
+    let token_str = sa.token.take().expect("activation token done");
+    sb.activation.as_ref().unwrap().activate(token_str, &surf_b);
+    pump_both(&mut display, &mut state, &ca, &mut ea, &mut sa, &cb, &mut eb, &mut sb);
+
+    assert_eq!(state.workspaces.current, 1, "activating browser switches workspace");
+    assert_eq!(state.active_view_id, Some(browser_b_id), "browser receives focus");
+    assert!(sb.entered_keyboard, "browser received wl_keyboard.enter");
+
+    // 3. Focused app passing set_surface WITHOUT set_serial works while user gesture is fresh.
+    state.workspaces.current = 0;
+    state.focus_view(Some(app_a_id));
+    pump_both(&mut display, &mut state, &ca, &mut ea, &mut sa, &cb, &mut eb, &mut sb);
+    let tok2 = sa.activation.as_ref().unwrap().get_activation_token(&ea.handle(), ());
+    tok2.set_surface(&surf_a);
+    tok2.commit();
+    pump_both(&mut display, &mut state, &ca, &mut ea, &mut sa, &cb, &mut eb, &mut sb);
+    let token2 = sa.token.take().expect("surface token done");
+    sb.activation.as_ref().unwrap().activate(token2, &surf_b);
+    pump_both(&mut display, &mut state, &ca, &mut ea, &mut sa, &cb, &mut eb, &mut sb);
+    assert_eq!(state.active_view_id, Some(browser_b_id));
+
+    // 4. Unfocused background notification without a valid serial is STILL rejected.
+    state.workspaces.current = 0;
+    state.focus_view(Some(app_a_id));
+    state.user_serials.clear();
+    pump_both(&mut display, &mut state, &ca, &mut ea, &mut sa, &cb, &mut eb, &mut sb);
+    let tok3 = sb.activation.as_ref().unwrap().get_activation_token(&eb.handle(), ());
+    tok3.set_surface(&surf_b);
+    tok3.commit();
+    pump_both(&mut display, &mut state, &ca, &mut ea, &mut sa, &cb, &mut eb, &mut sb);
+    let token3 = sb.token.take().expect("unfocused token done");
+    sb.activation.as_ref().unwrap().activate(token3, &surf_b);
+    pump_both(&mut display, &mut state, &ca, &mut ea, &mut sa, &cb, &mut eb, &mut sb);
+    assert_eq!(state.active_view_id, Some(app_a_id), "unfocused notification must not steal focus");
+    assert!(state.activation_pending_surfaces.is_empty());
+}

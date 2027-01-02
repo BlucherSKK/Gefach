@@ -26,8 +26,8 @@ use crate::config::keybind::{Keybind, KeybindTrigger, default_keybinds};
 use crate::config::mousebind::{MouseAction, MouseBind, MouseContext, default_mousebinds};
 use crate::config::window_rules::WindowRule;
 use crate::dockapps::{
-    DockBehavior, DockPosition, DockappEntryConfig, DockappsConfig, MAX_DOCKAPP_SIZE,
-    MIN_DOCKAPP_SIZE, normalize_dockapp_name,
+    DockBehavior, DockPanelConfig, DockPosition, DockappEntryConfig, DockappsConfig,
+    MAX_DOCKAPP_SIZE, MIN_DOCKAPP_SIZE, normalize_dockapp_name,
 };
 use crate::render::burn::{BurnMyWindowTheme, DEFAULT_BURN_DURATION_MS, MAX_BURN_DURATION_MS};
 use crate::view::snap::{
@@ -1707,141 +1707,225 @@ impl RcXml {
 
     fn parse_dockapps(&mut self, node: Node) {
         let mut saw_enabled = false;
-        let mut items = Vec::new();
+        let mut defaults = DockPanelConfig {
+            enabled: self.dockapps.enabled,
+            size: self.dockapps.size,
+            position: self.dockapps.position,
+            output: self.dockapps.output.clone(),
+            resistance: self.dockapps.resistance,
+            gap: self.dockapps.gap,
+            behavior: self.dockapps.behavior,
+            items: Vec::new(),
+        };
         for attr in node.attributes() {
-            let val = attr.value().trim();
-            match attr.name().to_ascii_lowercase().as_str() {
-                "enabled" | "enable" => {
-                    self.dockapps.enabled = parse_bool(val, false);
-                    saw_enabled = true;
-                }
-                "size" => {
-                    if let Ok(sz) = val.parse::<i32>() {
-                        self.dockapps.size = sz.clamp(MIN_DOCKAPP_SIZE, MAX_DOCKAPP_SIZE);
-                    }
-                }
-                "position" | "pos" | "anchor" => {
-                    if let Some(pos) = DockPosition::parse(val) {
-                        self.dockapps.position = pos;
-                    } else {
-                        warn!("Unknown dockapps position: {}", val);
-                    }
-                }
-                "output" | "monitor" => {
-                    self.dockapps.output = (!val.is_empty()).then(|| val.to_string());
-                }
-                "resistance" => {
-                    if let Ok(r) = val.parse::<i32>() {
-                        self.dockapps.resistance = r.max(0);
-                    }
-                }
-                "gap" | "spacing" => {
-                    if let Ok(g) = val.parse::<i32>() {
-                        self.dockapps.gap = g.max(0);
-                    }
-                }
-                "behavior" | "behaviour" | "mode" | "layer" => match DockBehavior::parse(val) {
-                    Some(behavior) => self.dockapps.behavior = behavior,
-                    None => warn!("Unknown dockapps behavior: {}", val),
-                },
-                _ => {}
-            }
+            apply_dock_setting(
+                &mut defaults,
+                &attr.name().to_ascii_lowercase(),
+                attr.value().trim(),
+                &mut saw_enabled,
+            );
         }
+        // Pass 1: apply outer scalar children so <dock> panels inherit them regardless of order.
         for c in node.children().filter(|n| n.is_element()) {
             let tag = c.tag_name().name().to_ascii_lowercase();
             let raw_text = c.text().unwrap_or("").trim();
             let val_attr = c.attribute("value").map(str::trim).filter(|s| !s.is_empty());
             let text = val_attr.unwrap_or(raw_text);
+            apply_dock_setting(&mut defaults, &tag, text, &mut saw_enabled);
+        }
+        self.dockapps.enabled = defaults.enabled;
+        self.dockapps.size = defaults.size;
+        self.dockapps.position = defaults.position;
+        self.dockapps.output = defaults.output.clone();
+        self.dockapps.resistance = defaults.resistance;
+        self.dockapps.gap = defaults.gap;
+        self.dockapps.behavior = defaults.behavior;
+
+        // Pass 2: collect direct dockapp items and explicit <dock> panels in document order.
+        let mut direct_items = Vec::new();
+        let mut explicit_docks = Vec::new();
+        for c in node.children().filter(|n| n.is_element()) {
+            let tag = c.tag_name().name().to_ascii_lowercase();
             match tag.as_str() {
-                "enabled" | "enable" => {
-                    self.dockapps.enabled = parse_bool(text, false);
-                    saw_enabled = true;
-                }
-                "size" => {
-                    if let Ok(sz) = text.parse::<i32>() {
-                        self.dockapps.size = sz.clamp(MIN_DOCKAPP_SIZE, MAX_DOCKAPP_SIZE);
-                    }
-                }
-                "position" | "pos" | "anchor" => {
-                    if let Some(pos) = DockPosition::parse(text) {
-                        self.dockapps.position = pos;
-                    } else {
-                        warn!("Unknown dockapps position: {}", text);
-                    }
-                }
-                "output" | "monitor" => {
-                    self.dockapps.output = (!text.is_empty()).then(|| text.to_string());
-                }
-                "resistance" => {
-                    if let Ok(r) = text.parse::<i32>() {
-                        self.dockapps.resistance = r.max(0);
-                    }
-                }
-                "gap" | "spacing" => {
-                    if let Ok(g) = text.parse::<i32>() {
-                        self.dockapps.gap = g.max(0);
-                    }
-                }
-                "behavior" | "behaviour" | "mode" | "layer" => match DockBehavior::parse(text) {
-                    Some(behavior) => self.dockapps.behavior = behavior,
-                    None => warn!("Unknown dockapps behavior: {}", text),
-                },
-                "dockapp" | "app" | "item" => {
-                    let raw_name = c
-                        .attribute("name")
-                        .or_else(|| c.attribute("id"))
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or(raw_text);
-                    if raw_name.is_empty() {
-                        continue;
-                    }
-                    let mut params = Vec::new();
+                "dock" => {
+                    let mut panel = DockPanelConfig {
+                        enabled: true,
+                        size: defaults.size,
+                        position: defaults.position,
+                        output: defaults.output.clone(),
+                        resistance: defaults.resistance,
+                        gap: defaults.gap,
+                        behavior: defaults.behavior,
+                        items: Vec::new(),
+                    };
+                    let mut panel_saw_enabled = false;
                     for attr in c.attributes() {
-                        let an = attr.name().to_ascii_lowercase();
-                        if matches!(an.as_str(), "name" | "id") {
-                            continue;
-                        }
-                        params.push((an, attr.value().trim().to_string()));
+                        apply_dock_setting(
+                            &mut panel,
+                            &attr.name().to_ascii_lowercase(),
+                            attr.value().trim(),
+                            &mut panel_saw_enabled,
+                        );
                     }
-                    for pc in c.children().filter(|n| n.is_element()) {
-                        let ptag = pc.tag_name().name().to_ascii_lowercase();
-                        if ptag == "param" {
-                            if let Some(pk) =
-                                pc.attribute("name").map(str::trim).filter(|s| !s.is_empty())
-                            {
-                                let pv = pc
-                                    .attribute("value")
-                                    .map(str::trim)
-                                    .unwrap_or_else(|| pc.text().unwrap_or("").trim());
-                                params.push((pk.to_ascii_lowercase(), pv.to_string()));
+                    for dc in c.children().filter(|n| n.is_element()) {
+                        let dtag = dc.tag_name().name().to_ascii_lowercase();
+                        match dtag.as_str() {
+                            "dockapp" | "app" | "item" => {
+                                if let Some(entry) = parse_dockapp_entry(dc) {
+                                    panel.items.push(entry);
+                                }
                             }
-                        } else {
-                            let pv = pc
-                                .attribute("value")
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .unwrap_or_else(|| pc.text().unwrap_or("").trim());
-                            if !pv.is_empty() {
-                                params.push((ptag, pv.to_string()));
+                            _ => {
+                                let raw_text = dc.text().unwrap_or("").trim();
+                                let val_attr =
+                                    dc.attribute("value").map(str::trim).filter(|s| !s.is_empty());
+                                let text = val_attr.unwrap_or(raw_text);
+                                apply_dock_setting(&mut panel, &dtag, text, &mut panel_saw_enabled);
                             }
                         }
                     }
-                    items.push(DockappEntryConfig {
-                        name: normalize_dockapp_name(raw_name),
-                        params,
-                    });
+                    explicit_docks.push(panel);
+                }
+                "dockapp" | "app" | "item" => {
+                    if let Some(entry) = parse_dockapp_entry(c) {
+                        direct_items.push(entry);
+                    }
                 }
                 _ => {}
             }
         }
-        if !items.is_empty() {
-            self.dockapps.items = items;
+
+        if !explicit_docks.is_empty() {
+            let mut docks = Vec::with_capacity(explicit_docks.len() + 1);
+            if !direct_items.is_empty() {
+                docks.push(DockPanelConfig {
+                    enabled: true,
+                    size: self.dockapps.size,
+                    position: self.dockapps.position,
+                    output: self.dockapps.output.clone(),
+                    resistance: self.dockapps.resistance,
+                    gap: self.dockapps.gap,
+                    behavior: self.dockapps.behavior,
+                    items: direct_items.clone(),
+                });
+            }
+            docks.extend(explicit_docks);
+            self.dockapps.items = direct_items;
+            self.dockapps.docks = docks;
+            if !saw_enabled && self.dockapps.docks.iter().any(|d| d.enabled && !d.items.is_empty())
+            {
+                self.dockapps.enabled = true;
+            }
+        } else if !direct_items.is_empty() {
+            self.dockapps.items = direct_items.clone();
+            self.dockapps.docks = vec![DockPanelConfig {
+                enabled: true,
+                size: self.dockapps.size,
+                position: self.dockapps.position,
+                output: self.dockapps.output.clone(),
+                resistance: self.dockapps.resistance,
+                gap: self.dockapps.gap,
+                behavior: self.dockapps.behavior,
+                items: direct_items,
+            }];
             if !saw_enabled {
                 self.dockapps.enabled = true;
             }
+        } else if self.dockapps.docks.len() == 1 && !self.dockapps.items.is_empty() {
+            let panel = &mut self.dockapps.docks[0];
+            panel.size = self.dockapps.size;
+            panel.position = self.dockapps.position;
+            panel.output = self.dockapps.output.clone();
+            panel.resistance = self.dockapps.resistance;
+            panel.gap = self.dockapps.gap;
+            panel.behavior = self.dockapps.behavior;
         }
     }
+}
+
+fn apply_dock_setting(panel: &mut DockPanelConfig, key: &str, val: &str, saw_enabled: &mut bool) {
+    match key {
+        "enabled" | "enable" => {
+            panel.enabled = parse_bool(val, false);
+            *saw_enabled = true;
+        }
+        "size" => {
+            if let Ok(sz) = val.parse::<i32>() {
+                panel.size = sz.clamp(MIN_DOCKAPP_SIZE, MAX_DOCKAPP_SIZE);
+            }
+        }
+        "position" | "pos" | "anchor" => {
+            if let Some(pos) = DockPosition::parse(val) {
+                panel.position = pos;
+            } else {
+                warn!("Unknown dockapps position: {}", val);
+            }
+        }
+        "output" | "monitor" => {
+            panel.output = (!val.is_empty()).then(|| val.to_string());
+        }
+        "resistance" => {
+            if let Ok(r) = val.parse::<i32>() {
+                panel.resistance = r.max(0);
+            }
+        }
+        "gap" | "spacing" => {
+            if let Ok(g) = val.parse::<i32>() {
+                panel.gap = g.max(0);
+            }
+        }
+        "behavior" | "behaviour" | "mode" | "layer" => match DockBehavior::parse(val) {
+            Some(behavior) => panel.behavior = behavior,
+            None => warn!("Unknown dockapps behavior: {}", val),
+        },
+        _ => {}
+    }
+}
+
+fn parse_dockapp_entry(node: Node) -> Option<DockappEntryConfig> {
+    let raw_text = node.text().unwrap_or("").trim();
+    let raw_name = node
+        .attribute("name")
+        .or_else(|| node.attribute("id"))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(raw_text);
+    if raw_name.is_empty() {
+        return None;
+    }
+    let mut params = Vec::new();
+    for attr in node.attributes() {
+        let an = attr.name().to_ascii_lowercase();
+        if matches!(an.as_str(), "name" | "id") {
+            continue;
+        }
+        params.push((an, attr.value().trim().to_string()));
+    }
+    for pc in node.children().filter(|n| n.is_element()) {
+        let ptag = pc.tag_name().name().to_ascii_lowercase();
+        if ptag == "param" {
+            if let Some(pk) = pc.attribute("name").map(str::trim).filter(|s| !s.is_empty()) {
+                let pv = pc
+                    .attribute("value")
+                    .map(str::trim)
+                    .unwrap_or_else(|| pc.text().unwrap_or("").trim());
+                params.push((pk.to_ascii_lowercase(), pv.to_string()));
+            }
+        } else {
+            let pv = pc
+                .attribute("value")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| pc.text().unwrap_or("").trim());
+            if !pv.is_empty() {
+                params.push((ptag, pv.to_string()));
+            }
+        }
+    }
+    Some(DockappEntryConfig {
+        name: normalize_dockapp_name(raw_name),
+        params,
+    })
 }
 
 fn parse_duration_ms(raw: &str) -> Option<u64> {

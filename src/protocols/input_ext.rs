@@ -347,6 +347,9 @@ pub fn tablet_motion(state: &mut GefachState, serial: u64, x: f64, y: f64, press
 pub fn tablet_tip(state: &mut GefachState, serial: u64, down: bool) {
     let time = state.now_msec();
     let wl_serial = next_serial();
+    if down {
+        state.note_user_serial(wl_serial);
+    }
     for binding in &state.labwc.input.tablets {
         if let Some(tool) = binding.tools.get(&serial) {
             if tool.is_alive() {

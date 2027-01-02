@@ -435,29 +435,37 @@ fn emit_view_items(
     }
 }
 
-fn push_dockapps(
+fn push_dock_panels(
     items: &mut Vec<RenderItem>,
     state: &crate::state::GefachState,
     out_idx: usize,
     out_loc: Point<i32, Logical>,
     viewport: Rectangle<i32, Logical>,
+    above_windows: bool,
 ) {
-    if !state.dockapps.is_visible() {
-        return;
-    }
     let to_local = |pt: Point<i32, Logical>| Point::new(pt.x - out_loc.x, pt.y - out_loc.y);
-    let drag_offset = state.dock_drag.map(|d| {
-        let cur_x = state.cursor_pos.x.round() as i32;
-        let cur_y = state.cursor_pos.y.round() as i32;
-        (cur_x - d.start_cursor.x.round() as i32, cur_y - d.start_cursor.y.round() as i32)
-    });
-    for (buf, tile_rect) in state.dockapps.tile_buffers() {
-        let draw_loc = match drag_offset {
-            Some((dx, dy)) => Point::new(tile_rect.loc.x + dx, tile_rect.loc.y + dy),
-            None if state.dockapps.output_index == out_idx => tile_rect.loc,
-            None => continue,
-        };
-        push_pixel_culled(items, viewport, buf.clone(), to_local(draw_loc), tile_rect.size);
+    for (dock_idx, panel) in state.dockapps.panels.iter().enumerate() {
+        if !panel.is_visible() {
+            continue;
+        }
+        let drag = state.dock_drag.filter(|d| d.dock_idx == dock_idx);
+        let draws_above = drag.is_some() || state.dock_draws_above(dock_idx);
+        if draws_above != above_windows {
+            continue;
+        }
+        let drag_offset = drag.map(|d| {
+            let cur_x = state.cursor_pos.x.round() as i32;
+            let cur_y = state.cursor_pos.y.round() as i32;
+            (cur_x - d.start_cursor.x.round() as i32, cur_y - d.start_cursor.y.round() as i32)
+        });
+        for (buf, tile_rect) in panel.tile_buffers() {
+            let draw_loc = match drag_offset {
+                Some((dx, dy)) => Point::new(tile_rect.loc.x + dx, tile_rect.loc.y + dy),
+                None if panel.output_index == out_idx => tile_rect.loc,
+                None => continue,
+            };
+            push_pixel_culled(items, viewport, buf.clone(), to_local(draw_loc), tile_rect.size);
+        }
     }
 }
 
@@ -563,10 +571,9 @@ pub fn collect_output_render_items(
         );
     }
 
-    // Dockapps under windows. A drag still paints above so the dock stays visible.
-    let dock_above = state.rc.dockapps.behavior.draws_above() || state.dock_drag.is_some();
-    if occluding.is_none() && !dock_above {
-        push_dockapps(&mut items, state, out_idx, out_loc, viewport);
+    // Dockapps under windows (below, or fullscreen-suppressed modes). A drag still paints above.
+    if occluding.is_none() {
+        push_dock_panels(&mut items, state, out_idx, out_loc, viewport, false);
     }
 
     // 4. Views (back-to-front: Bottom -> Normal -> Top) using split borrows (zero config clones!)
@@ -720,10 +727,9 @@ pub fn collect_output_render_items(
     // 6. Top layer-shell surfaces (e.g. Waybar)
     push_layers(&mut items, Layer::Top);
 
-    // 6b. Dockapps above windows (reserve and above). Below paints earlier.
-    if occluding.is_none() && dock_above {
-        push_dockapps(&mut items, state, out_idx, out_loc, viewport);
-    }
+    // 6b. Dockapps above windows (reserve, above, or unfocused fullscreen when scoped to focus).
+    // Not gated by `occluding.is_none()` so focus-scoped docks remain above unfocused opaque fullscreen.
+    push_dock_panels(&mut items, state, out_idx, out_loc, viewport, true);
 
     // Override-redirect X windows (menus, tooltips) sit above panels.
     crate::xwayland::push_unmanaged(&mut items, state, out_loc);

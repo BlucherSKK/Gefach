@@ -1,20 +1,29 @@
-# Gefach 1.0.27
+# Gefach 1.0.28
 
-1.0.27 keeps one `gfeyes` theme in the tree, `furry-girl`, and draws the `gfscreensaver` gears as solid objects. `Cargo.toml` stays 0.1.0.
+1.0.28 adds fullscreen-aware reserving dock modes, multiple `<dock>` panels with overlap skipping and nearest-free drag snapping, sandwich mode in `gfinfo`, and link-click focus transfer to the browser. `Cargo.toml` stays 0.1.0.
 
-## Eyes
+## Dockapps
 
-- The repository ships `data/eyes/furry-girl/` only. `anime-uhh` and `blood` are gone.
-- `furry-girl` is unchanged: a white `<background color>`, `left.png` and `right.png` on `<curve>` paths, `mask-default.png` on top, and `blink-1.png` through `blink-3.png` (100 ms, 233 ms, 100 ms). `<eye size>` is still the drawn width in theme pixels.
-- A directory you already have, with `animation.gif`, an `<arc>` per eye, and `mask.svg`, still loads. The GIF sits under the pupils and the mask covers them.
-- The built-in eyes ignore `every` and this markup. They still blink on the same timer.
-- The running compositor does not pick this up. Replace `gefach-dockapp-gfeyes` and reconfigure, or start a new session.
+- Two new reserving `behavior` modes keep the `size + resistance` edge inset for normal windows while letting fullscreen windows cover the dock on that monitor:
+  - `reserve-below-fullscreen` (aliases: `below-fullscreen`, `under-fullscreen`, `fullscreen-below`, `reserve-under-fullscreen`) — always reserves space, and drops below windows whenever any visible fullscreen window is open on that dock's monitor.
+  - `reserve-below-focused-fullscreen` (aliases: `below-focused-fullscreen`, `under-focused-fullscreen`, `focused-fullscreen-below`, `reserve-under-focused-fullscreen`, `reserve-below-active-fullscreen`, `below-active-fullscreen`) — always reserves space, and drops below windows only while a visible fullscreen window on that dock's monitor has focus; when focus moves away, the dock stays above even an opaque unfocused fullscreen window.
+  - `reserve`, `below`, and `above` remain unchanged.
+- Multiple dock panels can now be configured using `<dock>` sub-tags inside `<dockapps>`. Each `<dock>` inherits outer defaults (`size`, `position`, `output`, `resistance`, `gap`, `behavior`) and may override any of them. Direct `<dockapp>` entries without `<dock>` continue to load as a single dock.
+- Two docks cannot occupy the same position on the same output: the second dock in config order is hidden and a warning is logged telling you to choose another position.
+- When dragging a dock onto a position already occupied by another dock, the snap overlay is not shown on the occupied slot; instead it snaps and draws the preview at the nearest free position (falling back to the nearest free slot on another enabled output if all 20 slots on the current one are taken).
 
-## Screensaver
+## gfinfo
 
-- `gfscreensaver` style `gears` draws three extruded gears. Each has a front, a back, a toothed rim, and a hole. The view is tilted, and the faces are lit, so the thickness shows. Tooth counts are 12, 8, and 8, and the gears stay meshed while they spin.
-- `donut` and `snow` are unchanged. Left-click still cycles styles. Right-click still pauses.
-- The running compositor does not pick this up. Replace `gefach-dockapp-gfscreensaver` and reconfigure, or start a new session.
+- `gfinfo` supports sandwich mode (`mode="sandwich"`, `sandwich="yes"`, `metric="all"`, a comma-separated list in `metric`/`metrics`, or repeated `<metric>` tags). All selected metrics are polled in one batch while only the active metric is displayed: right-click advances to the next metric, left-click returns to the previous metric, and scrolling cycles network interfaces while `net-load` is active.
+- Single-metric mode is unchanged. Right-clicking `gfinfo` no longer accidentally triggers a left-button dock drag on pointer movement.
+- The running compositor does not pick this up. Install the matching `gefach` binary and `gefach-dockapp-gfinfo` module, then reconfigure or start a new session.
+
+## Focus & activation
+
+- Clicking a link in one application now transfers focus to the browser. Client and popup pointer press serials (along with touch and tablet tip serials) are now recorded as fresh user serials for `xdg_activation_v1`.
+- `xdg_activation_token_v1.set_surface` from the currently focused surface is honored while a fresh user gesture is active; unprompted background notifications without a user gesture remain blocked.
+- Activating a view resolves the subsurface root, dismisses grabbed popups, and calls `activate_view` (switching workspace if needed, unminimizing, clearing show-desktop, raising, and focusing).
+- XWayland now advertises `_NET_SUPPORTED` on the root window and handles `_NET_ACTIVE_WINDOW` client messages.
 
 ## Install
 

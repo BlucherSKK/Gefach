@@ -226,22 +226,39 @@ pub struct DockappEntryConfig {
 /// How the dock shares the screen with windows.
 ///
 /// `Reserve` keeps today's edge inset (`size + resistance`) and asks windows to
-/// clear it. `Below` and `Above` do not reserve space: the dock is painted under
-/// or over windows and does not move them.
+/// clear it. `ReserveBelowFullscreen` and `ReserveBelowFocusedFullscreen` keep
+/// reserving edge space, but drop the dock below windows while a fullscreen
+/// window is open on its monitor (either always or only while focused).
+/// `Below` and `Above` do not reserve space: the dock is painted under or over
+/// windows and does not move them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DockBehavior {
     #[default]
     Reserve,
+    ReserveBelowFullscreen,
+    ReserveBelowFocusedFullscreen,
     Below,
     Above,
 }
 
 impl DockBehavior {
-    /// Words only. `reserve` keeps the edge, `below` paints under windows,
-    /// `above` paints over them. Numeric `1` / `2` / `3` are not accepted.
+    /// Words only. Numeric `1` / `2` / `3` are not accepted.
     pub fn parse(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
+        let norm = raw.trim().to_ascii_lowercase().replace('_', "-");
+        match norm.as_str() {
             "reserve" | "resist" | "resize" | "windows" | "default" => Some(Self::Reserve),
+            "reserve-below-fullscreen"
+            | "below-fullscreen"
+            | "under-fullscreen"
+            | "fullscreen-below"
+            | "reserve-under-fullscreen" => Some(Self::ReserveBelowFullscreen),
+            "reserve-below-focused-fullscreen"
+            | "below-focused-fullscreen"
+            | "under-focused-fullscreen"
+            | "focused-fullscreen-below"
+            | "reserve-under-focused-fullscreen"
+            | "reserve-below-active-fullscreen"
+            | "below-active-fullscreen" => Some(Self::ReserveBelowFocusedFullscreen),
             "below" | "under" | "bottom" => Some(Self::Below),
             "above" | "over" | "top" => Some(Self::Above),
             _ => None,
@@ -249,12 +266,55 @@ impl DockBehavior {
     }
 
     pub fn reserves(self) -> bool {
-        matches!(self, Self::Reserve)
+        matches!(
+            self,
+            Self::Reserve | Self::ReserveBelowFullscreen | Self::ReserveBelowFocusedFullscreen
+        )
     }
 
-    /// `Below` paints under windows. The other modes paint over them.
+    /// `Below` paints under windows. The other modes paint over them when no fullscreen overrides.
     pub fn draws_above(self) -> bool {
         !matches!(self, Self::Below)
+    }
+
+    pub fn draws_above_with_fullscreen(
+        self,
+        has_fullscreen: bool,
+        has_focused_fullscreen: bool,
+    ) -> bool {
+        match self {
+            Self::Below => false,
+            Self::Reserve | Self::Above => true,
+            Self::ReserveBelowFullscreen => !has_fullscreen,
+            Self::ReserveBelowFocusedFullscreen => !has_focused_fullscreen,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DockPanelConfig {
+    pub enabled: bool,
+    pub size: i32,
+    pub position: DockPosition,
+    pub output: Option<String>,
+    pub resistance: i32,
+    pub gap: i32,
+    pub behavior: DockBehavior,
+    pub items: Vec<DockappEntryConfig>,
+}
+
+impl Default for DockPanelConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            size: DEFAULT_DOCKAPP_SIZE,
+            position: DockPosition::default(),
+            output: None,
+            resistance: 0,
+            gap: 0,
+            behavior: DockBehavior::Reserve,
+            items: Vec::new(),
+        }
     }
 }
 
@@ -268,6 +328,7 @@ pub struct DockappsConfig {
     pub gap: i32,
     pub behavior: DockBehavior,
     pub items: Vec<DockappEntryConfig>,
+    pub docks: Vec<DockPanelConfig>,
 }
 
 impl Default for DockappsConfig {
@@ -281,6 +342,36 @@ impl Default for DockappsConfig {
             gap: 0,
             behavior: DockBehavior::Reserve,
             items: Vec::new(),
+            docks: Vec::new(),
         }
+    }
+}
+
+impl DockappsConfig {
+    pub fn resolved_docks(&self) -> Vec<DockPanelConfig> {
+        if !self.enabled {
+            return Vec::new();
+        }
+        if !self.docks.is_empty() {
+            return self
+                .docks
+                .iter()
+                .filter(|d| d.enabled && !d.items.is_empty())
+                .cloned()
+                .collect();
+        }
+        if !self.items.is_empty() {
+            return vec![DockPanelConfig {
+                enabled: true,
+                size: self.size,
+                position: self.position,
+                output: self.output.clone(),
+                resistance: self.resistance,
+                gap: self.gap,
+                behavior: self.behavior,
+                items: self.items.clone(),
+            }];
+        }
+        Vec::new()
     }
 }

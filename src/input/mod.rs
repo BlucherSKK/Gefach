@@ -510,10 +510,10 @@ fn handle_menu_nav(state: &mut GefachState, nav: MenuNav) {
     }
 }
 
-/// `behavior="below"` paints the dock under windows. Pointer events then belong
-/// to the window or popup covering that tile.
-fn dock_hidden_by_window(state: &GefachState, pos: Point<f64, Logical>) -> bool {
-    if state.rc.dockapps.behavior.draws_above() || state.dock_drag.is_some() {
+/// Dock is hidden under a window when its behavior currently draws below windows.
+/// Pointer events then belong to the window or popup covering that tile.
+fn dock_hidden_by_window(state: &GefachState, dock_idx: usize, pos: Point<f64, Logical>) -> bool {
+    if state.dock_draws_above(dock_idx) {
         return false;
     }
     state.view_under(pos).is_some() || state.popup_under(pos).is_some()
@@ -538,8 +538,8 @@ fn handle_pointer_motion(state: &mut GefachState, pos: Point<f64, Logical>, time
     state.mark_cursor_dirty_at(old);
     state.mark_cursor_dirty_at(pos);
 
-    if state.dockapps.on_pointer_move_global(pos, &state.theme) {
-        state.mark_rect_dirty(state.dockapps.dock_rect);
+    for rect in state.dockapps.on_pointer_move_global_rects(pos, &state.theme) {
+        state.mark_rect_dirty(rect);
     }
 
     if state.dock_drag.is_some() {
@@ -548,13 +548,15 @@ fn handle_pointer_motion(state: &mut GefachState, pos: Point<f64, Logical>, time
     }
 
     if let Some(press) = state.pending_dock_press {
-        let dx = pos.x - press.press_pos.x;
-        let dy = pos.y - press.press_pos.y;
-        if dx * dx + dy * dy >= 25.0 {
-            state.pending_dock_press = None;
-            state.start_dock_drag(press.press_pos);
-            state.update_dock_drag(pos);
-            return;
+        if press.button == gefach_dockapp_abi::DOCKAPP_BUTTON_LEFT {
+            let dx = pos.x - press.press_pos.x;
+            let dy = pos.y - press.press_pos.y;
+            if dx * dx + dy * dy >= 25.0 {
+                state.pending_dock_press = None;
+                state.start_dock_drag_panel(press.dock_idx, press.press_pos);
+                state.update_dock_drag(pos);
+                return;
+            }
         }
         return;
     }
@@ -658,14 +660,17 @@ fn handle_pointer_button(
             return;
         }
         if let Some(press) = state.pending_dock_press.take() {
-            if state.dockapps.on_pointer_click(
+            if state.dockapps.on_pointer_click_panel(
+                press.dock_idx,
                 press.tile_idx,
                 press.local,
                 pos,
                 press.button,
                 &state.theme,
             ) {
-                state.mark_rect_dirty(state.dockapps.dock_rect);
+                if let Some(panel) = state.dockapps.panels.get(press.dock_idx) {
+                    state.mark_rect_dirty(panel.dock_rect);
+                }
             }
             return;
         }
@@ -806,9 +811,9 @@ fn handle_pointer_button(
     }
 
     // Intercept clicks/drags on dockapps before routing to windows underneath.
-    // `behavior="below"` leaves the dock under windows, so a window or popup wins.
-    if !dock_hidden_by_window(state, pos)
-        && let Some((tile_idx, local)) = state.dockapps.hit_test(pos)
+    // A dock drawing below windows yields hits to any window or popup covering it.
+    if let Some((dock_idx, tile_idx, local)) = state.dockapps.hit_test_panel(pos)
+        && !dock_hidden_by_window(state, dock_idx, pos)
     {
         state.dismiss_grabbed_popups();
         let mods = Modifiers::from_state(&state.seat.keyboard.modifier_state());
@@ -816,7 +821,7 @@ fn handle_pointer_button(
             || (mouse_btn == MouseButton::Left
                 && (mods.contains(Modifiers::ALT) || mods.contains(Modifiers::SUPER)))
         {
-            state.start_dock_drag(pos);
+            state.start_dock_drag_panel(dock_idx, pos);
         } else {
             let abi_btn = match mouse_btn {
                 MouseButton::Left => gefach_dockapp_abi::DOCKAPP_BUTTON_LEFT,
@@ -825,6 +830,7 @@ fn handle_pointer_button(
                 _ => 0,
             };
             state.pending_dock_press = Some(crate::dockapps::PendingDockPress {
+                dock_idx,
                 tile_idx,
                 local,
                 press_pos: pos,
@@ -838,7 +844,9 @@ fn handle_pointer_button(
     if let Some((_root_vid, surf, local)) = state.popup_under(pos) {
         state.seat.pointer.motion(Some((surf, local)), serial, time);
         state.seat.pointer.frame();
-        state.seat.pointer.button(button_code, true, next_serial(), time);
+        let btn_serial = next_serial();
+        state.note_user_serial(btn_serial);
+        state.seat.pointer.button(button_code, true, btn_serial, time);
         state.seat.pointer.frame();
         return;
     }
@@ -919,7 +927,9 @@ fn handle_pointer_button(
             state.seat.pointer.motion(under, next_serial(), time);
             state.seat.pointer.frame();
         }
-        state.seat.pointer.button(button_code, true, next_serial(), time);
+        let btn_serial = next_serial();
+        state.note_user_serial(btn_serial);
+        state.seat.pointer.button(button_code, true, btn_serial, time);
         state.seat.pointer.frame();
     }
 }
@@ -940,17 +950,20 @@ fn handle_pointer_axis(
     chord.on_pointer_activity();
     state.mod_chord_dirty = chord.dirty;
 
-    if !dock_hidden_by_window(state, state.cursor_pos)
-        && let Some((tile_idx, local)) = state.dockapps.hit_test(state.cursor_pos)
+    if let Some((dock_idx, tile_idx, local)) = state.dockapps.hit_test_panel(state.cursor_pos)
+        && !dock_hidden_by_window(state, dock_idx, state.cursor_pos)
     {
-        if state.dockapps.on_pointer_scroll(
+        if state.dockapps.on_pointer_scroll_panel(
+            dock_idx,
             tile_idx,
             local,
             state.cursor_pos,
             vertical as f32,
             &state.theme,
         ) {
-            state.mark_rect_dirty(state.dockapps.dock_rect);
+            if let Some(panel) = state.dockapps.panels.get(dock_idx) {
+                state.mark_rect_dirty(panel.dock_rect);
+            }
         }
         return;
     }

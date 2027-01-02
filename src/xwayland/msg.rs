@@ -52,6 +52,11 @@ pub enum HostEvent {
     MapAsk {
         id: u32,
     },
+    /// Client requested focus/activation via `_NET_ACTIVE_WINDOW`.
+    Activate {
+        id: u32,
+        source: u32,
+    },
     /// Override-redirect window mapped itself.
     MappedOverride {
         id: u32,

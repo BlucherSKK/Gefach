@@ -1553,14 +1553,9 @@ fn dispatch_extra_input(data: &mut UdevData, ev: LiEvent) {
             let pos = place_absolute(&mut data.state, ev.x_transformed(w), ev.y_transformed(h));
             if let Some((surface, local)) = data.state.surface_under(pos) {
                 let id = ev.seat_slot() as i32;
-                data.state.seat.touch_down(
-                    next_serial(),
-                    ev.time(),
-                    &surface,
-                    id,
-                    local.x,
-                    local.y,
-                );
+                let serial = next_serial();
+                data.state.note_user_serial(serial);
+                data.state.seat.touch_down(serial, ev.time(), &surface, id, local.x, local.y);
             }
         }
         LiEvent::Touch(TouchEvent::Motion(ev)) => {
@@ -1571,7 +1566,9 @@ fn dispatch_extra_input(data: &mut UdevData, ev: LiEvent) {
             }
         }
         LiEvent::Touch(TouchEvent::Up(ev)) => {
-            data.state.seat.touch_up(next_serial(), ev.time(), ev.seat_slot() as i32);
+            let serial = next_serial();
+            data.state.note_user_serial(serial);
+            data.state.seat.touch_up(serial, ev.time(), ev.seat_slot() as i32);
         }
         LiEvent::Touch(TouchEvent::Cancel(_)) => data.state.seat.touch_cancel(),
         LiEvent::Touch(TouchEvent::Frame(_)) => data.state.seat.touch_frame(),

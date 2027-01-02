@@ -43,6 +43,7 @@ struct Atoms {
     net_wm_state: Atom,
     net_wm_window_type: Atom,
     net_supporting: Atom,
+    net_supported: Atom,
     net_active: Atom,
     wm_transient: Atom,
     clipboard: Atom,
@@ -188,6 +189,19 @@ impl Wm {
             atoms.net_supporting,
             AtomEnum::WINDOW,
             &[wm_window],
+        );
+        let _ = conn.change_property32(
+            PropMode::REPLACE,
+            root,
+            atoms.net_supported,
+            AtomEnum::ATOM,
+            &[
+                atoms.net_active,
+                atoms.net_supporting,
+                atoms.net_wm_name,
+                atoms.net_wm_state,
+                atoms.net_wm_window_type,
+            ],
         );
         let _ = conn.change_property32(
             PropMode::REPLACE,
@@ -640,6 +654,11 @@ impl Wm {
             let _ = self.host.send(HostEvent::LegacySurface {
                 id: ev.window,
                 surface_id: data[0],
+            });
+        } else if ev.type_ == self.atoms.net_active {
+            let _ = self.host.send(HostEvent::Activate {
+                id: ev.window,
+                source: data[0],
             });
         }
     }
@@ -1179,6 +1198,7 @@ fn intern_all(
         net_wm_state: one(b"_NET_WM_STATE")?,
         net_wm_window_type: one(b"_NET_WM_WINDOW_TYPE")?,
         net_supporting: one(b"_NET_SUPPORTING_WM_CHECK")?,
+        net_supported: one(b"_NET_SUPPORTED")?,
         net_active: one(b"_NET_ACTIVE_WINDOW")?,
         wm_transient: one(b"WM_TRANSIENT_FOR")?,
         clipboard: one(b"CLIPBOARD")?,

@@ -411,6 +411,7 @@ fn abrupt_client_disconnect_without_destroy_releases_all_handles_and_fds() {
     assert_eq!(memfd_map_count(), memfd_before, "memfd mappings left in /proc/self/maps");
     assert!(state.views.is_empty(), "views survived client disconnect");
     assert!(state.activation_pending.is_empty());
+    assert!(state.activation_pending_surfaces.is_empty());
     assert!(state.labwc.input.pending.is_empty());
     assert!(state.labwc.shell.icons.is_empty());
 }

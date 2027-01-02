@@ -619,6 +619,19 @@ pub fn dispatch(state: &mut GefachState, event: HostEvent) {
             apply_client_size(state, id, mask);
             sync_views(state);
         }
+        HostEvent::Activate {
+            id,
+            source,
+        } => {
+            if source == 2 || state.has_fresh_user_serial() {
+                if let Some(vid) =
+                    state.views.iter().find(|v| v.x11_window == Some(id)).map(|v| v.id)
+                {
+                    state.dismiss_grabbed_popups();
+                    state.activate_view(vid);
+                }
+            }
+        }
         HostEvent::Serial {
             id,
             serial,
