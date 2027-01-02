@@ -105,6 +105,8 @@ Options:
   -c, --config <FILE>      Specify config file (with path)
   -C, --config-dir <DIR>   Specify config directory
   -d, --debug              Enable full logging, including debug information
+      --debug=pzdc         Force PZDCguard degraded mode in the running compositor (GEFACH_PID)
+      --debug=nopzdc       Leave PZDCguard degraded mode in the running compositor (GEFACH_PID)
   -e, --exit               Exit the compositor
   -m, --merge-config       Merge user config files/theme in all XDG Base Dirs
   -r, --reconfigure        Reload the compositor configuration
@@ -123,6 +125,7 @@ struct Args {
     config: Option<PathBuf>,
     config_dir: Option<PathBuf>,
     debug: bool,
+    debug_control: Option<String>,
     exit: bool,
     merge_config: bool,
     reconfigure: bool,
@@ -141,6 +144,7 @@ impl Default for Args {
             config: None,
             config_dir: None,
             debug: false,
+            debug_control: None,
             exit: false,
             merge_config: false,
             reconfigure: false,
@@ -185,7 +189,17 @@ fn parse_args() -> Result<Args> {
                     std::process::exit(0);
                 }
                 "version" => args.version = true,
-                "debug" => args.debug = true,
+                "debug" => {
+                    if let Some(value) = inline {
+                        let mode = value.trim().to_ascii_lowercase();
+                        if gefach::pzdc_guard::debug_control_signal(&mode).is_none() {
+                            anyhow::bail!("unknown debug mode '{value}' (expected pzdc or nopzdc)");
+                        }
+                        args.debug_control = Some(mode);
+                    } else {
+                        args.debug = true;
+                    }
+                }
                 "verbose" => args.verbose = true,
                 "exit" => args.exit = true,
                 "merge-config" => args.merge_config = true,
@@ -532,11 +546,20 @@ fn setup_event_loop<D: 'static>(
         },
     )
     .map_err(|e| anyhow::anyhow!("{e}"))?;
-    let sigs = Signals::new(&[Signal::SIGTERM, Signal::SIGINT, Signal::SIGHUP, Signal::SIGCHLD])?;
+    let sigs = Signals::new(&[
+        Signal::SIGTERM,
+        Signal::SIGINT,
+        Signal::SIGHUP,
+        Signal::SIGCHLD,
+        Signal::SIGUSR1,
+        Signal::SIGUSR2,
+    ])?;
     h.insert_source(sigs, move |ev, _, d: &mut D| match ev.signal() {
         Signal::SIGTERM | Signal::SIGINT => state_of(d).running = false,
         Signal::SIGHUP => state_of(d).pending_reconfigure = true,
         Signal::SIGCHLD => reap_children(state_of(d)),
+        Signal::SIGUSR1 => state_of(d).force_pzdc_guard(true),
+        Signal::SIGUSR2 => state_of(d).force_pzdc_guard(false),
         _ => {}
     })
     .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -560,6 +583,12 @@ fn main() -> Result<()> {
     if args.reconfigure {
         send_signal_to_gefach_pid(libc::SIGHUP);
         return Ok(());
+    }
+    if let Some(mode) = args.debug_control.as_deref() {
+        if let Some(sig) = gefach::pzdc_guard::debug_control_signal(mode) {
+            send_signal_to_gefach_pid(sig);
+            return Ok(());
+        }
     }
 
     die_on_suid();

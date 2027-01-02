@@ -5,6 +5,7 @@
 //! `type="volume"` (default) controls the default audio sink, `type="microphone"`
 //! controls the default audio source. Both use the same knob and LED meter.
 
+use gefach_dockapp_abi::pzdc::PzdcState;
 use std::ffi::c_void;
 use std::process::Command;
 
@@ -189,6 +190,7 @@ fn apply_audio(kind: MixKind, volume: u8, muted: bool) {
 }
 
 struct GfMix {
+    pzdc: PzdcState,
     host: HostApi,
     style: DockappStyle,
     phrases: Phrases,
@@ -391,6 +393,7 @@ extern "C" fn create(
     let kind = unsafe { find_param(params, "type") }.map(MixKind::parse).unwrap_or(MixKind::Volume);
     let lang = unsafe { i18n::lang_from_params(params) };
     let mut inst = Box::new(GfMix {
+        pzdc: PzdcState::new(),
         host,
         style,
         phrases: i18n::phrases(lang),
@@ -509,7 +512,27 @@ extern "C" fn render(instance: *mut c_void, out_rgba: *mut u8, width: u32, heigh
     let len = (width as usize).saturating_mul(height as usize).saturating_mul(4);
     let buf = unsafe { std::slice::from_raw_parts_mut(out_rgba, len) };
     let inst = unsafe { &*(instance as *const GfMix) };
+    if inst.pzdc.render_into(buf, width, height) {
+        return;
+    }
     inst.render_into(buf, width, height);
+}
+
+extern "C" fn set_pzdc_mode(
+    instance: *mut c_void,
+    active: bool,
+    texture_ptr: *const u8,
+    texture_width: u32,
+    texture_height: u32,
+    texture_stride: u32,
+) {
+    if instance.is_null() {
+        return;
+    }
+    let inst = unsafe { &mut *(instance as *mut GfMix) };
+    unsafe {
+        inst.pzdc.set_mode(active, texture_ptr, texture_width, texture_height, texture_stride);
+    }
 }
 
 static DESCRIPTOR: DockappDescriptor = DockappDescriptor {
@@ -526,6 +549,7 @@ static DESCRIPTOR: DockappDescriptor = DockappDescriptor {
     on_task_result,
     on_pointer,
     render,
+    set_pzdc_mode,
 };
 
 #[unsafe(no_mangle)]

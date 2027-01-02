@@ -33,6 +33,7 @@ pub mod ipc;
 pub mod menu;
 pub mod output;
 pub mod protocols;
+pub mod pzdc_guard;
 pub mod render;
 pub mod runtime;
 pub mod state;

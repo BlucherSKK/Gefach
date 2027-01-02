@@ -28,6 +28,7 @@ use wayland_server::protocol::wl_output::Transform as WlTransform;
 use wayland_server::protocol::wl_shm::Format as ShmFormat;
 use wayland_server::protocol::wl_surface::WlSurface;
 
+use crate::pzdc_guard::request_pzdc_guard;
 use crate::render::RenderItem;
 use crate::render::burn::{
     APERTURE_PANELS_FRAG_SRC, APPARITION_FRAG_SRC, BROKEN_GLASS_FRAG_SRC, BurnAnimation,
@@ -103,6 +104,10 @@ fn evict_cached_surface(alive: bool, frames_since_draw: u64, pixels_only_in_text
     frames_since_draw > SURFACE_IDLE_EVICT_FRAMES && !pixels_only_in_texture
 }
 const SURFACE_CACHE_SOFT_CAP: usize = 512;
+
+fn texture_bytes(width: i32, height: i32) -> usize {
+    (width.max(1) as usize).saturating_mul(height.max(1) as usize).saturating_mul(4)
+}
 /// `GL_BGRA`. GLES2 does not require it; a failed read falls back to `GL_RGBA`.
 const GL_BGRA: u32 = 0x80E1;
 
@@ -110,6 +115,7 @@ struct CachedTexture {
     tex: glow::Texture,
     width: i32,
     height: i32,
+    bytes: usize,
     swizzle_rb: bool,
     force_opaque: bool,
     egl_image: Option<EGLImageKHR>,
@@ -411,10 +417,8 @@ impl GlesRenderer {
             self.capture_idle = 0;
         } else {
             self.capture_idle = self.capture_idle.saturating_add(1);
-            if self.capture_idle == 4 {
-                self.readback_src = Vec::new();
-                self.readback_dst = Vec::new();
-            }
+            // PZDCguard: keep the readback buffers allocated and reuse them
+            // instead of returning them to the OS after capture goes idle.
         }
         let prev_fbo = current_framebuffer(&self.gl);
         let (lw, lh) = transform.transform_size(fb_width.max(1), fb_height.max(1));
@@ -1086,6 +1090,43 @@ impl GlesRenderer {
                 }
             }
         }
+
+        // Retained texture caches stay bounded: evict the oldest idle
+        // surface textures once estimated VRAM exceeds the internal budget.
+        let mut total: usize = self
+            .pixel_cache
+            .values()
+            .map(|c| c.entry.bytes)
+            .sum::<usize>()
+            .saturating_add(self.surface_cache.values().map(|c| c.entry.bytes).sum::<usize>())
+            .saturating_add(
+                self.burn_cache.values().map(|c| texture_bytes(c.width, c.height)).sum::<usize>(),
+            );
+        if total > crate::render::pool::VRAM_CACHE_BYTES {
+            let mut by_age: Vec<(u64, ObjectId)> = self
+                .surface_cache
+                .iter()
+                .filter(|(_, c)| {
+                    c.last_used_gen < frame_gen
+                        && evict_cached_surface(
+                            c.surface.is_alive(),
+                            frame_gen.saturating_sub(c.last_used_gen),
+                            SurfaceData::pixels_live_only_in_texture(&c.surface),
+                        )
+                })
+                .map(|(id, c)| (c.last_used_gen, id.clone()))
+                .collect();
+            by_age.sort_unstable_by_key(|(g, _)| *g);
+            for (_, id) in by_age {
+                if total <= crate::render::pool::VRAM_CACHE_BYTES {
+                    break;
+                }
+                if let Some(old) = self.surface_cache.remove(&id) {
+                    total = total.saturating_sub(old.entry.bytes);
+                    self.delete_cached_texture(egl, old.entry);
+                }
+            }
+        }
     }
 
     /// Capture the current framebuffer into XRGB8888 (BGRX LE, top-to-bottom) bytes,
@@ -1109,7 +1150,9 @@ impl GlesRenderer {
         let lh = lh_i.max(1) as usize;
         let dst_bytes = lw * lh * 4;
         if matches!(transform, Transform::Normal) {
-            grow_bytes(&mut self.readback_dst, src_bytes);
+            if !grow_bytes(&mut self.readback_dst, src_bytes) {
+                return (&[], 0, 0);
+            }
             let bgra = unsafe {
                 let gl = &self.gl;
                 let dst = &mut self.readback_dst[..src_bytes];
@@ -1141,7 +1184,9 @@ impl GlesRenderer {
             flip_rows_inplace(&mut self.readback_dst[..src_bytes], fw, fh, bgra);
             return (&self.readback_dst[..src_bytes], lw as u32, lh as u32);
         }
-        grow_bytes(&mut self.readback_src, src_bytes);
+        if !grow_bytes(&mut self.readback_src, src_bytes) {
+            return (&[], 0, 0);
+        }
         let bgra = unsafe {
             let gl = &self.gl;
             let src = &mut self.readback_src[..src_bytes];
@@ -1170,7 +1215,9 @@ impl GlesRenderer {
             }
             ok
         };
-        grow_bytes(&mut self.readback_dst, dst_bytes);
+        if !grow_bytes(&mut self.readback_dst, dst_bytes) {
+            return (&[], 0, 0);
+        }
         swizzle_readback(
             &self.readback_src[..src_bytes],
             &mut self.readback_dst[..dst_bytes],
@@ -1377,7 +1424,13 @@ impl GlesRenderer {
     }
 
     fn import_dmabuf_texture(&self, egl: &EglDevice, dmabuf: &DmabufData) -> Option<CachedTexture> {
-        let tex = unsafe { self.gl.create_texture().ok() }?;
+        let tex = match unsafe { self.gl.create_texture() } {
+            Ok(tex) => tex,
+            Err(_) => {
+                request_pzdc_guard();
+                return None;
+            }
+        };
         unsafe {
             self.gl.bind_texture(glow::TEXTURE_2D, Some(tex));
             self.gl.tex_parameter_i32(
@@ -1403,10 +1456,13 @@ impl GlesRenderer {
             if let Some(egl_img) = egl.bind_dmabuf_to_current_texture(dmabuf) {
                 let force_opaque =
                     dmabuf.format == Fourcc::XRGB8888.0 || dmabuf.format == Fourcc::XBGR8888.0;
+                let width = dmabuf.width.max(1);
+                let height = dmabuf.height.max(1);
                 Some(CachedTexture {
                     tex,
-                    width: dmabuf.width.max(1),
-                    height: dmabuf.height.max(1),
+                    width,
+                    height,
+                    bytes: texture_bytes(width, height),
                     swizzle_rb: false,
                     force_opaque,
                     egl_image: Some(egl_img),
@@ -1453,6 +1509,9 @@ impl GlesRenderer {
         w: f32,
         h: f32,
     ) {
+        if buffer.bytes.is_empty() {
+            return;
+        }
         if !self.pixel_cache.contains_key(&buffer.id) {
             let swizzle_rb = matches!(buffer.format, Fourcc::ARGB8888 | Fourcc::XRGB8888);
             let force_opaque = matches!(buffer.format, Fourcc::XRGB8888 | Fourcc::XBGR8888);
@@ -1698,7 +1757,14 @@ impl GlesRenderer {
         force_opaque: bool,
     ) -> Result<CachedTexture> {
         unsafe {
-            let tex = self.gl.create_texture().map_err(|e| anyhow!("create_texture: {e}"))?;
+            while self.gl.get_error() != glow::NO_ERROR {}
+            let tex = match self.gl.create_texture() {
+                Ok(tex) => tex,
+                Err(e) => {
+                    request_pzdc_guard();
+                    return Err(anyhow!("create_texture: {e}"));
+                }
+            };
             self.gl.bind_texture(glow::TEXTURE_2D, Some(tex));
             self.gl.tex_parameter_i32(
                 glow::TEXTURE_2D,
@@ -1733,10 +1799,17 @@ impl GlesRenderer {
                 glow::UNSIGNED_BYTE,
                 glow::PixelUnpackData::Slice(Some(bytes)),
             );
+            let gl_err = self.gl.get_error();
+            if gl_err != glow::NO_ERROR {
+                self.gl.delete_texture(tex);
+                request_pzdc_guard();
+                return Err(anyhow!("tex_image_2d: 0x{gl_err:x}"));
+            }
             Ok(CachedTexture {
                 tex,
                 width: tw,
                 height: th,
+                bytes: texture_bytes(tw, th),
                 swizzle_rb,
                 force_opaque,
                 egl_image: None,
@@ -1802,10 +1875,16 @@ fn current_framebuffer(gl: &glow::Context) -> Option<glow::Framebuffer> {
     std::num::NonZeroU32::new(raw as u32).map(glow::NativeFramebuffer)
 }
 
-fn grow_bytes(buf: &mut Vec<u8>, n: usize) {
+fn grow_bytes(buf: &mut Vec<u8>, n: usize) -> bool {
     if buf.len() < n {
+        let extra = n - buf.len();
+        if buf.try_reserve_exact(extra).is_err() {
+            request_pzdc_guard();
+            return false;
+        }
         buf.resize(n, 0);
     }
+    true
 }
 
 /// Turn a bottom-up GL read into top-down XRGB inside the same buffer.

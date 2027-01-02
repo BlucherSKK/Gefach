@@ -3109,4 +3109,80 @@ mod tests {
         );
         let _ = DockPanelConfig::default();
     }
+
+    #[test]
+    fn pzdc_guard_state_activation_recovery_and_forced_hold() {
+        let (_disp, mut state, _tmp) = make_input_state();
+        let tile = Rectangle::new(Point::from((120, 120)), Size::from((40, 40)));
+        state.dockapps.add_test_panel(tile, vec![tile], crate::dockapps::DockBehavior::Above);
+        state.rc.pzdc_guard_graceful_degradation = true;
+        state.rc.pzdc_guard_retry_ms = 2000;
+        crate::pzdc_guard::take_pzdc_guard_request();
+
+        assert!(state.enter_pzdc_guard("test", false));
+        assert!(state.pzdc_guard_active());
+        assert!(state.dockapps.is_pzdc_active());
+        assert!(state.burn_animations.is_empty());
+        assert!(state.next_timer_wait().is_some());
+        assert!(state.exit_pzdc_guard());
+        assert!(!state.pzdc_guard_active());
+        assert!(!state.dockapps.is_pzdc_active());
+
+        // Forced debug mode stays active across ticks and timer wait until nopzdc.
+        state.force_pzdc_guard(true);
+        assert!(state.pzdc_guard_active());
+        assert!(state.pzdc_guard.forced);
+        assert!(state.next_timer_wait().is_none());
+        state.tick_timers();
+        assert!(state.pzdc_guard_active());
+        state.force_pzdc_guard(false);
+        assert!(!state.pzdc_guard_active());
+
+        // Allocation failure request enters automatically on tick.
+        crate::pzdc_guard::request_pzdc_guard();
+        state.tick_timers();
+        assert!(state.pzdc_guard_active());
+        assert!(!state.pzdc_guard.forced);
+        state.force_pzdc_guard(false);
+        assert!(!state.pzdc_guard_active());
+    }
+
+    #[test]
+    fn pzdc_guard_uses_solid_window_decorations_without_ssd_textures() {
+        let (_disp, mut state, _tmp) = make_input_state();
+        let _vid = add_test_view(
+            &mut state,
+            Rectangle::new(Point::from((200, 200)), Size::from((300, 200))),
+            true,
+        );
+        let out_name = state.outputs[0].name.clone();
+        let normal = crate::render::collect_output_render_items(&mut state, &out_name, false);
+        assert!(
+            normal.iter().any(|item| matches!(item, crate::render::RenderItem::Pixel { .. })),
+            "normal mode should draw the cached SSD texture"
+        );
+        state.force_pzdc_guard(true);
+        assert!(state.pzdc_guard_active());
+        let degraded = crate::render::collect_output_render_items(&mut state, &out_name, false);
+        assert!(
+            degraded.iter().any(|item| matches!(item, crate::render::RenderItem::Solid { .. }))
+        );
+        assert!(
+            !degraded.iter().any(|item| matches!(item, crate::render::RenderItem::Pixel { .. })),
+            "PZDCguard must draw solid decorations instead of SSD textures"
+        );
+        // Dragged content is hidden while PZDCguard is active.
+        state.interactive_move = Some(crate::state::InteractiveMove {
+            view_id: _vid,
+            start_cursor: Point::from((250.0, 150.0)),
+            start_location: Point::new(200, 200),
+            pending_snap: None,
+        });
+        let dragged = crate::render::collect_output_render_items(&mut state, &out_name, false);
+        assert!(
+            !dragged.iter().any(|item| matches!(item, crate::render::RenderItem::Surface { .. }))
+        );
+        state.interactive_move = None;
+        state.force_pzdc_guard(false);
+    }
 }

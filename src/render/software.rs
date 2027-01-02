@@ -38,8 +38,15 @@ impl SoftwareRenderer {
     pub fn render_items(&mut self, width: i32, height: i32, clear: Color32F, items: &[RenderItem]) {
         let w = width.max(1);
         let h = height.max(1);
-        let needed = (w as usize) * (h as usize) * 4;
+        let needed = (w as usize).saturating_mul(h as usize).saturating_mul(4);
         if self.width != w || self.height != h || self.pixels.len() != needed {
+            if needed > self.pixels.len() {
+                let extra = needed - self.pixels.len();
+                if self.pixels.try_reserve_exact(extra).is_err() {
+                    crate::pzdc_guard::request_pzdc_guard();
+                    return;
+                }
+            }
             self.width = w;
             self.height = h;
             self.pixels.resize(needed, 0);

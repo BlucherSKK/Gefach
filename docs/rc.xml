@@ -13,6 +13,14 @@
     <adaptiveSync value="no" notify="no"/>
   </core>
 
+  <!-- PZDCguard: degraded mode on allocation pressure. gracefulDegradation=yes
+       enters it automatically on allocation failures; retryMs controls how often
+       recovery is probed while degraded (default 2000). -->
+  <PZDCguard>
+    <gracefulDegradation>yes</gracefulDegradation>
+    <retryMs>2000</retryMs>
+  </PZDCguard>
+
   <burnMyWindow>
     <enable-on-open>no</enable-on-open>
     <enable-on-close>no</enable-on-close>

@@ -16,10 +16,11 @@
 
 pub mod canvas;
 pub mod i18n;
+pub mod pzdc;
 
 use std::ffi::c_void;
 
-pub const GEFACH_DOCKAPP_ABI_VERSION: u32 = 1;
+pub const GEFACH_DOCKAPP_ABI_VERSION: u32 = 2;
 pub const GEFACH_DOCKAPP_SYMBOL: &[u8] = b"gefach_dockapp_descriptor\0";
 
 pub const DOCKAPP_POINTER_MOVE_GLOBAL: u32 = 0;
@@ -325,6 +326,15 @@ impl HostApi {
     }
 }
 
+pub type DockappSetPzdcModeFn = extern "C" fn(
+    instance: *mut c_void,
+    active: bool,
+    texture_ptr: *const u8,
+    texture_width: u32,
+    texture_height: u32,
+    texture_stride: u32,
+);
+
 #[repr(C)]
 pub struct DockappDescriptor {
     pub abi_version: u32,
@@ -350,6 +360,7 @@ pub struct DockappDescriptor {
     ) -> bool,
     pub on_pointer: extern "C" fn(instance: *mut c_void, event: DockappPointerEvent) -> bool,
     pub render: extern "C" fn(instance: *mut c_void, out_rgba: *mut u8, width: u32, height: u32),
+    pub set_pzdc_mode: DockappSetPzdcModeFn,
 }
 
 // Descriptor holds static pointers and pure function pointers.

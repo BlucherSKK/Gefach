@@ -2,6 +2,7 @@
 // Copyright (C) 2026 BlucherSKK <rus.bondarenko2007@gmail.com>
 //! `gfeyes` — Window Maker `wmeyes`-inspired cursor-tracking eyes dockapp.
 
+use gefach_dockapp_abi::pzdc::PzdcState;
 use std::ffi::c_void;
 
 mod image_theme;
@@ -107,6 +108,7 @@ fn pupil_radius(iris_r: f32, scale: f32) -> f32 {
 }
 
 struct GfEyes {
+    pzdc: PzdcState,
     host: HostApi,
     style: DockappStyle,
     theme: EyeTheme,
@@ -269,6 +271,7 @@ extern "C" fn create(
     .map(parse_every_ms)
     .unwrap_or(DEFAULT_EVERY_MS);
     let inst = Box::new(GfEyes {
+        pzdc: PzdcState::new(),
         host,
         style,
         theme: if images.is_some() {
@@ -398,7 +401,27 @@ extern "C" fn render(instance: *mut c_void, out_rgba: *mut u8, width: u32, heigh
     let len = (width as usize).saturating_mul(height as usize).saturating_mul(4);
     let buf = unsafe { std::slice::from_raw_parts_mut(out_rgba, len) };
     let inst = unsafe { &*(instance as *const GfEyes) };
+    if inst.pzdc.render_into(buf, width, height) {
+        return;
+    }
     inst.render_into(buf, width, height);
+}
+
+extern "C" fn set_pzdc_mode(
+    instance: *mut c_void,
+    active: bool,
+    texture_ptr: *const u8,
+    texture_width: u32,
+    texture_height: u32,
+    texture_stride: u32,
+) {
+    if instance.is_null() {
+        return;
+    }
+    let inst = unsafe { &mut *(instance as *mut GfEyes) };
+    unsafe {
+        inst.pzdc.set_mode(active, texture_ptr, texture_width, texture_height, texture_stride);
+    }
 }
 
 static DESCRIPTOR: DockappDescriptor = DockappDescriptor {
@@ -415,6 +438,7 @@ static DESCRIPTOR: DockappDescriptor = DockappDescriptor {
     on_task_result,
     on_pointer,
     render,
+    set_pzdc_mode,
 };
 
 #[unsafe(no_mangle)]

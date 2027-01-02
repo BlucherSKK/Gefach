@@ -821,3 +821,45 @@ fn dockapp_tick_marks_only_its_output_dirty() {
         "unrelated output must not be repainted for a dockapp update"
     );
 }
+
+#[test]
+fn pzdc_guard_replaces_live_dockapp_tile_with_check_texture_and_restores() {
+    let dock_dir = find_dockapp_dir();
+    if !dock_dir.join("libgefach_dockapp_gfclock.so").is_file() {
+        skip_or_fail_missing_dockapp(format!(
+            "Skipping PZDCguard dockapp test because dockapp .so files are not built yet in {}",
+            dock_dir.display()
+        ));
+        return;
+    }
+    unsafe {
+        std::env::set_var("GEFACH_DOCKAPP_DIR", &dock_dir);
+    }
+    let xml = r#"
+    <gefach_config>
+      <dockapps enabled="yes" size="64" position="right-center">
+        <dockapp name="gfclock" format="24h" />
+      </dockapps>
+    </gefach_config>
+    "#;
+    let (_display, mut state, _tmp) = make_state_with_config(xml);
+    assert_eq!(state.dockapps.len(), 1);
+    let before = state.dockapps.tile_buffers().next().expect("live tile").0.bytes.to_vec();
+    assert!(before.iter().any(|&b| b != 0));
+
+    assert!(state.enter_pzdc_guard("test", true));
+    assert!(state.pzdc_guard_active());
+    assert!(state.dockapps.is_pzdc_active());
+    let after = state.dockapps.tile_buffers().next().expect("pzdc tile").0.bytes.to_vec();
+    assert_ne!(after, before);
+    // CHECK RAM|VRAM texture has warm yellow/red warning pixels.
+    assert!(
+        after.chunks_exact(4).any(|px| px[0] > 150 && px[1] > 100 && px[2] < 140),
+        "dockapp tile must contain the baked CHECK RAM|VRAM texture"
+    );
+
+    assert!(state.exit_pzdc_guard());
+    assert!(!state.dockapps.is_pzdc_active());
+    let restored = state.dockapps.tile_buffers().next().expect("restored tile").0.bytes.to_vec();
+    assert!(restored.iter().any(|&b| b != 0));
+}

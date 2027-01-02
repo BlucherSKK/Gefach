@@ -108,6 +108,7 @@ pub struct DockappManager {
     next_instance_id: u64,
     epoch: Instant,
     initial_layout_done: bool,
+    pzdc_active: bool,
 }
 
 /// Core language replaces any per-dockapp `lang` so every tile uses one locale.
@@ -144,6 +145,7 @@ impl DockappManager {
             next_instance_id: 1,
             epoch: Instant::now(),
             initial_layout_done: false,
+            pzdc_active: false,
         }
     }
 
@@ -160,6 +162,7 @@ impl DockappManager {
         }
         self.panels.clear();
         self.initial_layout_done = false;
+        self.pzdc_active = false;
     }
 
     pub fn load_from_config(&mut self, rc: &RcXml, theme: &Theme, default_font: &FontRenderer) {
@@ -446,7 +449,7 @@ impl DockappManager {
     /// Advance every visible dockapp. Returns the output indices whose panels
     /// changed, so the compositor can repaint only those outputs.
     pub fn tick(&mut self, now: Instant, theme: &Theme) -> Vec<usize> {
-        if self.panels.is_empty() {
+        if self.panels.is_empty() || self.pzdc_active {
             return Vec::new();
         }
         let mut dirty_outputs = Vec::new();
@@ -492,6 +495,9 @@ impl DockappManager {
     }
 
     pub fn next_tick_wait(&self, now: Instant) -> Option<Duration> {
+        if self.pzdc_active {
+            return None;
+        }
         let mut best: Option<Duration> = None;
         for panel in &self.panels {
             if panel.suppressed || panel.config_conflict {
@@ -513,6 +519,9 @@ impl DockappManager {
         pos: Point<f64, Logical>,
         theme: &Theme,
     ) -> Vec<Rectangle<i32, Logical>> {
+        if self.pzdc_active {
+            return Vec::new();
+        }
         let mut dirty = Vec::new();
         for panel in &mut self.panels {
             if !panel.is_visible() {
@@ -558,6 +567,9 @@ impl DockappManager {
         button: u32,
         theme: &Theme,
     ) -> bool {
+        if self.pzdc_active {
+            return false;
+        }
         let Some(panel) = self.panels.get_mut(dock_idx) else {
             return false;
         };
@@ -606,6 +618,9 @@ impl DockappManager {
         scroll_y: f32,
         theme: &Theme,
     ) -> bool {
+        if self.pzdc_active {
+            return false;
+        }
         let Some(panel) = self.panels.get_mut(dock_idx) else {
             return false;
         };
@@ -654,6 +669,34 @@ impl DockappManager {
 
     pub fn set_runtime_placement(&mut self, output_index: usize, pos: DockPosition) {
         self.set_panel_placement(0, output_index, pos);
+    }
+
+    /// Enter/leave PZDCguard: pass the host texture to every dockapp, redraw
+    /// each tile once and freeze normal ticks/pointer input while active.
+    pub fn set_pzdc_guard(
+        &mut self,
+        active: bool,
+        theme: &Theme,
+        texture: Option<(&[u8], u32, u32)>,
+    ) -> bool {
+        let changed = self.pzdc_active != active;
+        self.pzdc_active = active;
+        let texture = if active {
+            texture
+        } else {
+            None
+        };
+        for panel in &mut self.panels {
+            for inst in &mut panel.instances {
+                inst.set_pzdc_mode(active, texture);
+                inst.render_tile(theme, panel.config.size);
+            }
+        }
+        changed && !self.panels.is_empty()
+    }
+
+    pub fn is_pzdc_active(&self) -> bool {
+        self.pzdc_active
     }
 
     #[cfg(test)]
@@ -719,4 +762,46 @@ fn resolve_dock_font(rc: &RcXml, theme: &Theme, default_font: &FontRenderer) -> 
         }
     }
     default_font.clone()
+}
+
+#[cfg(test)]
+mod pzdc_tests {
+    use super::*;
+    use crate::types::{Point, Rectangle, Size};
+
+    #[test]
+    fn pzdc_guard_redraws_all_tiles_and_freezes_dockapp_input() {
+        let mut mgr = DockappManager::new();
+        let tile = Rectangle::new(Point::new(10, 20), Size::new(32, 32));
+        let tile2 = Rectangle::new(Point::new(50, 20), Size::new(32, 32));
+        mgr.add_test_panel(tile, vec![tile, tile2], DockBehavior::Above);
+        let theme = Theme::default();
+        let texture = [0u8; 4 * 4 * 4];
+        assert!(mgr.set_pzdc_guard(true, &theme, Some((&texture, 4, 4))));
+        assert!(mgr.is_pzdc_active());
+        assert!(mgr.panels[0].instances[0].cached_buffer.is_some());
+        assert!(mgr.panels[0].instances[1].cached_buffer.is_some());
+        assert!(mgr.tick(Instant::now(), &theme).is_empty());
+        assert!(mgr.next_tick_wait(Instant::now()).is_none());
+        assert!(mgr.on_pointer_move_global_rects(Point::new(10.0, 20.0), &theme).is_empty());
+        assert!(!mgr.on_pointer_click_panel(
+            0,
+            0,
+            Point::new(0.0, 0.0),
+            Point::new(10.0, 20.0),
+            1,
+            &theme,
+        ));
+        assert!(!mgr.on_pointer_scroll_panel(
+            0,
+            0,
+            Point::new(0.0, 0.0),
+            Point::new(10.0, 20.0),
+            1.0,
+            &theme,
+        ));
+        assert!(mgr.set_pzdc_guard(false, &theme, None));
+        assert!(!mgr.is_pzdc_active());
+        assert!(!mgr.set_pzdc_guard(false, &theme, None), "already normal");
+    }
 }

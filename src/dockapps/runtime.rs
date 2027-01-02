@@ -676,6 +676,33 @@ impl DockappInstance {
         self.dirty.store(false, Ordering::Release);
     }
 
+    pub fn set_pzdc_mode(&mut self, active: bool, texture: Option<(&[u8], u32, u32)>) {
+        match texture {
+            Some((pixels, width, height))
+                if active && !pixels.is_empty() && width > 0 && height > 0 =>
+            {
+                (self.lib.descriptor.set_pzdc_mode)(
+                    self.instance_ptr,
+                    true,
+                    pixels.as_ptr(),
+                    width,
+                    height,
+                    width.saturating_mul(4),
+                );
+            }
+            _ => {
+                (self.lib.descriptor.set_pzdc_mode)(
+                    self.instance_ptr,
+                    active,
+                    std::ptr::null(),
+                    0,
+                    0,
+                    0,
+                );
+            }
+        }
+    }
+
     pub fn shutdown_instance(&mut self) {
         if !self.host_ctx.is_null() {
             let ctx = unsafe { &*self.host_ctx };
@@ -781,6 +808,15 @@ pub(crate) mod test_support {
         _height: u32,
     ) {
     }
+    extern "C" fn fake_set_pzdc_mode(
+        _instance: *mut c_void,
+        _active: bool,
+        _texture_ptr: *const u8,
+        _texture_width: u32,
+        _texture_height: u32,
+        _texture_stride: u32,
+    ) {
+    }
 
     static FAKE_DESCRIPTOR: DockappDescriptor = DockappDescriptor {
         abi_version: GEFACH_DOCKAPP_ABI_VERSION,
@@ -796,6 +832,7 @@ pub(crate) mod test_support {
         on_task_result: fake_on_task_result,
         on_pointer: fake_on_pointer,
         render: fake_render,
+        set_pzdc_mode: fake_set_pzdc_mode,
     };
 
     pub fn test_instance(id: u64, name: &str) -> DockappInstance {

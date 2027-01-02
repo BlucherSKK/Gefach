@@ -464,9 +464,23 @@ pub enum CursorIcon {
 ///
 /// The GL cache keeps a texture alive from [`PixelBuffer::texture_owner`], so
 /// this vec can be dropped after the upload on a single GPU.
+#[derive(Debug)]
+struct PixelData {
+    data: Vec<u8>,
+}
+
+impl Drop for PixelData {
+    fn drop(&mut self) {
+        let data = std::mem::take(&mut self.data);
+        if !data.is_empty() || data.capacity() != 0 {
+            crate::render::pool::return_buffer(data);
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct PixelBytes {
-    data: Arc<Mutex<Vec<u8>>>,
+    data: Arc<Mutex<PixelData>>,
 }
 
 impl PartialEq for PixelBytes {
@@ -483,7 +497,9 @@ impl PartialEq for PixelBytes {
 impl PixelBytes {
     fn new(data: Vec<u8>) -> Self {
         Self {
-            data: Arc::new(Mutex::new(data)),
+            data: Arc::new(Mutex::new(PixelData {
+                data,
+            })),
         }
     }
 
@@ -497,24 +513,29 @@ impl PixelBytes {
         self.lock().to_vec()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.lock().is_empty()
+    }
+
     /// Drop the CPU copy. Clones share this vec, so every holder sees it go.
     pub fn discard(&self) {
         let mut guard = self.data.lock().unwrap_or_else(|err| err.into_inner());
-        if !guard.is_empty() {
-            *guard = Vec::new();
+        let data = std::mem::take(&mut guard.data);
+        if !data.is_empty() || data.capacity() != 0 {
+            crate::render::pool::return_buffer(data);
         }
     }
 }
 
 pub struct PixelGuard<'a> {
-    guard: MutexGuard<'a, Vec<u8>>,
+    guard: MutexGuard<'a, PixelData>,
 }
 
 impl Deref for PixelGuard<'_> {
     type Target = [u8];
 
     fn deref(&self) -> &Self::Target {
-        &self.guard
+        &self.guard.data
     }
 }
 
@@ -534,23 +555,48 @@ pub struct PixelBuffer {
 static NEXT_PIXEL_BUF_ID: AtomicU64 = AtomicU64::new(1);
 
 impl PixelBuffer {
-    pub fn from_slice(
+    /// Allocate a pixel buffer through the retained CPU pool.
+    /// Returns `None` and requests PZDCguard when the allocation fails.
+    pub fn try_from_slice(
         data: &[u8],
         format: Fourcc,
         size: (i32, i32),
         scale: i32,
         _transform: Transform,
-    ) -> Self {
+    ) -> Option<Self> {
         let id = NEXT_PIXEL_BUF_ID.fetch_add(1, Ordering::Relaxed);
-        Self {
+        let mut bytes = crate::render::pool::take_buffer(data.len())?;
+        bytes.extend_from_slice(data);
+        Some(Self {
             id,
-            bytes: PixelBytes::new(data.to_vec()),
+            bytes: PixelBytes::new(bytes),
             live: Arc::new(()),
             width: size.0.max(1),
             height: size.1.max(1),
             format,
             scale: scale.max(1),
-        }
+        })
+    }
+
+    pub fn from_slice(
+        data: &[u8],
+        format: Fourcc,
+        size: (i32, i32),
+        scale: i32,
+        transform: Transform,
+    ) -> Self {
+        Self::try_from_slice(data, format, size, scale, transform).unwrap_or_else(|| {
+            let id = NEXT_PIXEL_BUF_ID.fetch_add(1, Ordering::Relaxed);
+            Self {
+                id,
+                bytes: PixelBytes::new(Vec::new()),
+                live: Arc::new(()),
+                width: size.0.max(1),
+                height: size.1.max(1),
+                format,
+                scale: scale.max(1),
+            }
+        })
     }
 
     /// Take ownership of a `tiny_skia::Pixmap` (premultiplied RGBA bytes) without copying or swizzling.

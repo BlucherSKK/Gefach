@@ -29,6 +29,7 @@ use crate::dockapps::{
     DockBehavior, DockPanelConfig, DockPosition, DockappEntryConfig, DockappsConfig,
     MAX_DOCKAPP_SIZE, MIN_DOCKAPP_SIZE, normalize_dockapp_name,
 };
+use crate::pzdc_guard::{DEFAULT_RETRY_MS, MAX_RETRY_MS, MIN_RETRY_MS};
 use crate::render::burn::{BurnMyWindowTheme, DEFAULT_BURN_DURATION_MS, MAX_BURN_DURATION_MS};
 use crate::view::snap::{
     CubicBezier, DEFAULT_SNAP_OVERLAY_ANIMATION_MS, DEFAULT_SNAP_OVERLAY_CURVE,
@@ -537,6 +538,10 @@ pub struct RcXml {
 
     // dockapps
     pub dockapps: DockappsConfig,
+
+    // PZDCguard degradation
+    pub pzdc_guard_graceful_degradation: bool,
+    pub pzdc_guard_retry_ms: u64,
 }
 
 impl Default for RcXml {
@@ -651,6 +656,9 @@ impl Default for RcXml {
             burn_my_window_duration_ms: DEFAULT_BURN_DURATION_MS,
 
             dockapps: DockappsConfig::default(),
+
+            pzdc_guard_graceful_degradation: true,
+            pzdc_guard_retry_ms: DEFAULT_RETRY_MS,
         }
     }
 }
@@ -701,6 +709,9 @@ impl RcXml {
                     self.parse_burn_my_window(child)
                 }
                 "dockapps" | "dockApps" | "dock-apps" => self.parse_dockapps(child),
+                "PZDCguard" | "pzdcGuard" | "pzdcguard" | "PZDCGUARD" | "pzdc-guard" => {
+                    self.parse_pzdc_guard(child)
+                }
                 _ => {}
             }
         }
@@ -1698,6 +1709,23 @@ impl RcXml {
                 "duration" => {
                     if let Some(ms) = parse_duration_ms(text) {
                         self.burn_my_window_duration_ms = ms.min(MAX_BURN_DURATION_MS);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn parse_pzdc_guard(&mut self, node: Node) {
+        for c in node.children().filter(|n| n.is_element()) {
+            let text = c.text().unwrap_or("").trim();
+            match c.tag_name().name().to_ascii_lowercase().as_str() {
+                "gracefuldegradation" | "enabled" => {
+                    self.pzdc_guard_graceful_degradation = parse_bool(text, true);
+                }
+                "retryms" => {
+                    if let Ok(v) = text.parse::<u64>() {
+                        self.pzdc_guard_retry_ms = v.clamp(MIN_RETRY_MS, MAX_RETRY_MS);
                     }
                 }
                 _ => {}
@@ -3284,5 +3312,35 @@ mod tests {
         .unwrap();
         let actions = parse_actions(doc.root_element());
         assert_eq!(actions, vec![Action::Exit, Action::None]);
+    }
+
+    #[test]
+    fn pzdc_guard_section_defaults_overrides_and_aliases() {
+        let defaults = RcXml::default();
+        assert!(defaults.pzdc_guard_graceful_degradation);
+        assert_eq!(defaults.pzdc_guard_retry_ms, DEFAULT_RETRY_MS);
+
+        let parsed = merge(
+            r#"<gefach_config><PZDCguard>
+                <gracefulDegradation>no</gracefulDegradation>
+                <retryMs>3500</retryMs>
+            </PZDCguard></gefach_config>"#,
+        );
+        assert!(!parsed.pzdc_guard_graceful_degradation);
+        assert_eq!(parsed.pzdc_guard_retry_ms, 3500);
+
+        let alias = merge(
+            r#"<gefach_config><pzdcGuard>
+                <enabled>yes</enabled>
+                <retryMs>1</retryMs>
+            </pzdcGuard></gefach_config>"#,
+        );
+        assert!(alias.pzdc_guard_graceful_degradation);
+        assert_eq!(alias.pzdc_guard_retry_ms, MIN_RETRY_MS);
+
+        let clamp_hi = merge(
+            r#"<gefach_config><pzdc-guard><retryMs>999999999</retryMs></pzdc-guard></gefach_config>"#,
+        );
+        assert_eq!(clamp_hi.pzdc_guard_retry_ms, MAX_RETRY_MS);
     }
 }

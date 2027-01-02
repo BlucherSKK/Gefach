@@ -17,6 +17,7 @@
 pub mod burn;
 pub mod egl;
 pub mod gles;
+pub mod pool;
 pub mod software;
 mod splash;
 
@@ -311,6 +312,7 @@ fn emit_view_items(
     view: &mut View,
     is_active: bool,
     hide_content: bool,
+    pzdc: bool,
     theme: &crate::theme::Theme,
     rc: &crate::config::rcxml::RcXml,
     font: &crate::theme::font::FontRenderer,
@@ -335,7 +337,42 @@ fn emit_view_items(
     let client_size = view.display_client_size(theme, rc);
     let mut drew_frame = false;
 
-    if let Some(ssd) = view.ensure_ssd_cache(is_active, theme, rc, font) {
+    if pzdc {
+        // PZDCguard degraded decorations: solid border + solid titlebar, no
+        // shadows, rounded corners, gradients or per-window SSD textures.
+        if metrics.border_width > 0 || metrics.titlebar_height > 0 {
+            drew_frame = true;
+            let outer = view.outer_geometry(theme, rc);
+            let bw = metrics.border_width.max(0);
+            let th = metrics.titlebar_height.max(0);
+            let pzdc_wt = if is_active {
+                &theme.active
+            } else {
+                &theme.inactive
+            };
+            let outer_local = Rectangle::new(to_local(outer.loc), outer.size);
+            if bw > 0 {
+                push_solid_culled(
+                    items,
+                    viewport,
+                    outer_local,
+                    pzdc_wt.border.primary_color().to_color32f(),
+                );
+            }
+            if th > 0 {
+                let title_rect = Rectangle::new(
+                    Point::new(outer_local.loc.x + bw, outer_local.loc.y + bw),
+                    Size::new((outer_local.size.w - bw * 2).max(1), th),
+                );
+                push_solid_culled(
+                    items,
+                    viewport,
+                    title_rect,
+                    pzdc_wt.title_bg.color.to_color32f(),
+                );
+            }
+        }
+    } else if let Some(ssd) = view.ensure_ssd_cache(is_active, theme, rc, font) {
         if let Some((ref buf, offset, sz)) = ssd.titlebar {
             drew_frame = true;
             push_pixel_culled(
@@ -366,7 +403,12 @@ fn emit_view_items(
     } else {
         &theme.inactive
     };
-    if !shaded && metrics.border_width > 0 && client_size.h > 0 && !wt.border.needs_pixel_sides() {
+    if !pzdc
+        && !shaded
+        && metrics.border_width > 0
+        && client_size.h > 0
+        && !wt.border.needs_pixel_sides()
+    {
         drew_frame = true;
         let bw = metrics.border_width;
         let outer_w = (client_size.w + bw * 2).max(1);
@@ -479,6 +521,7 @@ pub fn collect_output_render_items(
         state.desktop_state_dirty = false;
         crate::protocols::shell::publish_desktop(state);
     }
+    state.sync_pzdc_guard_request();
     if state.xwayland_sync_dirty {
         state.xwayland_sync_dirty = false;
         crate::xwayland::sync_views(state);
@@ -515,7 +558,8 @@ pub fn collect_output_render_items(
 
     let now = Instant::now();
     let current_ws = state.workspaces.current;
-    let hide_floating = state.rc.disable_floating_render;
+    let pzdc = state.pzdc_guard_active();
+    let hide_floating = state.rc.disable_floating_render || pzdc;
     let moving_id = state.interactive_move.as_ref().map(|mv| mv.view_id);
     let drag_id = state.toplevel_drag_view;
 
@@ -617,10 +661,14 @@ pub fn collect_output_render_items(
                 let is_active = Some(view.id) == active_view_id;
                 let hide_content =
                     hides_dragged_content(hide_floating, moving_id, drag_id, view.id);
-                let live_burn = burn_animations.iter_mut().find(|anim| {
-                    matches!(anim.source, burn::BurnSource::LiveView(id) if id == view.id)
-                        && !anim.is_finished(now)
-                });
+                let live_burn = if pzdc {
+                    None
+                } else {
+                    burn_animations.iter_mut().find(|anim| {
+                        matches!(anim.source, burn::BurnSource::LiveView(id) if id == view.id)
+                            && !anim.is_finished(now)
+                    })
+                };
                 if let Some(anim) = live_burn {
                     let capture_rect = view.damage_bounds(theme, rc);
                     if capture_rect.size.w > 0 && capture_rect.size.h > 0 {
@@ -640,6 +688,7 @@ pub fn collect_output_render_items(
                                 view,
                                 is_active,
                                 hide_content,
+                                pzdc,
                                 theme,
                                 rc,
                                 font,
@@ -668,6 +717,7 @@ pub fn collect_output_render_items(
                     view,
                     is_active,
                     hide_content,
+                    pzdc,
                     theme,
                     rc,
                     font,
@@ -676,6 +726,9 @@ pub fn collect_output_render_items(
 
             // Closing burn-my-window animations stay on the layer where the window lived.
             for anim in burn_animations.iter() {
+                if pzdc {
+                    continue;
+                }
                 let burn::BurnSource::ClosedSnapshot(ref snap) = anim.source else {
                     continue;
                 };
@@ -761,9 +814,11 @@ pub fn collect_output_render_items(
     }
 
     // 10. Workspace switcher OSD
-    if let Some((ref buf, sz)) = state.workspaces.osd_buffer {
-        let pos = Point::new((out_geo.size.w - sz.w) / 2, (out_geo.size.h - sz.h) / 2);
-        push_pixel_culled(&mut items, viewport, buf.clone(), pos, sz);
+    if !pzdc {
+        if let Some((ref buf, sz)) = state.workspaces.osd_buffer {
+            let pos = Point::new((out_geo.size.w - sz.w) / 2, (out_geo.size.h - sz.h) / 2);
+            push_pixel_culled(&mut items, viewport, buf.clone(), pos, sz);
+        }
     }
 
     // 11. Window-switcher outline on every output the selected window intersects.
@@ -774,7 +829,16 @@ pub fn collect_output_render_items(
         let osd = state.cycle.as_ref().and_then(|cycle| {
             cycle.osd_buffer.as_ref().map(|(buf, sz)| {
                 let pos = Point::new((out_geo.size.w - sz.w) / 2, (out_geo.size.h - sz.h) / 2);
-                (buf.clone(), pos, *sz, cycle.thumbs.as_slice())
+                (
+                    buf.clone(),
+                    pos,
+                    *sz,
+                    if pzdc {
+                        &[][..]
+                    } else {
+                        cycle.thumbs.as_slice()
+                    },
+                )
             })
         });
         if let Some((buf, pos, sz, thumbs)) = osd {
@@ -801,6 +865,11 @@ pub fn collect_output_render_items(
     }
     if show_cursor && !state.cursor_hidden {
         push_cursor(&mut items, state, out_loc, viewport);
+    }
+    if state.sync_pzdc_guard_request() {
+        // An allocation failed while building this frame: enter PZDCguard and
+        // schedule a redraw so the degraded scene is painted immediately.
+        state.mark_all_outputs_dirty();
     }
 
     items
@@ -916,7 +985,7 @@ fn push_boot_splash(
     viewport: Rectangle<i32, Logical>,
     out_size: Size<i32, Logical>,
 ) {
-    if !state.boot_splash {
+    if !state.boot_splash || state.pzdc_guard_active() {
         return;
     }
     if scene_has_client_buffer(items) {

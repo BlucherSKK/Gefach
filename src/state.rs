@@ -63,6 +63,7 @@ use crate::output::wlr_output_mgmt::{
 use crate::protocols::LabwcExt;
 use crate::protocols::image_copy_capture::ImageCopyCaptureState;
 use crate::protocols::screencopy::ScreencopyState;
+use crate::pzdc_guard::{PZDC_NOTIFICATION, PzdcGuardState};
 use crate::render::burn::{
     BurnAnimation, BurnDirection, BurnSource, BurnSurfacePart, BurnWindowSnapshot,
 };
@@ -215,6 +216,8 @@ pub struct GefachState {
     pub burn_animations: Vec<BurnAnimation>,
     pub keybinds_inhibited: bool,
     pub cascade_counter: usize,
+    /// PZDCguard degraded mode state.
+    pub pzdc_guard: PzdcGuardState,
 
     // Keyboard layout & modifier-chord tracking
     pub active_layout_index: usize,
@@ -383,6 +386,7 @@ impl GefachState {
             burn_animations: Vec::new(),
             keybinds_inhibited: false,
             cascade_counter: 0,
+            pzdc_guard: PzdcGuardState::new(),
             active_layout_index: 0,
             mod_chord_peak: Modifiers::empty(),
             mod_chord_dirty: false,
@@ -447,7 +451,7 @@ impl GefachState {
     /// Step the donut by the time since the previous call. Speed stays the same
     /// whether the output paints at 60 Hz or the loop wakes late.
     pub fn advance_boot_splash(&mut self) {
-        if !self.boot_splash {
+        if !self.boot_splash || self.pzdc_guard_active() {
             return;
         }
         let now = Instant::now();
@@ -543,11 +547,111 @@ impl GefachState {
         self.mark_all_outputs_dirty();
     }
 
+    pub fn pzdc_guard_active(&self) -> bool {
+        self.pzdc_guard.is_active()
+    }
+
+    fn new_snap_preview(
+        &self,
+        edge: crate::view::snap::SnapEdge,
+        target: Rectangle<i32, Logical>,
+    ) -> SnapPreview {
+        if self.pzdc_guard_active() {
+            SnapPreview::settled(edge, target)
+        } else {
+            SnapPreview::start(edge, target, Instant::now(), &self.rc)
+        }
+    }
+
+    /// Enter PZDCguard degraded mode. `forced` keeps it active until debug nopzdc.
+    pub fn enter_pzdc_guard(&mut self, reason: &str, forced: bool) -> bool {
+        let now = Instant::now();
+        if self.pzdc_guard.is_active() {
+            if forced {
+                self.pzdc_guard.activate(now, self.rc.pzdc_guard_retry_ms, true);
+            }
+            return false;
+        }
+        let transitioned = self.pzdc_guard.activate(now, self.rc.pzdc_guard_retry_ms, forced);
+        if !transitioned {
+            return false;
+        }
+        info!("PZDCguard activated ({reason}); rendering in degraded mode");
+        self.burn_animations.clear();
+        if let Some(preview) = self.snap_preview.as_mut() {
+            preview.animation_done = true;
+        }
+        if let Some(cycle) = self.cycle.as_mut() {
+            cycle.preview = false;
+            cycle.thumbs.clear();
+            cycle.style = crate::config::rcxml::WindowSwitcherOsdStyle::Classic;
+            cycle.osd_buffer = None;
+        }
+        let texture = crate::pzdc_guard::baked_texture()
+            .map(|tex| (tex.pixels.as_slice(), tex.width, tex.height));
+        self.dockapps.set_pzdc_guard(true, &self.theme, texture);
+        crate::config::session::notify_session(PZDC_NOTIFICATION);
+        self.mark_all_outputs_dirty();
+        true
+    }
+
+    /// Leave PZDCguard degraded mode.
+    pub fn exit_pzdc_guard(&mut self) -> bool {
+        let transitioned = self.pzdc_guard.deactivate();
+        if !transitioned {
+            return false;
+        }
+        info!("PZDCguard deactivated; restoring normal rendering");
+        self.dockapps.set_pzdc_guard(false, &self.theme, None);
+        self.mark_all_outputs_dirty();
+        true
+    }
+
+    /// Debug control: force PZDCguard on (`pzdc`) or leave it (`nopzdc`).
+    pub fn force_pzdc_guard(&mut self, active: bool) {
+        if active {
+            if self.pzdc_guard.is_active() {
+                self.pzdc_guard.activate(Instant::now(), self.rc.pzdc_guard_retry_ms, true);
+            } else {
+                self.enter_pzdc_guard("debug pzdc", true);
+            }
+        } else if self.pzdc_guard.is_active() {
+            self.exit_pzdc_guard();
+        } else {
+            self.pzdc_guard.deactivate();
+        }
+        self.mark_all_outputs_dirty();
+    }
+
+    pub(crate) fn sync_pzdc_guard_request(&mut self) -> bool {
+        let requested = crate::pzdc_guard::take_pzdc_guard_request();
+        if requested && self.rc.pzdc_guard_graceful_degradation {
+            self.enter_pzdc_guard("allocation failure", false)
+        } else {
+            false
+        }
+    }
+
+    fn tick_pzdc_guard(&mut self, now: Instant) -> bool {
+        let mut redraw = self.sync_pzdc_guard_request();
+        if self.pzdc_guard.retry_due(now) {
+            if crate::pzdc_guard::recovery_ready() {
+                redraw |= self.exit_pzdc_guard();
+            } else {
+                self.pzdc_guard.schedule_retry(now, self.rc.pzdc_guard_retry_ms);
+            }
+        }
+        redraw
+    }
+
     pub fn snap_preview_animating_rect(&self) -> Option<Rectangle<i32, Logical>> {
         self.snap_preview.filter(|p| !p.animation_done).map(|p| p.target)
     }
 
     pub fn next_timer_wait(&self) -> Option<Duration> {
+        if crate::pzdc_guard::has_pzdc_guard_request() {
+            return Some(Duration::ZERO);
+        }
         let now = Instant::now();
         let mut wait: Option<Duration> = None;
         if let Some(d) = self.workspaces.osd_remaining(now) {
@@ -568,6 +672,10 @@ impl GefachState {
         }
         if let Some(d) = self.dockapps.next_tick_wait(now) {
             wait = Some(wait.map_or(d, |cur| cur.min(d)));
+        }
+        if let Some(at) = self.pzdc_guard.next_retry_at() {
+            let rem = at.saturating_duration_since(now);
+            wait = Some(wait.map_or(rem, |cur| cur.min(rem)));
         }
         wait
     }
@@ -1021,6 +1129,11 @@ impl GefachState {
         self.dock_drag = None;
         self.pending_dock_press = None;
         self.dockapps.load_from_config(&self.rc, &self.theme, &self.font);
+        if self.pzdc_guard_active() {
+            let texture = crate::pzdc_guard::baked_texture()
+                .map(|tex| (tex.pixels.as_slice(), tex.width, tex.height));
+            self.dockapps.set_pzdc_guard(true, &self.theme, texture);
+        }
         self.cursor_manager.reload();
         self.workspaces.reconfigure(&self.rc);
         self.dismiss_menu();
@@ -1248,6 +1361,12 @@ impl GefachState {
     }
 
     pub fn maybe_start_burn_open(&mut self, view_id: u64) {
+        if self.pzdc_guard_active() {
+            if let Some(idx) = self.view_index_by_id(view_id) {
+                self.views[idx].burn_opened = true;
+            }
+            return;
+        }
         let Some(idx) = self.view_index_by_id(view_id) else {
             return;
         };
@@ -1298,7 +1417,10 @@ impl GefachState {
     }
 
     pub fn capture_view_burn_snapshot(&mut self, idx: usize) -> Option<BurnWindowSnapshot> {
-        if !self.rc.burn_my_window_enable_on_close || self.rc.burn_my_window_duration_ms == 0 {
+        if self.pzdc_guard_active()
+            || !self.rc.burn_my_window_enable_on_close
+            || self.rc.burn_my_window_duration_ms == 0
+        {
             return None;
         }
         let current_ws = self.workspaces.current;
@@ -1433,7 +1555,10 @@ impl GefachState {
     }
 
     pub fn capture_closing_burn_for_surface(&mut self, surface: &WlSurface) {
-        if !self.rc.burn_my_window_enable_on_close || self.rc.burn_my_window_duration_ms == 0 {
+        if self.pzdc_guard_active()
+            || !self.rc.burn_my_window_enable_on_close
+            || self.rc.burn_my_window_duration_ms == 0
+        {
             return;
         }
         let Some(idx) = self.view_index_by_surface(surface) else {
@@ -1454,7 +1579,10 @@ impl GefachState {
         self.burn_animations
             .retain(|anim| !matches!(anim.source, BurnSource::LiveView(id) if id == view_id));
         let pending = self.views[idx].pending_close_burn.take();
-        if !self.rc.burn_my_window_enable_on_close || self.rc.burn_my_window_duration_ms == 0 {
+        if self.pzdc_guard_active()
+            || !self.rc.burn_my_window_enable_on_close
+            || self.rc.burn_my_window_duration_ms == 0
+        {
             return;
         }
         let snapshot = pending.or_else(|| self.capture_view_burn_snapshot(idx));
@@ -2414,7 +2542,7 @@ impl GefachState {
                         let target = snap_outer_geometry(edge, usable, self.rc.gap);
                         match self.snap_preview {
                             Some(prev) if prev.edge == edge && prev.target == target => Some(prev),
-                            _ => Some(SnapPreview::start(edge, target, Instant::now(), &self.rc)),
+                            _ => Some(self.new_snap_preview(edge, target)),
                         }
                     }
                     None => None,
@@ -2787,7 +2915,7 @@ impl GefachState {
             let edge = dock_snap_edge(best_pos);
             self.snap_preview = match self.snap_preview {
                 Some(prev) if prev.edge == edge && prev.target == target_rect => Some(prev),
-                _ => Some(SnapPreview::start(edge, target_rect, Instant::now(), &self.rc)),
+                _ => Some(self.new_snap_preview(edge, target_rect)),
             };
         } else {
             drag.has_candidate = false;
@@ -3734,8 +3862,13 @@ impl GefachState {
                     let (entries, active_index) = self.switcher_entries_for_current_workspace();
                     let opener = self.switcher_opener_mods();
                     let restore = self.switcher_restore_snapshot();
-                    let style = self.rc.switcher_osd_style;
-                    let preview = self.rc.switcher_preview;
+                    let pzdc = self.pzdc_guard_active();
+                    let style = if pzdc {
+                        crate::config::rcxml::WindowSwitcherOsdStyle::Classic
+                    } else {
+                        self.rc.switcher_osd_style
+                    };
+                    let preview = !pzdc && self.rc.switcher_preview;
                     let unshade = self.rc.switcher_unshade;
                     self.cycle = CycleState::start_with_active(
                         entries,
@@ -4253,8 +4386,12 @@ impl GefachState {
             crate::config::session::notify_session("Reconfigured");
         }
         let mut redraw = self.workspaces.clear_expired_osd();
+        let now = Instant::now();
+        redraw |= self.tick_pzdc_guard(now);
         redraw |= self.prune_dead_views();
-        redraw |= self.tick_burn_animations(Instant::now());
+        if !self.pzdc_guard_active() {
+            redraw |= self.tick_burn_animations(now);
+        }
         let dock_dirty_outputs = self.dockapps.tick(Instant::now(), &self.theme);
         let had_dock_redraw = !dock_dirty_outputs.is_empty();
         let mut any_layer_pruned = false;
