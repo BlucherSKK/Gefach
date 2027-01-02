@@ -411,22 +411,41 @@ sudo ./install.sh          # или: ./install.sh --user-only
 
 <table>
   <tr>
-    <td align="center" width="25%"><img src="docs/dockapps/gfclock.gif" alt="gfclock" width="96" /><br /><code>gfclock</code></td>
-    <td align="center" width="25%"><img src="docs/dockapps/gfsystemtray.gif" alt="gfsystemtray" width="96" /><br /><code>gfsystemtray</code></td>
-    <td align="center" width="25%"><img src="docs/dockapps/gflayout.gif" alt="gflayout" width="96" /><br /><code>gflayout</code></td>
-    <td align="center" width="25%"><img src="docs/dockapps/gfmix.gif" alt="gfmix" width="96" /><br /><code>gfmix</code></td>
+    <td align="center" width="25%"><img src="docs/dockapps/gfclock.gif" alt="gfclock" width="128" /><br /><code>gfclock</code></td>
+    <td align="center" width="25%"><img src="docs/dockapps/gfsystemtray.gif" alt="gfsystemtray" width="128" /><br /><code>gfsystemtray</code></td>
+    <td align="center" width="25%"><img src="docs/dockapps/gflayout.gif" alt="gflayout" width="128" /><br /><code>gflayout</code></td>
+    <td align="center" width="25%"><img src="docs/dockapps/gfmix-volume.gif" alt="gfmix-volume" width="128" /><br /><code>gfmix type="volume"</code></td>
   </tr>
   <tr>
-    <td align="center" width="25%"><img src="docs/dockapps/gfeyes.gif" alt="gfeyes" width="96" /><br /><code>gfeyes</code></td>
-    <td align="center" width="25%"><img src="docs/dockapps/gfscreensaver.gif" alt="gfscreensaver" width="96" /><br /><code>gfscreensaver</code></td>
-    <td align="center" width="25%"><img src="docs/dockapps/gfinfo.gif" alt="gfinfo" width="96" /><br /><code>gfinfo</code></td>
+    <td align="center" width="25%"><img src="docs/dockapps/gfmix-microphone.gif" alt="gfmix-microphone" width="128" /><br /><code>gfmix type="microphone"</code></td>
+    <td align="center" width="25%"><img src="docs/dockapps/gfeyes-default.gif" alt="gfeyes-default" width="128" /><br /><code>gfeyes</code></td>
+    <td align="center" width="25%"><img src="docs/dockapps/gfeyes-furry-girl.gif" alt="gfeyes-furry-girl" width="128" /><br /><code>gfeyes theme="furry-girl"</code><br /><a href="https://github.com/BlucherSKK/Gefach/tree/main/data/eyes/furry-girl">скачать с GitHub</a></td>
+    <td align="center" width="25%"><img src="docs/dockapps/gfscreensaver-gears.gif" alt="gfscreensaver-gears" width="128" /><br /><code>gfscreensaver style="gears"</code></td>
+  </tr>
+  <tr>
+    <td align="center" width="25%"><img src="docs/dockapps/gfscreensaver-donut.gif" alt="gfscreensaver-donut" width="128" /><br /><code>gfscreensaver style="donut"</code></td>
+    <td align="center" width="25%"><img src="docs/dockapps/gfscreensaver-snow.gif" alt="gfscreensaver-snow" width="128" /><br /><code>gfscreensaver style="snow"</code></td>
+    <td align="center" width="25%"><img src="docs/dockapps/gfinfo-net-load.gif" alt="gfinfo-net-load" width="128" /><br /><code>gfinfo net-load</code></td>
+    <td align="center" width="25%"><img src="docs/dockapps/gfinfo-cpu-temp.gif" alt="gfinfo-cpu-temp" width="128" /><br /><code>gfinfo cpu-temp</code></td>
+  </tr>
+  <tr>
+    <td align="center" width="25%"><img src="docs/dockapps/gfinfo-cpu-temp-f.gif" alt="gfinfo-cpu-temp-f" width="128" /><br /><code>gfinfo cpu-temp °F</code></td>
+    <td align="center" width="25%"><img src="docs/dockapps/gfinfo-gpu-temp.gif" alt="gfinfo-gpu-temp" width="128" /><br /><code>gfinfo gpu-temp</code></td>
+    <td align="center" width="25%"><img src="docs/dockapps/gfinfo-gpu-temp-f.gif" alt="gfinfo-gpu-temp-f" width="128" /><br /><code>gfinfo gpu-temp °F</code></td>
+    <td align="center" width="25%"><img src="docs/dockapps/gfinfo-cpu-load.gif" alt="gfinfo-cpu-load" width="128" /><br /><code>gfinfo cpu-load</code></td>
+  </tr>
+  <tr>
+    <td align="center" width="25%"><img src="docs/dockapps/gfinfo-gpu-load.gif" alt="gfinfo-gpu-load" width="128" /><br /><code>gfinfo gpu-load</code></td>
+    <td align="center" width="25%"><img src="docs/dockapps/gfinfo-ram-load.gif" alt="gfinfo-ram-load" width="128" /><br /><code>gfinfo ram-load</code></td>
+    <td align="center" width="25%"><img src="docs/dockapps/gfinfo-vram-load.gif" alt="gfinfo-vram-load" width="128" /><br /><code>gfinfo vram-load</code></td>
+    <td align="center" width="25%"><img src="docs/dockapps/gfinfo-sandwich.gif" alt="gfinfo-sandwich" width="128" /><br /><code>gfinfo sandwich</code></td>
   </tr>
 </table>
 
 - `gfclock` — часы с 7-сегментным LCD и календарём в духе `wmclock` (`format="24h|12h"`, клик переключает 24ч/12ч). Число дня стоит слева по вертикальному центру, справа месяц над днём недели.
 - `gfsystemtray` — системный трей SNI в духе `wmsystemtray` на том же плоском фоне и врезной фаске, что и остальные докапы. Не больше четырёх иконок сеткой 2×2, остальные обрезаются. Иконки берутся как в трее Waybar: `IconName` (файл, затем `IconThemePath`, затем тема), иначе самый крупный `IconPixmap`, плюс оверлей в углу. `Status=Passive` скрыт. Если свойства не прочитались, остаётся прошлая иконка, пока сервис владеет именем на шине. Краткое исчезновение из списка watcher тоже не убирает иконку сразу. Клик активирует иконку под курсором.
 - `gfinfo` — один график в колодце `wmifinfo`. `metric` (или то же имя в `interface`): `net-load` (по умолчанию: приём вверх от середины, передача вниз; имя сетевого интерфейса в `interface` и клик переключают его), `cpu-temp`, `gpu-temp`, `cpu-load`, `gpu-load`, `ram-load`, `vram-load`. Заголовок — это имя метрики. Остальные метрики идут столбцами снизу вверх. Нагрузка — по шкале 0–100. Температура по умолчанию в Цельсиях (`unit="c"`); `unit="f"` показывает Фаренгейты. Режим «бутерброда» (`mode="sandwich"`, `sandwich="yes"`, `metric="all"` или список через запятую `metric="cpu-load,ram-load,gpu-temp"`) продолжает опрашивать все выбранные метрики, но показывает только текущую: ПКМ — следующая метрика, ЛКМ — предыдущая метрика, колесо прокрутки меняет сетевой интерфейс на `net-load`.
-- `gfeyes` — глаза в духе `wmeyes`, следящие за курсором и периодически моргающие. `theme="name"` берёт папку, как тема курсора: `~/.local/share/gefach/eyes/<name>/`, `~/.config/gefach/eyes/<name>/`, затем `gefach/eyes/<name>/` в `XDG_DATA_DIRS`. В папке `theme.xml`. `<background color>` — ровный цвет под зрачками. У каждого `<eye pupil size>` свой PNG и кривая `<curve rest>` из точек `<point x y>`. В покое зрачок стоит на `rest` (0..1 по длине пути) и едет к тому концу, куда смотрит курсор. `<top file>` — слой над зрачками, прозрачный в глазницах. `<frames>` перечисляет анимацию. Каждый `<frame file delay>` на `delay` миллисекунд заменяет этот верхний слой; без `delay` это 80. Кадров может быть больше трёх. Пока анимация не запущена, на плитке цвет, зрачки и верхний слой. `every` (также `interval` и `frequency`) — сколько секунд это длится, прежде чем кадры один раз проиграются. По умолчанию 15. `0` или `off` ждут клика. Клик запускает тот же проход. `default` оставляет встроенные глаза, они `every` не читают. Папка со старым `animation.gif`, дугой `<arc>` у каждого глаза и `mask.svg` играет по-прежнему: GIF под зрачками, маска их закрывает. В репозитории остаётся тема `data/eyes/furry-girl/`. Как создавать цветовые стили и картиночные темы — см. [Свои стили gfeyes](docs/gfeyes-styles.ru.md).
+- `gfeyes` — глаза в духе `wmeyes`, следящие за курсором и периодически моргающие. `theme="name"` берёт папку, как тема курсора: `~/.local/share/gefach/eyes/<name>/`, `~/.config/gefach/eyes/<name>/`, затем `gefach/eyes/<name>/` в `XDG_DATA_DIRS`. В папке `theme.xml`. `<background color>` — ровный цвет под зрачками. У каждого `<eye pupil size>` свой PNG и кривая `<curve rest>` из точек `<point x y>`. В покое зрачок стоит на `rest` (0..1 по длине пути) и едет к тому концу, куда смотрит курсор. `<top file>` — слой над зрачками, прозрачный в глазницах. `<frames>` перечисляет анимацию. Каждый `<frame file delay>` на `delay` миллисекунд заменяет этот верхний слой; без `delay` это 80. Кадров может быть больше трёх. Пока анимация не запущена, на плитке цвет, зрачки и верхний слой. `every` (также `interval` и `frequency`) — сколько секунд это длится, прежде чем кадры один раз проиграются. По умолчанию 15. `0` или `off` ждут клика. Клик запускает тот же проход. `default` оставляет встроенные глаза, они `every` не читают. Папка со старым `animation.gif`, дугой `<arc>` у каждого глаза и `mask.svg` играет по-прежнему: GIF под зрачками, маска их закрывает. В репозитории остаётся тема `data/eyes/furry-girl/` — её можно скачать с [GitHub](https://github.com/BlucherSKK/Gefach/tree/main/data/eyes/furry-girl). Как создавать цветовые стили и картиночные темы — см. [Свои стили gfeyes](docs/gfeyes-styles.ru.md).
 - `gfscreensaver` (алиас `gfsreensaver`) — живой мини-скринсейвер в духе `wmxss`, рисуемый в рантайме (`style="gears|donut|snow"`: объёмные шестерни с толщиной и светом, ASCII-бублик, падающий снег; ЛКМ меняет стиль, ПКМ ставит на паузу).
 - `gfmix` — микшер в духе `wmix` (ручка и LED-шкала через `wpctl`/`pactl`/`amixer`). `type="volume"` (по умолчанию) управляет громкостью вывода, `type="microphone"` — громкостью ввода по умолчанию и показывает над ручкой `МИКРО` вместо `ЗВУК` (в английской версии `MIC` вместо `VOL`). `step="5"`, колесо меняет уровень, ПКМ или клик по заголовку переключает mute.
 - `gflayout` — индикатор раскладки клавиатуры, читающий IPC-сокет раскладок (`socket="..."`, иначе `GEFACH_LAYOUT_SOCKET`, `XDG_RUNTIME_DIR/gefach-layout.sock` или `/tmp/gefach-layout-<uid>.sock`). Показывает короткий код активной раскладки (до четырёх символов) в тёмном колодце и подписи `CAPS` / `NUM` внизу, которые загораются янтарным при активных Caps Lock / Num Lock (иначе тусклые). ЛКМ просит следующую раскладку, ПКМ — предыдущую, колесо тоже переключает. В JSON-строке IPC-сокета раскладок есть `"capslock": true|false` и `"numlock": true|false`; смена любого лока рассылается сразу.
