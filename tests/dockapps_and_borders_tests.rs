@@ -738,3 +738,66 @@ fn gflayout_follows_layout_ipc_socket_and_clicks_cycle() {
 
     state.dockapps.clear();
 }
+
+#[test]
+fn dockapp_tick_marks_only_its_output_dirty() {
+    let dock_dir = find_dockapp_dir();
+    if !dock_dir.join("libgefach_dockapp_gfscreensaver.so").is_file() {
+        eprintln!(
+            "Skipping per-output dockapp tick test because the module is not built yet in {}",
+            dock_dir.display()
+        );
+        return;
+    }
+    unsafe {
+        std::env::set_var("GEFACH_DOCKAPP_DIR", &dock_dir);
+    }
+
+    let xml = r#"
+    <gefach_config>
+      <dockapps enabled="yes" size="64">
+        <dockapp name="gfscreensaver" style="gears" />
+      </dockapps>
+    </gefach_config>
+    "#;
+    let (display, mut state, _tmp) = make_state_with_config(xml);
+    let mode = OutputModeInfo {
+        width: 1280,
+        height: 720,
+        refresh_mhz: 60_000,
+        preferred: true,
+    };
+    let out2 = OutputState::new(
+        &display.handle(),
+        "HEADLESS-2".to_string(),
+        "Second Output".to_string(),
+        (320, 180),
+        Subpixel::Unknown,
+        vec![mode],
+        mode,
+        Point::new(1280, 0),
+        Transform::Normal,
+        1.0,
+        false,
+    );
+    state.outputs.push(out2);
+    state.refresh_outputs_and_notify();
+
+    // Let the initial worker frame arrive, consume it, and clear both outputs.
+    std::thread::sleep(Duration::from_millis(150));
+    let _ = state.tick_timers();
+    state.clear_output_redraw(0);
+    state.clear_output_redraw(1);
+    assert!(!state.output_needs_redraw(0));
+    assert!(!state.output_needs_redraw(1));
+
+    // Force a fresh screensaver frame and wait for the worker result.
+    let _ = state.dockapps.tick(Instant::now() + Duration::from_secs(2), &state.theme);
+    std::thread::sleep(Duration::from_millis(150));
+    assert!(state.tick_timers());
+    assert!(state.output_needs_redraw(0), "dock output must be repainted");
+    assert!(
+        !state.output_needs_redraw(1),
+        "unrelated output must not be repainted for a dockapp update"
+    );
+}

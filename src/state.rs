@@ -4255,7 +4255,8 @@ impl GefachState {
         let mut redraw = self.workspaces.clear_expired_osd();
         redraw |= self.prune_dead_views();
         redraw |= self.tick_burn_animations(Instant::now());
-        redraw |= self.dockapps.tick(Instant::now(), &self.theme);
+        let dock_dirty_outputs = self.dockapps.tick(Instant::now(), &self.theme);
+        let had_dock_redraw = !dock_dirty_outputs.is_empty();
         let mut any_layer_pruned = false;
         for out in &mut self.outputs {
             if out.layer_map.prune_dead() {
@@ -4278,8 +4279,12 @@ impl GefachState {
         }
         if redraw {
             self.mark_all_outputs_dirty();
+        } else {
+            for output_index in dock_dirty_outputs {
+                self.mark_output_dirty(output_index);
+            }
         }
-        redraw
+        redraw || had_dock_redraw
     }
 
     pub fn find_output_by_wl(

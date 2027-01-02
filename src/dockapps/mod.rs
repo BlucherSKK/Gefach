@@ -443,18 +443,25 @@ impl DockappManager {
         self.hit_test_panel(pos).map(|(_, tile_idx, local)| (tile_idx, local))
     }
 
-    pub fn tick(&mut self, now: Instant, theme: &Theme) -> bool {
+    /// Advance every visible dockapp. Returns the output indices whose panels
+    /// changed, so the compositor can repaint only those outputs.
+    pub fn tick(&mut self, now: Instant, theme: &Theme) -> Vec<usize> {
         if self.panels.is_empty() {
-            return false;
+            return Vec::new();
         }
-        let mut any_changed = false;
+        let mut dirty_outputs = Vec::new();
+        let mut mark_output = |idx: usize| {
+            if !dirty_outputs.contains(&idx) {
+                dirty_outputs.push(idx);
+            }
+        };
         if let Some(ref pool) = self.pool {
             while let Ok(res) = pool.result_rx.try_recv() {
                 'search: for panel in &mut self.panels {
                     if let Some(inst) = panel.instances.iter_mut().find(|i| i.id == res.instance_id)
                     {
                         if inst.on_task_result(res.task_id, &res.data) {
-                            any_changed = true;
+                            mark_output(panel.output_index);
                         }
                         break 'search;
                     }
@@ -467,17 +474,21 @@ impl DockappManager {
                 continue;
             }
             let tile_size = panel.config.size;
+            let mut panel_changed = false;
             for inst in &mut panel.instances {
                 if inst.tick(now, now_ms) {
-                    any_changed = true;
+                    panel_changed = true;
                 }
                 if inst.is_dirty() {
                     inst.render_tile(theme, tile_size);
-                    any_changed = true;
+                    panel_changed = true;
                 }
             }
+            if panel_changed {
+                mark_output(panel.output_index);
+            }
         }
-        any_changed
+        dirty_outputs
     }
 
     pub fn next_tick_wait(&self, now: Instant) -> Option<Duration> {

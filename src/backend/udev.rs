@@ -123,6 +123,11 @@ struct FrontBuffer {
     _fb: framebuffer::Handle,
 }
 
+/// Keep a timed-out retired scanout buffer alive this long before dropping it.
+const RETIRED_FRONT_GRACE: Duration = Duration::from_millis(250);
+/// Warn when the main loop is delayed by CPU starvation or a slow operation.
+const MAIN_LOOP_STALL: Duration = Duration::from_millis(50);
+
 struct CrtcSurface {
     output_name: String,
     output_index: usize,
@@ -138,6 +143,10 @@ struct CrtcSurface {
     fb_cache: HashMap<usize, framebuffer::Handle>,
     current_front: Option<FrontBuffer>,
     pending_front: Option<FrontBuffer>,
+    /// Old scanout buffers kept until a confirmed flip or grace deadline.
+    retired_fronts: Vec<(FrontBuffer, Instant)>,
+    /// Last time a missing page-flip event was logged for this output.
+    last_flip_timeout_log: Option<Instant>,
     pending_vblank: bool,
     /// When `pending_vblank` was set. A missing page-flip event must not park
     /// the output: Electron stops painting if the frame callback never arrives.
@@ -177,6 +186,8 @@ impl Drop for GpuBackend {
         for surf in self.surfaces.values_mut() {
             let cur_fb = surf.current_front.take();
             let pend_fb = surf.pending_front.take();
+            let retired = std::mem::take(&mut surf.retired_fronts);
+            drop(retired);
             drop(pend_fb);
             drop(cur_fb);
             for (_, fb) in surf.fb_cache.drain() {
@@ -682,6 +693,8 @@ fn open_gpu(
                 fb_cache: HashMap::new(),
                 current_front: None,
                 pending_front: None,
+                retired_fronts: Vec::new(),
+                last_flip_timeout_log: None,
                 pending_vblank: false,
                 vblank_since: None,
                 needs_modeset: true,
@@ -746,6 +759,7 @@ fn handle_pending_output_reconfig(data: &mut UdevData) {
                         let _ = gpu.egl.make_current(new_egl);
                         drop(surf.pending_front.take());
                         drop(surf.current_front.take());
+                        surf.retired_fronts.clear();
                         for (_, fb) in surf.fb_cache.drain() {
                             let _ = gpu.card.destroy_framebuffer(fb);
                         }
@@ -994,6 +1008,8 @@ fn drain_drm_events(gpu: &mut GpuBackend) {
                         if let Some(new_front) = surf.pending_front.take() {
                             let _old = surf.current_front.replace(new_front);
                             drop(_old);
+                            // A confirmed flip retires every older scanout buffer too.
+                            surf.retired_fronts.clear();
                         }
                     }
                 }
@@ -1019,6 +1035,9 @@ fn render_output_surface(data: &mut UdevData, gpu_idx: usize, crtc_h: crtc::Hand
         let Some(surf) = gpu.surfaces.get_mut(&crtc_h) else {
             return;
         };
+        surf.retired_fronts.retain(|(_, retired_at)| {
+            now.saturating_duration_since(*retired_at) < RETIRED_FRONT_GRACE
+        });
         let has_capture =
             data.state.screencopy.pending.iter().any(|p| p.output_name == surf.output_name)
                 || data.state.image_copy.pending.iter().any(|p| p.output_name == surf.output_name)
@@ -1033,9 +1052,27 @@ fn render_output_surface(data: &mut UdevData, gpu_idx: usize, crtc_h: crtc::Hand
         if surf.pending_vblank
             && now >= page_flip_deadline(surf.vblank_since.unwrap_or(now), interval)
         {
-            debug!("page-flip event missing on {}, painting again", surf.output_name);
+            let elapsed_ms = surf
+                .vblank_since
+                .map(|started| now.saturating_duration_since(started).as_millis())
+                .unwrap_or(0);
+            if surf
+                .last_flip_timeout_log
+                .is_none_or(|last| now.saturating_duration_since(last) >= Duration::from_secs(1))
+            {
+                warn!(
+                    "page-flip event missing on {} after {} ms, painting again",
+                    surf.output_name, elapsed_ms
+                );
+                surf.last_flip_timeout_log = Some(now);
+            }
             if let Some(front) = surf.pending_front.take() {
-                surf.current_front = Some(front);
+                if let Some(old) = surf.current_front.replace(front) {
+                    surf.retired_fronts.push((old, now));
+                    while surf.retired_fronts.len() > 2 {
+                        surf.retired_fronts.remove(0);
+                    }
+                }
             }
             surf.pending_vblank = false;
             surf.vblank_since = None;
@@ -1865,8 +1902,10 @@ pub fn run_udev(
     }
 
     info!("DRM/KMS event loop running ({} active GPU(s))", data.gpus.len());
+    let mut last_stall_warn: Option<Instant> = None;
 
     while data.state.running {
+        let loop_start = Instant::now();
         let _ = data.seat.lock().unwrap().dispatch(0);
         if let Some(pause) = data.pending_pause.lock().unwrap().take() {
             if pause && data.active {
@@ -1946,6 +1985,14 @@ pub fn run_udev(
 
         let _ = data.display.flush_clients();
 
+        let work_elapsed = loop_start.elapsed();
+        if work_elapsed >= MAIN_LOOP_STALL
+            && last_stall_warn.is_none_or(|last| last.elapsed() >= Duration::from_secs(1))
+        {
+            warn!("Gefach main loop work took {} ms", work_elapsed.as_millis());
+            last_stall_warn = Some(Instant::now());
+        }
+
         let now = Instant::now();
         let redraw_wait = data
             .gpus
@@ -1977,7 +2024,17 @@ pub fn run_udev(
         let timer_wait = data.state.next_timer_wait();
         let next_wait = [redraw_wait, vblank_wait, timer_wait].into_iter().flatten().min();
 
+        let dispatch_start = Instant::now();
         event_loop.dispatch(next_wait, &mut data)?;
+        if let Some(requested_wait) = next_wait {
+            let overshoot = dispatch_start.elapsed().saturating_sub(requested_wait);
+            if overshoot >= MAIN_LOOP_STALL
+                && last_stall_warn.is_none_or(|last| last.elapsed() >= Duration::from_secs(1))
+            {
+                warn!("Gefach main loop wake-up delayed by {} ms", overshoot.as_millis());
+                last_stall_warn = Some(Instant::now());
+            }
+        }
     }
 
     Ok(())
