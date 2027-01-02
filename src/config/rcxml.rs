@@ -1930,7 +1930,12 @@ fn parse_dockapp_entry(node: Node) -> Option<DockappEntryConfig> {
 
 fn parse_duration_ms(raw: &str) -> Option<u64> {
     let trimmed = raw.trim();
-    let num = if trimmed.len() >= 2 && trimmed[trimmed.len() - 2..].eq_ignore_ascii_case("ms") {
+    let bytes = trimmed.as_bytes();
+    let suffix = bytes.get(bytes.len().saturating_sub(2)..);
+    let split = bytes.len() >= 2
+        && suffix.is_some_and(|s| s.eq_ignore_ascii_case(b"ms"))
+        && trimmed.is_char_boundary(bytes.len() - 2);
+    let num = if split {
         trimmed[..trimmed.len() - 2].trim()
     } else {
         trimmed
@@ -1994,6 +1999,16 @@ mod tests {
         let mut rc = RcXml::default();
         rc.merge_xml(xml).expect("xml");
         rc
+    }
+
+    #[test]
+    fn duration_parser_handles_multibyte_text_without_panicking() {
+        assert_eq!(parse_duration_ms("600ms"), Some(600));
+        assert_eq!(parse_duration_ms("600 MS"), Some(600));
+        assert_eq!(parse_duration_ms("€"), None);
+        assert_eq!(parse_duration_ms("12é"), None);
+        assert_eq!(parse_duration_ms("10мс"), None);
+        assert_eq!(parse_duration_ms("ms"), None);
     }
 
     #[test]

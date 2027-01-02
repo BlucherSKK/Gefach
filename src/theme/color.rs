@@ -46,24 +46,30 @@ impl Rgba {
     pub fn parse(input: &str) -> Option<Self> {
         let s = input.trim();
         if let Some(hex) = s.strip_prefix('#') {
-            return match hex.len() {
+            if !hex.is_ascii() {
+                return None;
+            }
+            let bytes = hex.as_bytes();
+            let nibble =
+                |b: u8| -> Option<u8> { (b as char).to_digit(16).map(|value| value as u8) };
+            return match bytes.len() {
                 3 => {
-                    let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
-                    let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
-                    let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
+                    let r = nibble(bytes[0])? * 17;
+                    let g = nibble(bytes[1])? * 17;
+                    let b = nibble(bytes[2])? * 17;
                     Some(Self::rgb(r, g, b))
                 }
                 6 => {
-                    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-                    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-                    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+                    let r = nibble(bytes[0])? * 16 + nibble(bytes[1])?;
+                    let g = nibble(bytes[2])? * 16 + nibble(bytes[3])?;
+                    let b = nibble(bytes[4])? * 16 + nibble(bytes[5])?;
                     Some(Self::rgb(r, g, b))
                 }
                 8 => {
-                    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
-                    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
-                    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
-                    let a = u8::from_str_radix(&hex[6..8], 16).ok()?;
+                    let r = nibble(bytes[0])? * 16 + nibble(bytes[1])?;
+                    let g = nibble(bytes[2])? * 16 + nibble(bytes[3])?;
+                    let b = nibble(bytes[4])? * 16 + nibble(bytes[5])?;
+                    let a = nibble(bytes[6])? * 16 + nibble(bytes[7])?;
                     Some(Self::new(r, g, b, a))
                 }
                 _ => None,
@@ -273,4 +279,19 @@ fn named_color(name: &str) -> Option<Rgba> {
     let idx = NAMES.binary_search_by_key(&name, |row| row.0).ok()?;
     let rgb = NAMES[idx].1;
     Some(Rgba::rgb((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hex_parser_rejects_multibyte_without_panicking() {
+        assert_eq!(Rgba::parse("#ff0000"), Some(Rgba::rgb(255, 0, 0)));
+        assert_eq!(Rgba::parse("#f00"), Some(Rgba::rgb(255, 0, 0)));
+        assert_eq!(Rgba::parse("#ff000080"), Some(Rgba::new(255, 0, 0, 128)));
+        assert_eq!(Rgba::parse("#éa"), None);
+        assert_eq!(Rgba::parse("#éé"), None);
+        assert_eq!(Rgba::parse("#éééé"), None);
+    }
 }

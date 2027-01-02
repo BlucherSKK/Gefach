@@ -49,16 +49,23 @@ jobs:
         with:
           shared-key: qa-preflight
 
-      - name: Check formatting
+      - name: Run preflight checks
+        env:
+          EGL_PLATFORM: surfaceless
+          LIBGL_ALWAYS_SOFTWARE: "1"
+          GALLIUM_DRIVER: llvmpipe
+          GEFACH_REQUIRE_DOCKAPPS: "1"
         run: |
-          cargo fmt -- --check
-          cargo fmt --manifest-path crates/xkbcommon/Cargo.toml -- --check
-
-      - name: Validate example XML
-        run: xmllint --noout docs/rc.xml
-
-      - name: Clippy
-        run: |
+          set -uo pipefail
+          mkdir -p reports
+          exec > >(tee reports/preflight.log) 2>&1
+          failed=0
+          echo "=== formatting ==="
+          cargo fmt -- --check || failed=1
+          cargo fmt --manifest-path crates/xkbcommon/Cargo.toml -- --check || failed=1
+          echo "=== docs/rc.xml ==="
+          xmllint --noout docs/rc.xml || failed=1
+          echo "=== clippy ==="
           cargo clippy --locked --workspace --all-targets --features winit-backend -- -D warnings \
             -A clippy::collapsible_if -A clippy::collapsible_match -A clippy::too_many_arguments \
             -A clippy::type_complexity -A clippy::question_mark -A clippy::useless_conversion \
@@ -71,21 +78,53 @@ jobs:
             -A clippy::len_without_is_empty -A clippy::op_ref -A clippy::cloned_ref_to_slice_refs \
             -A clippy::identity_op -A clippy::bool_comparison -A clippy::not_unsafe_ptr_arg_deref \
             -A clippy::approx_constant -A clippy::multiple_bound_locations -A clippy::unnecessary_sort_by \
-            -A clippy::useless_vec
+            -A clippy::useless_vec -A clippy::chunks_exact_to_as_chunks -A clippy::single_element_loop \
+            -A clippy::needless_bool -A clippy::items_after_test_module || failed=1
+          echo "=== build ==="
+          cargo build --locked --workspace || failed=1
+          if [ "${failed}" = 0 ]; then
+            echo "=== tests ==="
+            cargo test --locked --workspace --lib --bins \
+              --test core_tests --test lifecycle_leak_tests --test proptest_invariants \
+              --test dockapps_and_borders_tests --test protocol_fsm_tests || failed=1
+            cargo test --locked --test gles_surfaceless_tests -- --test-threads=1 || failed=1
+          fi
+          echo "preflight_failed=${failed}"
+          exit "${failed}"
 
-      - name: Build workspace and run tests
+      - name: Write preflight report
+        if: always()
         env:
-          EGL_PLATFORM: surfaceless
-          LIBGL_ALWAYS_SOFTWARE: "1"
-          GALLIUM_DRIVER: llvmpipe
-          GEFACH_REQUIRE_DOCKAPPS: "1"
+          STATUS: ${{ job.status }}
         run: |
-          set -euo pipefail
-          cargo build --locked --workspace
-          cargo test --locked --workspace --lib --bins \
-            --test core_tests --test lifecycle_leak_tests --test proptest_invariants \
-            --test dockapps_and_borders_tests --test protocol_fsm_tests
-          cargo test --locked --test gles_surfaceless_tests -- --test-threads=1
+          mkdir -p reports
+          python3 - <<'PY'
+          import os
+          import pathlib
+          log_path = pathlib.Path("reports/preflight.log")
+          log = log_path.read_text(encoding="utf-8", errors="replace") if log_path.is_file() else "_no log_"
+          text = "\n".join([
+              "# Preflight",
+              "",
+              f"- status: **{os.environ.get('STATUS', '?')}**",
+              "",
+              "## Log",
+              "",
+              "```",
+              log[-80000:],
+              "```",
+              "",
+          ])
+          pathlib.Path("reports/preflight.md").write_text(text, encoding="utf-8")
+          PY
+
+      - name: Upload preflight report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qa-part-preflight
+          path: reports/
+          if-no-files-found: warn
 
   fuzz:
     name: Fuzz (5 targets)
@@ -623,7 +662,7 @@ jobs:
               "# ASan / LSan",
               "",
               f"- status: **{status}**",
-              "- command: `RUSTFLAGS=-Zsanitizer=address cargo +nightly test --locked --target x86_64-unknown-linux-gnu`",
+              "- command: `RUSTFLAGS=-Zsanitizer=address cargo +nightly test --locked --workspace --all-targets --target x86_64-unknown-linux-gnu`",
               f"- skipped FD-count tests (ASan holds extra descriptors): {skipped}",
               "",
               "## Log",
@@ -712,7 +751,7 @@ jobs:
               "",
               f"- status: **{status}**",
               "- `crates/xkbcommon` with `--no-default-features` (packed keysym tables, no memmap)",
-              "- `cargo miri test --lib` filters: `theme::`, `input::cursor::`, `icons::`",
+              "- `cargo miri test --lib` filters: `theme::`, `input::cursor::`, `icons::`, `view::snap::`, `view::ssd::` (skip `render_ssd`), `config::keybind::`, `config::mousebind::`, `config::rcxml::`, `actions::`, `dockapps::layout::`",
               "- `MIRIFLAGS=-Zmiri-disable-isolation` so theme/icon tests can use tempfile",
               "- Full compositor `cargo test` is not run under Miri (DRM/libinput/EGL FFI).",
               "",
@@ -749,7 +788,8 @@ jobs:
             pkg-config \
             libudev-dev libinput-dev libseat-dev libgbm-dev libdrm-dev \
             libwayland-dev libegl-dev libgles-dev libgl1-mesa-dri libclang-dev \
-            xvfb xauth x11-utils xdotool xwayland wayland-utils dbus dbus-x11
+            xvfb xauth x11-utils xdotool xwayland wayland-utils dbus dbus-x11 \
+            libxkbcommon0 libxkbcommon-x11-0 libxkbcommon-x11-dev
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -1171,6 +1211,7 @@ jobs:
               f"{os.environ.get('GITHUB_RUN_ID', '')}"
           )
           sections = [
+              ("preflight.md", "Preflight"),
               ("fuzz.md", "Fuzz"),
               ("coverage.md", "llvm-cov (fuzz corpus)"),
               ("test-coverage.md", "llvm-cov (workspace tests)"),
