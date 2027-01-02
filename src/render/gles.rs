@@ -1509,10 +1509,11 @@ impl GlesRenderer {
         w: f32,
         h: f32,
     ) {
-        if buffer.bytes.is_empty() {
+        let cached = self.pixel_cache.contains_key(&buffer.id);
+        if !cached && buffer.bytes.is_empty() {
             return;
         }
-        if !self.pixel_cache.contains_key(&buffer.id) {
+        if !cached {
             let swizzle_rb = matches!(buffer.format, Fourcc::ARGB8888 | Fourcc::XRGB8888);
             let force_opaque = matches!(buffer.format, Fourcc::XRGB8888 | Fourcc::XBGR8888);
             let pixels = buffer.bytes.lock();

@@ -25,7 +25,7 @@ use gefach::render::egl::{EGL_NO_SURFACE, EglDevice};
 use gefach::render::gles::GlesRenderer;
 use gefach::render::{RenderItem, collect_output_render_items};
 use gefach::state::{GefachClientState, GefachState};
-use gefach::types::{Color32F, Point, Size, Subpixel, Transform};
+use gefach::types::{Color32F, Fourcc, PixelBuffer, Point, Size, Subpixel, Transform};
 use gefach::wayland::compositor::SurfaceData;
 use gefach::wayland::layer_shell::{LayerSurfaceHandle, LayerSurfaceInner};
 
@@ -1283,4 +1283,34 @@ fn all_burn_my_window_themes_gles_render_and_differ() {
     drop(close_anim);
     gl.render(Transform::Normal, clear, &[]);
     assert_eq!(gl.renderer.cached_burn_count(), 0);
+}
+
+#[test]
+fn released_pixel_buffer_texture_is_redrawn_from_cache() {
+    let _gl_guard = gl_lock();
+    let mut gl = Gl::new(64, 64);
+    gl.renderer.enable_cpu_release();
+    let buffer =
+        PixelBuffer::from_slice(&[255, 0, 0, 255], Fourcc::ABGR8888, (1, 1), 1, Transform::Normal);
+    let item = RenderItem::Pixel {
+        buffer: buffer.clone(),
+        pos: Point::new(0, 0),
+        size: Size::new(64, 64),
+    };
+
+    let blue = Color32F::new(0.0, 0.0, 1.0, 1.0);
+    gl.render(Transform::Normal, blue, std::slice::from_ref(&item));
+    assert!(buffer.bytes.is_empty(), "CPU copy must be released after the GL upload");
+    let (first, w, _) = gl.pixels(Transform::Normal);
+    assert!(near(sample(&first, w, 32, 32), [255, 0, 0]), "first frame draws the pixel buffer");
+
+    // The cursor and dockapp tiles keep their cached PixelBuffer across frames.
+    // Once the CPU copy is released, the cached GL texture must still draw.
+    let green = Color32F::new(0.0, 1.0, 0.0, 1.0);
+    gl.render(Transform::Normal, green, std::slice::from_ref(&item));
+    let (second, w, _) = gl.pixels(Transform::Normal);
+    assert!(
+        near(sample(&second, w, 32, 32), [255, 0, 0]),
+        "cached GL texture must keep drawing after CPU copy release"
+    );
 }
