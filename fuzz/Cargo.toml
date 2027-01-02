@@ -47,3 +47,10 @@ bench = false
 
 [workspace]
 members = ["."]
+
+[[bin]]
+name = "fuzz_wayland_ops"
+path = "fuzz_targets/fuzz_wayland_ops.rs"
+test = false
+doc = false
+bench = false

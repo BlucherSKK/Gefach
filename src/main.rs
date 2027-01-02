@@ -636,6 +636,15 @@ fn main() -> Result<()> {
         }
         #[cfg(feature = "winit-backend")]
         BackendKind::Winit => {
+            // setup_event_loop exports the nested Wayland socket name for clients,
+            // but winit itself must first open its own host window (X11 or the
+            // outer compositor). Restore the host display variables for
+            // WinitEventLoop::new; run_startup re-exports the nested socket for
+            // spawned clients afterwards.
+            let host_wayland_display = std::env::var_os("WAYLAND_DISPLAY");
+            let host_wayland_socket = std::env::var_os("WAYLAND_SOCKET");
+            let host_display = std::env::var_os("DISPLAY");
+            let host_xauthority = std::env::var_os("XAUTHORITY");
             let (mut event_loop, state) = setup_event_loop::<WinitData>(
                 &args,
                 display_handle,
@@ -643,6 +652,14 @@ fn main() -> Result<()> {
                 winit_state,
                 winit_display,
             )?;
+            let restore = |name: &str, value: Option<std::ffi::OsString>| match value {
+                Some(value) => unsafe { std::env::set_var(name, value) },
+                None => unsafe { std::env::remove_var(name) },
+            };
+            restore("WAYLAND_DISPLAY", host_wayland_display);
+            restore("WAYLAND_SOCKET", host_wayland_socket);
+            restore("DISPLAY", host_display);
+            restore("XAUTHORITY", host_xauthority);
             run_winit(display, state, &mut event_loop, &args.title, run_startup)?;
         }
         #[cfg(not(feature = "winit-backend"))]

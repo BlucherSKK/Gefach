@@ -27,8 +27,28 @@ use wayland_server::Display;
 
 fn find_dockapp_dir() -> PathBuf {
     let exe = std::env::current_exe().expect("current_exe");
-    // target/<profile>/deps/<test-bin> -> target/<profile>
-    exe.parent().unwrap().parent().unwrap().to_path_buf()
+    // Normal cargo puts the test in target/<profile>/deps/; llvm-cov uses
+    // target/llvm-cov-target/<profile>/build/<crate>/<hash>/out/. Walk up to
+    // the profile directory that holds the built dockapp cdylibs.
+    let fallback = exe.parent().unwrap().parent().unwrap().to_path_buf();
+    let mut dir = exe.parent().map(PathBuf::from);
+    while let Some(candidate) = dir {
+        let name = candidate.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if !matches!(name, "deps" | "out" | "build")
+            && candidate.join("libgefach_dockapp_gfclock.so").is_file()
+        {
+            return candidate;
+        }
+        dir = candidate.parent().map(PathBuf::from);
+    }
+    fallback
+}
+
+fn skip_or_fail_missing_dockapp(message: String) {
+    if std::env::var_os("GEFACH_REQUIRE_DOCKAPPS").is_some() {
+        panic!("{message}");
+    }
+    eprintln!("{message}");
 }
 
 fn make_state_with_config(xml: &str) -> (Display<GefachState>, GefachState, tempfile::TempDir) {
@@ -170,10 +190,10 @@ fn all_seven_dockapp_modules_load_render_run_mpsc_drag_and_shift_windows() {
             .iter()
             .all(|n| dock_dir.join(format!("libgefach_dockapp_{n}.so")).is_file());
     if !all_present {
-        eprintln!(
+        skip_or_fail_missing_dockapp(format!(
             "Skipping dynamic dlopen test because dockapp .so files are not built yet in {}",
             dock_dir.display()
-        );
+        ));
         return;
     }
 
@@ -442,10 +462,10 @@ fn fullscreen_reserve_behaviors_overlap_rejection_nearest_snap_and_gfinfo_sandwi
         .iter()
         .all(|n| dock_dir.join(format!("libgefach_dockapp_{n}.so")).is_file());
     if !all_present {
-        eprintln!(
+        skip_or_fail_missing_dockapp(format!(
             "Skipping dynamic dlopen test because dockapp .so files are not built yet in {}",
             dock_dir.display()
-        );
+        ));
         return;
     }
     unsafe {
@@ -607,10 +627,10 @@ fn fullscreen_reserve_behaviors_overlap_rejection_nearest_snap_and_gfinfo_sandwi
 fn gflayout_follows_layout_ipc_socket_and_clicks_cycle() {
     let dock_dir = find_dockapp_dir();
     if !dock_dir.join("libgefach_dockapp_gflayout.so").is_file() {
-        eprintln!(
+        skip_or_fail_missing_dockapp(format!(
             "Skipping gflayout IPC test because the module is not built yet in {}",
             dock_dir.display()
-        );
+        ));
         return;
     }
     unsafe {
@@ -743,10 +763,10 @@ fn gflayout_follows_layout_ipc_socket_and_clicks_cycle() {
 fn dockapp_tick_marks_only_its_output_dirty() {
     let dock_dir = find_dockapp_dir();
     if !dock_dir.join("libgefach_dockapp_gfscreensaver.so").is_file() {
-        eprintln!(
+        skip_or_fail_missing_dockapp(format!(
             "Skipping per-output dockapp tick test because the module is not built yet in {}",
             dock_dir.display()
-        );
+        ));
         return;
     }
     unsafe {

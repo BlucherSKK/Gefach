@@ -138,6 +138,10 @@ pub fn run_headless(
     while data.state.running {
         event_loop.dispatch(Some(Duration::from_millis(16)), &mut data)?;
 
+        if data.state.pending_reconfigure {
+            data.state.pending_reconfigure = false;
+            data.state.reconfigure();
+        }
         if data.state.desktop_state_dirty {
             data.state.desktop_state_dirty = false;
             crate::protocols::shell::publish_desktop(&mut data.state);
