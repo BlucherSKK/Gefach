@@ -1,0 +1,49 @@
+# Mutants that cannot change observable behavior (equivalent mutants).
+# They are documented here so QA still fails on any real surviving mutant.
+exclude_re = [
+  # parse_axes is only called with default_both=true, so deleting the explicit
+  # "both" arm falls through to the same (true, true) result.
+  "delete match arm Some\\(\"both\"\\) in Action::from_xml",
+  # dock_rect_for: total - len is clamped into [0, total - len]; total + len
+  # clamps to the same maximum offset.
+  "src/dockapps/layout.rs:55:38: replace - with \\+ in dock_rect_for",
+  # reserve_dock_insets: a zero inset is a no-op in reserve_dock_usable_area.
+  "src/dockapps/layout.rs:126:19: replace > with >= in reserve_dock_insets",
+  "src/dockapps/layout.rs:129:22: replace > with >= in reserve_dock_insets",
+  "src/dockapps/layout.rs:132:20: replace > with >= in reserve_dock_insets",
+  "src/dockapps/layout.rs:135:21: replace > with >= in reserve_dock_insets",
+  # shift_rect_into_usable: at x == u_left (y == u_top) assigning the same
+  # coordinate leaves the rectangle unchanged either way.
+  "src/dockapps/layout.rs:317:18: replace < with <= in shift_rect_into_usable",
+  "src/dockapps/layout.rs:328:18: replace < with <= in shift_rect_into_usable",
+  # clamp_pointer_to_outputs: shrinking the inside-check bound to loc.x can
+  # only reject points that the fallback clamp then maps to the same point.
+  "src/output/layout.rs:81:30: replace \\+ with - in clamp_pointer_to_outputs",
+  "src/output/layout.rs:82:30: replace \\+ with - in clamp_pointer_to_outputs",
+  # The four normalized() bits are disjoint constants, so `a | b | c | d`
+  # equals the XOR chain.
+  "replace \\| with \\^ in Modifiers::normalized",
+  # A zero strength aligns a proposed edge only when it is already aligned,
+  # which returns the same coordinate.
+  "replace > with >= in apply_screen_edge_resistance_per_edge",
+  # render_ssd: a larger outer_h than the true outer rect cannot move any
+  # paint/sampling boundary inside the titlebar or side-border subregions.
+  "src/view/ssd.rs:353:7: replace \\+ with \\* in render_ssd",
+  "src/view/ssd.rs:354:9: replace \\+ with \\* in render_ssd",
+  # render_ssd: bw > 0 -> >= only runs with bw == 0, where tiny-skia rejects
+  # every zero-sized pixmap and no side border is emitted either way.
+  "src/view/ssd.rs:500:22: replace > with >= in render_ssd",
+  # A middle button always starts a dock drag, so the ABI Middle arm in the
+  # else branch is unreachable.
+  "src/input/mod.rs:833:17: delete match arm MouseButton::Middle in handle_pointer_button",
+  # parse_snap_animation/render guard: parse_osd_font_size("") is None, so
+  # entering the arm for an empty <fontsize> leaves the previous value.
+  "src/config/rcxml.rs:1262:31: replace match guard !text\\.is_empty\\(\\) with true in RcXml::parse_window_switcher",
+  # Invalid/empty burnMyWindow themes are ignored by BurnMyWindowTheme::parse,
+  # so guarding an empty <theme> child is observationally equivalent.
+  "src/config/rcxml.rs:1694:28: replace match guard !text\\.is_empty\\(\\) with true in RcXml::parse_burn_my_window",
+  # When the suffix is "ms", bytes.len() - 2 is always an ASCII char boundary;
+  # for any string containing multibyte text, parsing the sliced number fails
+  # in both branches, so the boundary index cannot change the result.
+  "src/config/rcxml.rs:1937:49: replace - with / in parse_duration_ms",
+]

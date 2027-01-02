@@ -294,4 +294,84 @@ mod tests {
         assert_eq!(Rgba::parse("#éé"), None);
         assert_eq!(Rgba::parse("#éééé"), None);
     }
+
+    #[test]
+    fn color_conversions_parse_hex_and_compose_exactly() {
+        for (input, expected) in [
+            ("#123", Rgba::new(0x11, 0x22, 0x33, 255)),
+            ("#123456", Rgba::new(0x12, 0x34, 0x56, 255)),
+            ("#abcdef12", Rgba::new(0xab, 0xcd, 0xef, 0x12)),
+            ("  #0a0B0c  ", Rgba::new(0x0a, 0x0b, 0x0c, 255)),
+            ("#0f0f0f0f", Rgba::new(0x0f, 0x0f, 0x0f, 0x0f)),
+        ] {
+            assert_eq!(Rgba::parse(input), Some(expected), "{input}");
+        }
+        assert_eq!(Rgba::parse("transparent"), Some(Rgba::new(0, 0, 0, 0)));
+        assert_eq!(Rgba::parse("Rebecca Purple"), Some(Rgba::rgb(0x66, 0x33, 0x99)));
+        assert_eq!(Rgba::parse("rebeccapurple"), Some(Rgba::rgb(0x66, 0x33, 0x99)));
+        assert_eq!(Rgba::parse("#12g456"), None);
+        assert_eq!(Rgba::parse("#12"), None);
+        assert_eq!(Rgba::parse(""), None);
+    }
+
+    #[test]
+    fn to_color32f_premultiplies_and_to_argb_bytes_orders_channels() {
+        let opaque = Rgba::new(255, 128, 0, 255).to_color32f();
+        assert!((opaque.r - 1.0).abs() < 1e-6);
+        assert!((opaque.g - 128.0 / 255.0).abs() < 1e-6);
+        assert!((opaque.b - 0.0).abs() < 1e-6);
+        assert!((opaque.a - 1.0).abs() < 1e-6);
+
+        let half = Rgba::new(128, 64, 32, 128).to_color32f();
+        let a = 128.0_f32 / 255.0;
+        assert!((half.r - (128.0 / 255.0) * a).abs() < 1e-6);
+        assert!((half.g - (64.0 / 255.0) * a).abs() < 1e-6);
+        assert!((half.b - (32.0 / 255.0) * a).abs() < 1e-6);
+        assert!((half.a - a).abs() < 1e-6);
+
+        let zero = Rgba::new(255, 255, 255, 0).to_color32f();
+        assert_eq!((zero.r, zero.g, zero.b, zero.a), (0.0, 0.0, 0.0, 0.0));
+
+        assert_eq!(Rgba::new(0x12, 0x34, 0x56, 0x78).to_argb_bytes(), [0x56, 0x34, 0x12, 0x78]);
+        assert_eq!(Rgba::new(0, 255, 0, 1).to_argb_bytes(), [0, 255, 0, 1]);
+    }
+
+    #[test]
+    fn rgba_over_and_alpha_percent_match_exact_formulas() {
+        let bg = Rgba::new(10, 20, 30, 255);
+        for (fg, expected) in [
+            (Rgba::new(200, 100, 50, 128), Rgba::new(105, 60, 40, 255)),
+            (Rgba::new(200, 100, 50, 0), Rgba::new(10, 20, 30, 255)),
+            (Rgba::new(200, 100, 50, 255), Rgba::new(200, 100, 50, 255)),
+            (Rgba::new(1, 2, 3, 1), Rgba::new(9, 19, 29, 255)),
+            (Rgba::new(255, 255, 255, 254), Rgba::new(254, 254, 254, 255)),
+        ] {
+            assert_eq!(bg.over(fg), expected, "{fg:?}");
+        }
+        assert_eq!(
+            Rgba::new(255, 0, 128, 255).over(Rgba::new(1, 2, 3, 1)),
+            Rgba::new(254, 0, 127, 255)
+        );
+        assert_eq!(
+            Rgba::new(12, 34, 56, 255).over(Rgba::new(78, 90, 123, 127)),
+            Rgba::new(44, 61, 89, 255)
+        );
+
+        for (alpha, percent, expected) in [
+            (255, 0, 0),
+            (255, 1, 2),
+            (255, 50, 127),
+            (255, 100, 255),
+            (128, 0, 0),
+            (128, 1, 1),
+            (128, 50, 64),
+            (128, 100, 128),
+            (1, 100, 1),
+            (0, 100, 0),
+        ] {
+            let color = Rgba::new(1, 2, 3, alpha).with_alpha_percent(percent);
+            assert_eq!(color.a, expected, "alpha={alpha} percent={percent}");
+            assert_eq!((color.r, color.g, color.b), (1, 2, 3));
+        }
+    }
 }

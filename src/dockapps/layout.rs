@@ -781,4 +781,488 @@ mod tests {
         // All 20 positions occupied returns None.
         assert_eq!(nearest_free_dock_position(cursor_near_left_center, base, |_| true), None);
     }
+
+    fn pos(edge: DockEdge, anchor: DockAnchor) -> DockPosition {
+        DockPosition {
+            edge,
+            anchor,
+        }
+    }
+
+    #[test]
+    fn dock_rect_for_all_twenty_positions_and_clamps() {
+        let base = rect(100, 50, 1000, 600);
+        let cases = [
+            (DockEdge::Top, DockAnchor::Start, rect(100, 50, 196, 64)),
+            (DockEdge::Top, DockAnchor::Quarter, rect(252, 50, 196, 64)),
+            (DockEdge::Top, DockAnchor::Center, rect(502, 50, 196, 64)),
+            (DockEdge::Top, DockAnchor::ThreeQuarters, rect(752, 50, 196, 64)),
+            (DockEdge::Top, DockAnchor::End, rect(904, 50, 196, 64)),
+            (DockEdge::Bottom, DockAnchor::Start, rect(100, 586, 196, 64)),
+            (DockEdge::Bottom, DockAnchor::Quarter, rect(252, 586, 196, 64)),
+            (DockEdge::Bottom, DockAnchor::Center, rect(502, 586, 196, 64)),
+            (DockEdge::Bottom, DockAnchor::ThreeQuarters, rect(752, 586, 196, 64)),
+            (DockEdge::Bottom, DockAnchor::End, rect(904, 586, 196, 64)),
+            (DockEdge::Left, DockAnchor::Start, rect(100, 50, 64, 196)),
+            (DockEdge::Left, DockAnchor::Quarter, rect(100, 102, 64, 196)),
+            (DockEdge::Left, DockAnchor::Center, rect(100, 252, 64, 196)),
+            (DockEdge::Left, DockAnchor::ThreeQuarters, rect(100, 402, 64, 196)),
+            (DockEdge::Left, DockAnchor::End, rect(100, 454, 64, 196)),
+            (DockEdge::Right, DockAnchor::Start, rect(1036, 50, 64, 196)),
+            (DockEdge::Right, DockAnchor::Quarter, rect(1036, 102, 64, 196)),
+            (DockEdge::Right, DockAnchor::Center, rect(1036, 252, 64, 196)),
+            (DockEdge::Right, DockAnchor::ThreeQuarters, rect(1036, 402, 64, 196)),
+            (DockEdge::Right, DockAnchor::End, rect(1036, 454, 64, 196)),
+        ];
+        for (edge, anchor, expected) in cases {
+            assert_eq!(
+                dock_rect_for(base, pos(edge, anchor), 3, 64, 2),
+                expected,
+                "{edge:?} {anchor:?}"
+            );
+        }
+        assert_eq!(
+            dock_rect_for(base, pos(DockEdge::Top, DockAnchor::Center), 0, 64, 2),
+            rect(100, 50, 0, 0)
+        );
+        // Clamps tile size/gap and tests upper clamp for ThreeQuarters.
+        assert_eq!(
+            dock_rect_for(
+                rect(0, 0, 1000, 600),
+                pos(DockEdge::Top, DockAnchor::ThreeQuarters),
+                100,
+                7,
+                -5
+            ),
+            rect(300, 0, 700, 7)
+        );
+        assert_eq!(
+            dock_rect_for(
+                rect(0, 0, 50, 50),
+                pos(DockEdge::Left, DockAnchor::ThreeQuarters),
+                4,
+                0,
+                0
+            ),
+            rect(0, 35, 1, 4)
+        );
+        assert_eq!(
+            dock_rect_for(rect(0, 0, 50, 50), pos(DockEdge::Bottom, DockAnchor::Center), 4, 64, 0),
+            rect(0, 0, 256, 64)
+        );
+    }
+
+    #[test]
+    fn tile_rect_at_horizontal_vertical_and_clamps() {
+        let horizontal = rect(100, 50, 196, 64);
+        assert_eq!(tile_rect_at(horizontal, DockEdge::Top, 0, 64, 2), rect(100, 50, 64, 64));
+        assert_eq!(tile_rect_at(horizontal, DockEdge::Bottom, 1, 64, 2), rect(166, 50, 64, 64));
+        assert_eq!(tile_rect_at(horizontal, DockEdge::Top, 2, 64, 2), rect(232, 50, 64, 64));
+        let vertical = rect(100, 50, 64, 196);
+        assert_eq!(tile_rect_at(vertical, DockEdge::Left, 0, 64, 2), rect(100, 50, 64, 64));
+        assert_eq!(tile_rect_at(vertical, DockEdge::Right, 1, 64, 2), rect(100, 116, 64, 64));
+        assert_eq!(tile_rect_at(vertical, DockEdge::Left, 2, 64, 2), rect(100, 182, 64, 64));
+        assert_eq!(tile_rect_at(rect(0, 0, 10, 10), DockEdge::Top, 2, 0, -3), rect(2, 0, 1, 1));
+    }
+
+    #[test]
+    fn dock_insets_active_edges_and_reserve_all_combinations() {
+        for top in [0, 5] {
+            for bottom in [0, 5] {
+                for left in [0, 5] {
+                    for right in [0, 5] {
+                        let insets = OutputDockInsets {
+                            top,
+                            bottom,
+                            left,
+                            right,
+                            ..Default::default()
+                        };
+                        let mut expected = Vec::new();
+                        if top > 0 {
+                            expected.push(DockEdge::Top);
+                        }
+                        if bottom > 0 {
+                            expected.push(DockEdge::Bottom);
+                        }
+                        if left > 0 {
+                            expected.push(DockEdge::Left);
+                        }
+                        if right > 0 {
+                            expected.push(DockEdge::Right);
+                        }
+                        assert_eq!(insets.active_edges(), expected);
+                        let base = rect(100, 50, 800, 600);
+                        let usable = reserve_dock_insets(base, insets);
+                        let want =
+                            rect(100 + left, 50 + top, 800 - left - right, 600 - top - bottom);
+                        assert_eq!(usable, want, "{insets:?}");
+                    }
+                }
+            }
+        }
+        let negative = OutputDockInsets {
+            top: -1,
+            bottom: -2,
+            left: -3,
+            right: -4,
+            ..Default::default()
+        };
+        assert_eq!(negative.active_edges(), Vec::<DockEdge>::new());
+        assert_eq!(reserve_dock_insets(rect(0, 0, 100, 100), negative), rect(0, 0, 100, 100));
+    }
+
+    #[test]
+    fn dock_anchor_point_all_positions_and_edges() {
+        let base = rect(100, 50, 1000, 600);
+        for (anchor, u) in [
+            (DockAnchor::Start, 0.0),
+            (DockAnchor::Quarter, 0.25),
+            (DockAnchor::Center, 0.5),
+            (DockAnchor::ThreeQuarters, 0.75),
+            (DockAnchor::End, 1.0),
+        ] {
+            assert_eq!(
+                dock_anchor_point(pos(DockEdge::Top, anchor), base),
+                Point::new(100.0 + 1000.0 * u, 50.0)
+            );
+            assert_eq!(
+                dock_anchor_point(pos(DockEdge::Bottom, anchor), base),
+                Point::new(100.0 + 1000.0 * u, 650.0)
+            );
+            assert_eq!(
+                dock_anchor_point(pos(DockEdge::Left, anchor), base),
+                Point::new(100.0, 50.0 + 600.0 * u)
+            );
+            assert_eq!(
+                dock_anchor_point(pos(DockEdge::Right, anchor), base),
+                Point::new(1100.0, 50.0 + 600.0 * u)
+            );
+        }
+    }
+
+    #[test]
+    fn nearest_dock_position_edges_ties_and_anchor_thresholds() {
+        let base = rect(0, 0, 300, 1000);
+        assert_eq!(
+            nearest_dock_position(Point::new(150.0, 500.0), base),
+            pos(DockEdge::Right, DockAnchor::Center)
+        );
+        assert_eq!(
+            nearest_dock_position(Point::new(500.0, 500.0), rect(0, 0, 1000, 1000)),
+            pos(DockEdge::Right, DockAnchor::Center)
+        );
+        // Anchor thresholds: below/equal/above 0.125, 0.375, 0.625, 0.875.
+        let base = rect(0, 0, 1000, 600);
+        for (x, anchor) in [
+            (50.0, DockAnchor::Start),
+            (124.9, DockAnchor::Start),
+            (125.0, DockAnchor::Quarter),
+            (374.9, DockAnchor::Quarter),
+            (375.0, DockAnchor::Center),
+            (624.9, DockAnchor::Center),
+            (625.0, DockAnchor::ThreeQuarters),
+            (874.9, DockAnchor::ThreeQuarters),
+            (875.0, DockAnchor::End),
+            (950.0, DockAnchor::End),
+        ] {
+            let picked = nearest_dock_position(Point::new(x, 0.0), base);
+            assert_eq!(picked.edge, DockEdge::Top, "x={x}");
+            assert_eq!(picked.anchor, anchor, "x={x}");
+        }
+        for (y, anchor) in [
+            (0.0, DockAnchor::Start),
+            (74.9, DockAnchor::Start),
+            (75.0, DockAnchor::Quarter),
+            (224.9, DockAnchor::Quarter),
+            (225.0, DockAnchor::Center),
+            (374.9, DockAnchor::Center),
+            (375.0, DockAnchor::ThreeQuarters),
+            (524.9, DockAnchor::ThreeQuarters),
+            (525.0, DockAnchor::End),
+            (600.0, DockAnchor::End),
+        ] {
+            let picked = nearest_dock_position(Point::new(0.0, y), base);
+            assert_eq!(picked.edge, DockEdge::Left, "y={y}");
+            assert_eq!(picked.anchor, anchor, "y={y}");
+        }
+        assert_eq!(
+            nearest_dock_position(Point::new(1200.0, 700.0), base),
+            pos(DockEdge::Bottom, DockAnchor::End)
+        );
+    }
+
+    #[test]
+    fn nearest_free_dock_position_prefers_free_then_nearest_and_handles_ties() {
+        let base = rect(0, 0, 1000, 600);
+        let cursor = Point::new(10.0, 300.0);
+        let preferred = nearest_dock_position(cursor, base);
+        assert_eq!(nearest_free_dock_position(cursor, base, |_| false), Some(preferred));
+        let free = DockPosition {
+            edge: DockEdge::Left,
+            anchor: DockAnchor::ThreeQuarters,
+        };
+        let picked = nearest_free_dock_position(cursor, base, |p| p != free).expect("free slot");
+        assert_eq!(picked, free);
+        assert_eq!(nearest_free_dock_position(cursor, base, |_| true), None);
+
+        // Preferred occupied, two equidistant free candidates: first in ALL wins.
+        let chosen = nearest_free_dock_position(Point::new(500.0, 5.0), base, |p| {
+            p != pos(DockEdge::Top, DockAnchor::Quarter)
+                && p != pos(DockEdge::Top, DockAnchor::ThreeQuarters)
+        })
+        .expect("tie winner");
+        assert_eq!(chosen, pos(DockEdge::Top, DockAnchor::Quarter));
+    }
+
+    #[test]
+    fn dock_layout_boundary_origins_and_follow_division_cases() {
+        let base = rect(0, 0, 1000, 600);
+        // Free only Top-Center and Left-Center: the negative cursor distinguishes
+        // `cursor - anchor` from `cursor + anchor` in the distance calculation.
+        let free_top_left = |p: DockPosition| {
+            p != pos(DockEdge::Top, DockAnchor::Center)
+                && p != pos(DockEdge::Left, DockAnchor::Center)
+        };
+        assert_eq!(
+            nearest_free_dock_position(Point::new(-200.0, -200.0), base, free_top_left),
+            Some(pos(DockEdge::Left, DockAnchor::Center))
+        );
+        // Vertical midpoint tie distinguishes sum of squares from product of squares.
+        let free_top_bottom = |p: DockPosition| {
+            p != pos(DockEdge::Top, DockAnchor::Center)
+                && p != pos(DockEdge::Bottom, DockAnchor::Center)
+        };
+        assert_eq!(
+            nearest_free_dock_position(Point::new(500.0, 305.0), base, free_top_bottom),
+            Some(pos(DockEdge::Bottom, DockAnchor::Center))
+        );
+
+        // Right/bottom boundary with an oversized window: equality must not shift
+        // a window that already ends exactly at the usable edge.
+        let usable = rect(100, 50, 800, 600);
+        assert_eq!(shift_rect_into_usable(rect(0, 70, 900, 100), usable, DockEdge::Right), None);
+        assert_eq!(shift_rect_into_usable(rect(100, 0, 100, 650), usable, DockEdge::Bottom), None);
+        // Nonzero y origin distinguishes y + h from y * h.
+        assert_eq!(
+            shift_rect_into_usable(rect(100, 500, 100, 100), usable, DockEdge::Bottom),
+            None
+        );
+
+        // Nonzero old usable origin exercises top/vertical relocation arithmetic.
+        let old = rect(0, 50, 1000, 600);
+        let new = rect(50, 70, 900, 500);
+        let top_moved =
+            relocate_outer_for_usable_change_edges(rect(200, 49, 100, 100), old, new, &[]).unwrap();
+        assert_eq!(top_moved, rect(200, 69, 100, 100));
+
+        // Center calculation with / 2 vs % 2 and nonzero origins.
+        let donor_old = rect(0, 0, 1000, 700);
+        let donor_new = rect(10, 20, 900, 600);
+        assert_eq!(
+            follow_stacked_outer(rect(-20, 300, 100, 100), donor_old, donor_new),
+            Some(rect(-10, 320, 100, 100))
+        );
+        assert_eq!(
+            follow_stacked_outer(rect(300, -20, 100, 100), donor_old, donor_new),
+            Some(rect(310, 0, 100, 100))
+        );
+    }
+
+    #[test]
+    fn reserve_dock_usable_area_all_edges_small_sizes_and_clamps() {
+        let base = rect(100, 50, 1000, 600);
+        assert_eq!(
+            reserve_dock_usable_area(base, DockEdge::Top, 64, 16),
+            rect(100, 130, 1000, 520)
+        );
+        assert_eq!(
+            reserve_dock_usable_area(base, DockEdge::Bottom, 64, 16),
+            rect(100, 50, 1000, 520)
+        );
+        assert_eq!(reserve_dock_usable_area(base, DockEdge::Left, 64, 16), rect(180, 50, 920, 600));
+        assert_eq!(
+            reserve_dock_usable_area(base, DockEdge::Right, 64, 16),
+            rect(100, 50, 920, 600)
+        );
+        assert_eq!(reserve_dock_usable_area(base, DockEdge::Top, -5, -5), base);
+        assert_eq!(reserve_dock_usable_area(base, DockEdge::Top, 2000, 0), rect(100, 649, 1000, 1));
+        assert_eq!(reserve_dock_usable_area(base, DockEdge::Left, 2000, 0), rect(1099, 50, 1, 600));
+        assert_eq!(
+            reserve_dock_usable_area(rect(0, 0, 1000, 1), DockEdge::Top, 5, 0),
+            rect(0, 0, 1000, 1)
+        );
+        assert_eq!(
+            reserve_dock_usable_area(rect(0, 0, 1, 600), DockEdge::Left, 5, 0),
+            rect(0, 0, 1, 600)
+        );
+        assert_eq!(
+            reserve_dock_usable_area(base, DockEdge::Bottom, 2000, 0),
+            rect(100, 50, 1000, 1)
+        );
+        assert_eq!(reserve_dock_usable_area(base, DockEdge::Right, 2000, 0), rect(100, 50, 1, 600));
+    }
+
+    #[test]
+    fn shift_rect_into_usable_edges_boundaries_and_oversize() {
+        let usable = rect(100, 50, 800, 600);
+        assert_eq!(shift_rect_into_usable(rect(100, 70, 100, 100), usable, DockEdge::Left), None);
+        assert_eq!(
+            shift_rect_into_usable(rect(99, 70, 100, 100), usable, DockEdge::Left),
+            Some(Point::new(100, 70))
+        );
+        assert_eq!(shift_rect_into_usable(rect(700, 70, 200, 100), usable, DockEdge::Right), None);
+        assert_eq!(
+            shift_rect_into_usable(rect(701, 70, 200, 100), usable, DockEdge::Right),
+            Some(Point::new(700, 70))
+        );
+        assert_eq!(
+            shift_rect_into_usable(rect(10, 10, 2000, 100), usable, DockEdge::Right),
+            Some(Point::new(100, 10))
+        );
+        assert_eq!(shift_rect_into_usable(rect(100, 50, 100, 100), usable, DockEdge::Top), None);
+        assert_eq!(
+            shift_rect_into_usable(rect(100, 49, 100, 100), usable, DockEdge::Top),
+            Some(Point::new(100, 50))
+        );
+        assert_eq!(
+            shift_rect_into_usable(rect(100, 550, 100, 100), usable, DockEdge::Bottom),
+            None
+        );
+        assert_eq!(
+            shift_rect_into_usable(rect(100, 551, 100, 100), usable, DockEdge::Bottom),
+            Some(Point::new(100, 550))
+        );
+        assert_eq!(
+            shift_rect_into_usable(rect(100, 10, 100, 2000), usable, DockEdge::Bottom),
+            Some(Point::new(100, 50))
+        );
+    }
+
+    #[test]
+    fn relocate_outer_for_usable_change_handles_slack_edges_and_size() {
+        let old = rect(0, 0, 1000, 600);
+        let new = rect(50, 40, 900, 500);
+        assert_eq!(
+            relocate_outer_for_usable_change_edges(rect(100, 100, 200, 200), old, old, &[]),
+            None
+        );
+        assert!(
+            relocate_outer_for_usable_change_edges(
+                rect(-1, 0, 200, 200),
+                old,
+                old,
+                &[DockEdge::Left]
+            )
+            .is_some()
+        );
+
+        // Touch each old edge within SLACK = 1.
+        let left =
+            relocate_outer_for_usable_change_edges(rect(1, 200, 100, 100), old, new, &[]).unwrap();
+        assert_eq!(left, rect(51, 200, 100, 100));
+        let left_miss =
+            relocate_outer_for_usable_change_edges(rect(2, 200, 100, 100), old, new, &[]);
+        assert!(left_miss.is_none());
+        let right = relocate_outer_for_usable_change_edges(rect(899, 200, 101, 100), old, new, &[])
+            .unwrap();
+        assert_eq!(right, rect(849, 200, 101, 100));
+        let right_miss =
+            relocate_outer_for_usable_change_edges(rect(898, 200, 100, 100), old, new, &[]);
+        assert!(right_miss.is_none());
+        let top =
+            relocate_outer_for_usable_change_edges(rect(200, 1, 100, 100), old, new, &[]).unwrap();
+        assert_eq!(top, rect(200, 41, 100, 100));
+        let top_miss =
+            relocate_outer_for_usable_change_edges(rect(200, 2, 100, 100), old, new, &[]);
+        assert!(top_miss.is_none());
+        let bottom =
+            relocate_outer_for_usable_change_edges(rect(200, 499, 100, 101), old, new, &[])
+                .unwrap();
+        assert_eq!(bottom, rect(200, 439, 100, 101));
+        let bottom_miss =
+            relocate_outer_for_usable_change_edges(rect(200, 498, 100, 100), old, new, &[]);
+        assert!(bottom_miss.is_none());
+
+        let both_x =
+            relocate_outer_for_usable_change_edges(rect(1, 200, 998, 100), old, new, &[]).unwrap();
+        assert_eq!(both_x, rect(50, 200, 900, 100));
+        let both_y =
+            relocate_outer_for_usable_change_edges(rect(200, 1, 100, 598), old, new, &[]).unwrap();
+        assert_eq!(both_y, rect(200, 40, 100, 500));
+
+        // A dock edge pushes a window even when its old usable edge had no slack.
+        let pushed = relocate_outer_for_usable_change_edges(
+            rect(20, 200, 100, 100),
+            old,
+            new,
+            &[DockEdge::Left],
+        )
+        .unwrap();
+        assert_eq!(pushed, rect(50, 200, 100, 100));
+        let docked =
+            relocate_outer_for_usable_change_edges(rect(100, 100, 200, 200), old, new, &[]);
+        assert!(docked.is_none());
+    }
+
+    #[test]
+    fn overlap_area_and_follow_stacked_outer_all_branches() {
+        assert_eq!(overlap_area(rect(0, 0, 10, 10), rect(10, 0, 10, 10)), 0);
+        assert_eq!(overlap_area(rect(0, 0, 10, 10), rect(-5, -5, 10, 10)), 25);
+        assert_eq!(overlap_area(rect(0, 0, 10, 10), rect(2, 3, 10, 10)), 8 * 7);
+        assert_eq!(overlap_area(rect(0, 0, 10, 10), rect(0, 0, 10, 10)), 100);
+
+        assert!(
+            follow_stacked_outer(
+                rect(2000, 2000, 10, 10),
+                rect(0, 0, 100, 100),
+                rect(0, 0, 100, 100)
+            )
+            .is_none()
+        );
+        assert!(
+            follow_stacked_outer(rect(95, 95, 20, 20), rect(0, 0, 100, 100), rect(0, 0, 100, 100))
+                .is_none()
+        );
+
+        let donor_old = rect(100, 100, 1000, 700);
+        let donor_new = rect(150, 120, 900, 650);
+        let moved = follow_stacked_outer(rect(400, 300, 100, 100), donor_old, donor_new).unwrap();
+        assert_eq!(moved, rect(450, 320, 100, 100));
+
+        let left = follow_stacked_outer(rect(120, 300, 100, 100), donor_old, donor_new).unwrap();
+        assert_eq!(left, rect(170, 320, 100, 100));
+        let right = follow_stacked_outer(rect(980, 300, 100, 100), donor_old, donor_new).unwrap();
+        assert_eq!(right, rect(930, 320, 100, 100));
+        let top = follow_stacked_outer(rect(400, 120, 100, 100), donor_old, donor_new).unwrap();
+        assert_eq!(top, rect(450, 140, 100, 100));
+        let bottom = follow_stacked_outer(rect(400, 680, 100, 100), donor_old, donor_new).unwrap();
+        assert_eq!(bottom, rect(450, 650, 100, 100));
+
+        let both_x = follow_stacked_outer(rect(148, 300, 904, 100), donor_old, donor_new).unwrap();
+        assert_eq!(both_x, rect(198, 320, 804, 100));
+        let both_y = follow_stacked_outer(rect(400, 148, 100, 604), donor_old, donor_new).unwrap();
+        assert_eq!(both_y, rect(450, 168, 100, 554));
+        // Slack boundary: one pixel beyond 48 no longer attaches to that edge.
+        let edge48 = follow_stacked_outer(rect(148, 300, 100, 100), donor_old, donor_new).unwrap();
+        assert_eq!(edge48.loc.x, 198);
+        let edge49 = follow_stacked_outer(rect(149, 300, 100, 100), donor_old, donor_new).unwrap();
+        assert_eq!(edge49.loc.x, 199);
+        let right48 = follow_stacked_outer(rect(952, 300, 100, 100), donor_old, donor_new).unwrap();
+        assert_eq!(right48.loc.x, 902);
+        let right49 = follow_stacked_outer(rect(951, 300, 100, 100), donor_old, donor_new).unwrap();
+        assert_eq!(right49.loc.x, 1001);
+        let top48 = follow_stacked_outer(rect(400, 148, 100, 100), donor_old, donor_new).unwrap();
+        assert_eq!(top48.loc.y, 168);
+        let top49 = follow_stacked_outer(rect(400, 149, 100, 100), donor_old, donor_new).unwrap();
+        assert_eq!(top49.loc.y, 169);
+        let bottom48 =
+            follow_stacked_outer(rect(400, 652, 100, 100), donor_old, donor_new).unwrap();
+        assert_eq!(bottom48.loc.y, 622);
+        let bottom49 =
+            follow_stacked_outer(rect(400, 651, 100, 100), donor_old, donor_new).unwrap();
+        assert_eq!(bottom49.loc.y, 671);
+
+        assert_eq!(follow_stacked_outer(rect(400, 300, 100, 100), donor_old, donor_old), None);
+    }
 }

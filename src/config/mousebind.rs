@@ -342,3 +342,462 @@ pub fn default_mousebinds() -> Vec<MouseBind> {
 
     binds
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ALL_CONTEXTS: [MouseContext; 23] = [
+        MouseContext::None,
+        MouseContext::Frame,
+        MouseContext::Titlebar,
+        MouseContext::Title,
+        MouseContext::Border,
+        MouseContext::TLCorner,
+        MouseContext::TRCorner,
+        MouseContext::BLCorner,
+        MouseContext::BRCorner,
+        MouseContext::Top,
+        MouseContext::Bottom,
+        MouseContext::Left,
+        MouseContext::Right,
+        MouseContext::Close,
+        MouseContext::Maximize,
+        MouseContext::Iconify,
+        MouseContext::WindowMenu,
+        MouseContext::Shade,
+        MouseContext::AllDesktops,
+        MouseContext::Client,
+        MouseContext::Desktop,
+        MouseContext::Root,
+        MouseContext::All,
+    ];
+
+    #[test]
+    fn every_mouse_context_name_maps_and_unknown_is_none() {
+        for (name, expected) in [
+            ("frame", MouseContext::Frame),
+            ("titlebar", MouseContext::Titlebar),
+            ("title", MouseContext::Title),
+            ("border", MouseContext::Border),
+            ("tlcorner", MouseContext::TLCorner),
+            ("trcorner", MouseContext::TRCorner),
+            ("blcorner", MouseContext::BLCorner),
+            ("brcorner", MouseContext::BRCorner),
+            ("top", MouseContext::Top),
+            ("bottom", MouseContext::Bottom),
+            ("left", MouseContext::Left),
+            ("right", MouseContext::Right),
+            ("close", MouseContext::Close),
+            ("maximize", MouseContext::Maximize),
+            ("iconify", MouseContext::Iconify),
+            ("windowmenu", MouseContext::WindowMenu),
+            ("menu", MouseContext::WindowMenu),
+            ("shade", MouseContext::Shade),
+            ("alldesktops", MouseContext::AllDesktops),
+            ("omnipresent", MouseContext::AllDesktops),
+            ("desk", MouseContext::AllDesktops),
+            ("client", MouseContext::Client),
+            ("desktop", MouseContext::Desktop),
+            ("root", MouseContext::Root),
+            ("all", MouseContext::All),
+        ] {
+            assert_eq!(MouseContext::from_name(name), Some(expected), "{name}");
+            assert_eq!(MouseContext::from_name(&name.to_uppercase()), Some(expected), "{name}");
+        }
+        for bad in ["", "none", "frame-x", "title-bar", "everything"] {
+            assert_eq!(MouseContext::from_name(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn mouse_context_matches_target_exact_equal_and_all_plus_compatibility() {
+        for &ctx in &ALL_CONTEXTS {
+            for &target in &ALL_CONTEXTS {
+                let expected = ctx == target
+                    || ctx == MouseContext::All
+                    || matches!(
+                        (ctx, target),
+                        (MouseContext::Titlebar, MouseContext::Title)
+                            | (
+                                MouseContext::Border,
+                                MouseContext::Top
+                                    | MouseContext::Bottom
+                                    | MouseContext::Left
+                                    | MouseContext::Right
+                                    | MouseContext::TLCorner
+                                    | MouseContext::TRCorner
+                                    | MouseContext::BLCorner
+                                    | MouseContext::BRCorner
+                            )
+                            | (
+                                MouseContext::Frame,
+                                MouseContext::Client
+                                    | MouseContext::Titlebar
+                                    | MouseContext::Title
+                                    | MouseContext::Border
+                                    | MouseContext::Top
+                                    | MouseContext::Bottom
+                                    | MouseContext::Left
+                                    | MouseContext::Right
+                                    | MouseContext::TLCorner
+                                    | MouseContext::TRCorner
+                                    | MouseContext::BLCorner
+                                    | MouseContext::BRCorner
+                                    | MouseContext::Close
+                                    | MouseContext::Maximize
+                                    | MouseContext::Iconify
+                                    | MouseContext::WindowMenu
+                                    | MouseContext::Shade
+                                    | MouseContext::AllDesktops
+                            )
+                            | (MouseContext::Root, MouseContext::Desktop)
+                    );
+                assert_eq!(ctx.matches_target(target), expected, "{ctx:?} -> {target:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn mouse_buttons_map_from_evdev_and_names_completely() {
+        for (code, expected) in [
+            (0x110, MouseButton::Left),
+            (0x111, MouseButton::Right),
+            (0x112, MouseButton::Middle),
+            (0x113, MouseButton::Side),
+            (0x114, MouseButton::Extra),
+        ] {
+            assert_eq!(MouseButton::from_evdev(code), Some(expected));
+        }
+        assert_eq!(MouseButton::from_evdev(0), None);
+        assert_eq!(MouseButton::from_evdev(0x10f), None);
+        assert_eq!(MouseButton::from_evdev(0x115), None);
+
+        for (name, expected) in [
+            ("left", MouseButton::Left),
+            ("1", MouseButton::Left),
+            ("middle", MouseButton::Middle),
+            ("2", MouseButton::Middle),
+            ("right", MouseButton::Right),
+            ("3", MouseButton::Right),
+            ("side", MouseButton::Side),
+            ("4", MouseButton::Side),
+            ("extra", MouseButton::Extra),
+            ("5", MouseButton::Extra),
+            ("up", MouseButton::ScrollUp),
+            ("down", MouseButton::ScrollDown),
+        ] {
+            assert_eq!(MouseButton::from_name(name), Some(expected), "{name}");
+            assert_eq!(MouseButton::from_name(&name.to_uppercase()), Some(expected), "{name}");
+        }
+        assert_eq!(MouseButton::from_name("leftmost"), None);
+        assert_eq!(MouseButton::from_name(""), None);
+    }
+
+    #[test]
+    fn every_mouse_action_name_maps_and_unknown_is_none() {
+        for (name, expected) in [
+            ("press", MouseAction::Press),
+            ("release", MouseAction::Release),
+            ("click", MouseAction::Click),
+            ("doubleclick", MouseAction::DoubleClick),
+            ("drag", MouseAction::Drag),
+            ("scroll", MouseAction::Scroll),
+        ] {
+            assert_eq!(MouseAction::from_name(name), Some(expected), "{name}");
+            assert_eq!(MouseAction::from_name(&name.to_uppercase()), Some(expected), "{name}");
+        }
+        assert_eq!(MouseAction::from_name("double"), None);
+    }
+
+    #[test]
+    fn button_and_scroll_specs_parse_every_modifier_and_reject_bad_parts() {
+        for (token, bit) in [
+            ("W", Modifiers::SUPER),
+            ("A", Modifiers::ALT),
+            ("S", Modifiers::SHIFT),
+            ("C", Modifiers::CTRL),
+            ("M", Modifiers::META),
+            ("H", Modifiers::HYPER),
+        ] {
+            assert_eq!(
+                MouseBind::parse_button_spec(&format!("{token}-Left")),
+                Some((bit, MouseButton::Left))
+            );
+        }
+        assert_eq!(
+            MouseBind::parse_button_spec("W-A-S-C-M-H-Right"),
+            Some((
+                Modifiers::SUPER
+                    | Modifiers::ALT
+                    | Modifiers::SHIFT
+                    | Modifiers::CTRL
+                    | Modifiers::META
+                    | Modifiers::HYPER,
+                MouseButton::Right,
+            ))
+        );
+        assert_eq!(
+            MouseBind::parse_button_spec("Left"),
+            Some((Modifiers::empty(), MouseButton::Left))
+        );
+        assert_eq!(MouseBind::parse_button_spec("X-Left"), None);
+        assert_eq!(MouseBind::parse_button_spec("W-Nope"), None);
+        assert_eq!(MouseBind::parse_button_spec(""), None);
+
+        assert_eq!(
+            MouseBind::parse_scroll_spec("Left"),
+            Some((Modifiers::empty(), MouseButton::ScrollLeft))
+        );
+        assert_eq!(
+            MouseBind::parse_scroll_spec("Right"),
+            Some((Modifiers::empty(), MouseButton::ScrollRight))
+        );
+        assert_eq!(
+            MouseBind::parse_scroll_spec("up"),
+            Some((Modifiers::empty(), MouseButton::ScrollUp))
+        );
+        assert_eq!(
+            MouseBind::parse_scroll_spec("down"),
+            Some((Modifiers::empty(), MouseButton::ScrollDown))
+        );
+        assert_eq!(
+            MouseBind::parse_scroll_spec("W-Left"),
+            Some((Modifiers::SUPER, MouseButton::ScrollLeft))
+        );
+        assert_eq!(
+            MouseBind::parse_scroll_spec("A-Right"),
+            Some((Modifiers::ALT, MouseButton::ScrollRight))
+        );
+        assert_eq!(MouseBind::parse_scroll_spec("Middle"), None);
+        assert_eq!(MouseBind::parse_scroll_spec("bad"), None);
+    }
+
+    #[test]
+    fn default_mousebinds_cover_all_bindings_and_scroll_conversion() {
+        let binds = default_mousebinds();
+        assert_eq!(binds.len(), 28);
+        let row = |b: &MouseBind| (b.context, b.modifiers, b.button, b.action, b.actions.clone());
+        let expected = vec![
+            row(&MouseBind {
+                context: MouseContext::Border,
+                modifiers: Modifiers::empty(),
+                button: MouseButton::Left,
+                action: MouseAction::Press,
+                actions: vec![Action::Focus, Action::Raise],
+            }),
+            row(&MouseBind {
+                context: MouseContext::Border,
+                modifiers: Modifiers::empty(),
+                button: MouseButton::Left,
+                action: MouseAction::Drag,
+                actions: vec![Action::Resize],
+            }),
+            row(&MouseBind {
+                context: MouseContext::Frame,
+                modifiers: Modifiers::SUPER,
+                button: MouseButton::Left,
+                action: MouseAction::Press,
+                actions: vec![Action::Focus, Action::Raise],
+            }),
+            row(&MouseBind {
+                context: MouseContext::Frame,
+                modifiers: Modifiers::SUPER,
+                button: MouseButton::Left,
+                action: MouseAction::Drag,
+                actions: vec![Action::Move],
+            }),
+            row(&MouseBind {
+                context: MouseContext::Frame,
+                modifiers: Modifiers::SUPER,
+                button: MouseButton::Right,
+                action: MouseAction::Press,
+                actions: vec![Action::Focus, Action::Raise],
+            }),
+            row(&MouseBind {
+                context: MouseContext::Frame,
+                modifiers: Modifiers::SUPER,
+                button: MouseButton::Right,
+                action: MouseAction::Drag,
+                actions: vec![Action::Resize],
+            }),
+            row(&MouseBind {
+                context: MouseContext::Frame,
+                modifiers: Modifiers::ALT,
+                button: MouseButton::Left,
+                action: MouseAction::Press,
+                actions: vec![Action::Focus, Action::Raise],
+            }),
+            row(&MouseBind {
+                context: MouseContext::Frame,
+                modifiers: Modifiers::ALT,
+                button: MouseButton::Left,
+                action: MouseAction::Drag,
+                actions: vec![Action::Move],
+            }),
+            row(&MouseBind {
+                context: MouseContext::Frame,
+                modifiers: Modifiers::ALT,
+                button: MouseButton::Right,
+                action: MouseAction::Press,
+                actions: vec![Action::Focus, Action::Raise],
+            }),
+            row(&MouseBind {
+                context: MouseContext::Frame,
+                modifiers: Modifiers::ALT,
+                button: MouseButton::Right,
+                action: MouseAction::Drag,
+                actions: vec![Action::Resize],
+            }),
+            row(&MouseBind {
+                context: MouseContext::Titlebar,
+                modifiers: Modifiers::empty(),
+                button: MouseButton::Left,
+                action: MouseAction::Press,
+                actions: vec![Action::Focus, Action::Raise],
+            }),
+            row(&MouseBind {
+                context: MouseContext::Titlebar,
+                modifiers: Modifiers::empty(),
+                button: MouseButton::Right,
+                action: MouseAction::Click,
+                actions: vec![Action::ShowMenu {
+                    menu: "client-menu".to_string(),
+                    at_cursor: true,
+                }],
+            }),
+            row(&MouseBind {
+                context: MouseContext::Title,
+                modifiers: Modifiers::empty(),
+                button: MouseButton::Left,
+                action: MouseAction::Drag,
+                actions: vec![Action::Move],
+            }),
+            row(&MouseBind {
+                context: MouseContext::Title,
+                modifiers: Modifiers::empty(),
+                button: MouseButton::Left,
+                action: MouseAction::DoubleClick,
+                actions: vec![Action::ToggleMaximize {
+                    horizontal: true,
+                    vertical: true,
+                }],
+            }),
+            row(&MouseBind {
+                context: MouseContext::Titlebar,
+                modifiers: Modifiers::empty(),
+                button: MouseButton::ScrollUp,
+                action: MouseAction::Scroll,
+                actions: vec![Action::Unfocus, Action::Shade],
+            }),
+            row(&MouseBind {
+                context: MouseContext::Titlebar,
+                modifiers: Modifiers::empty(),
+                button: MouseButton::ScrollDown,
+                action: MouseAction::Scroll,
+                actions: vec![Action::Unshade, Action::Focus],
+            }),
+            row(&MouseBind {
+                context: MouseContext::Iconify,
+                modifiers: Modifiers::empty(),
+                button: MouseButton::Left,
+                action: MouseAction::Click,
+                actions: vec![Action::Iconify],
+            }),
+            row(&MouseBind {
+                context: MouseContext::Maximize,
+                modifiers: Modifiers::empty(),
+                button: MouseButton::Left,
+                action: MouseAction::Click,
+                actions: vec![Action::ToggleMaximize {
+                    horizontal: true,
+                    vertical: true,
+                }],
+            }),
+            row(&MouseBind {
+                context: MouseContext::Close,
+                modifiers: Modifiers::empty(),
+                button: MouseButton::Left,
+                action: MouseAction::Click,
+                actions: vec![Action::Close],
+            }),
+            row(&MouseBind {
+                context: MouseContext::WindowMenu,
+                modifiers: Modifiers::empty(),
+                button: MouseButton::Left,
+                action: MouseAction::Click,
+                actions: vec![Action::ShowMenu {
+                    menu: "client-menu".to_string(),
+                    at_cursor: true,
+                }],
+            }),
+            row(&MouseBind {
+                context: MouseContext::Shade,
+                modifiers: Modifiers::empty(),
+                button: MouseButton::Left,
+                action: MouseAction::Click,
+                actions: vec![Action::ToggleShade],
+            }),
+            row(&MouseBind {
+                context: MouseContext::AllDesktops,
+                modifiers: Modifiers::empty(),
+                button: MouseButton::Left,
+                action: MouseAction::Click,
+                actions: vec![Action::ToggleOmnipresent],
+            }),
+            row(&MouseBind {
+                context: MouseContext::Client,
+                modifiers: Modifiers::empty(),
+                button: MouseButton::Left,
+                action: MouseAction::Press,
+                actions: vec![Action::Focus, Action::Raise],
+            }),
+            row(&MouseBind {
+                context: MouseContext::Client,
+                modifiers: Modifiers::empty(),
+                button: MouseButton::Right,
+                action: MouseAction::Press,
+                actions: vec![Action::Focus, Action::Raise],
+            }),
+            row(&MouseBind {
+                context: MouseContext::Client,
+                modifiers: Modifiers::empty(),
+                button: MouseButton::Middle,
+                action: MouseAction::Press,
+                actions: vec![Action::Focus, Action::Raise],
+            }),
+            row(&MouseBind {
+                context: MouseContext::Root,
+                modifiers: Modifiers::empty(),
+                button: MouseButton::Right,
+                action: MouseAction::Click,
+                actions: vec![Action::ShowMenu {
+                    menu: "root-menu".to_string(),
+                    at_cursor: true,
+                }],
+            }),
+            row(&MouseBind {
+                context: MouseContext::Root,
+                modifiers: Modifiers::empty(),
+                button: MouseButton::ScrollUp,
+                action: MouseAction::Scroll,
+                actions: vec![Action::GoToDesktop {
+                    to: "left".to_string(),
+                    wrap: true,
+                }],
+            }),
+            row(&MouseBind {
+                context: MouseContext::Root,
+                modifiers: Modifiers::empty(),
+                button: MouseButton::ScrollDown,
+                action: MouseAction::Scroll,
+                actions: vec![Action::GoToDesktop {
+                    to: "right".to_string(),
+                    wrap: true,
+                }],
+            }),
+        ];
+        let actual: Vec<_> = binds.iter().map(row).collect();
+        assert_eq!(actual, expected);
+    }
+}

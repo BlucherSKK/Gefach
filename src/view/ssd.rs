@@ -1465,4 +1465,102 @@ mod tests {
         let in_h = in_bot - in_top;
         assert!((6..=11).contains(&in_h), "inactive size 8 + 2 clamps to 10px, height {in_h}");
     }
+    #[test]
+    fn render_ssd_side_borders_colors_locations_and_side_color_mask() {
+        use crate::theme::border::BorderStyle;
+
+        let mut theme = high_contrast_theme();
+        let side = BorderStyle::SideColor {
+            up: Rgba::rgb(255, 0, 0),
+            down: Rgba::rgb(0, 255, 0),
+            left: Rgba::rgb(0, 0, 255),
+            right: Rgba::rgb(255, 255, 0),
+        };
+        theme.active.border = side.clone();
+        theme.inactive.border = side.clone();
+        let mut rc = test_rc();
+        rc.corner_radius = 0;
+        rc.title_buttons_left.clear();
+        rc.title_buttons_right.clear();
+        rc.show_title = false;
+        let font = FontRenderer::load(None);
+        let metrics = test_metrics(); // bw=5, th=30
+        let client_sz = Size::from((300, 150));
+
+        let ssd = render_ssd(client_sz, "", true, false, false, None, metrics, &theme, &rc, &font);
+        assert_eq!(ssd.side_borders.len(), 3);
+        let (left, right, bottom) =
+            (&ssd.side_borders[0], &ssd.side_borders[1], &ssd.side_borders[2]);
+        assert_eq!(left.1, Point::from((-5, 0)));
+        assert_eq!(left.2, Size::from((5, 150)));
+        assert_eq!(right.1, Point::from((300, 0)));
+        assert_eq!(right.2, Size::from((5, 150)));
+        assert_eq!(bottom.1, Point::from((-5, 150)));
+        assert_eq!(bottom.2, Size::from((310, 5)));
+
+        // Left border is blue for its full height; top rows must not become
+        // the top color and lower rows must not turn into the bottom color.
+        assert_eq!(pixel_at(&left.0, 0, 0), [0, 0, 255, 255]);
+        assert_eq!(pixel_at(&left.0, 0, 40), [0, 0, 255, 255]);
+        assert_eq!(pixel_at(&left.0, 0, 149), [0, 0, 255, 255]);
+        // Right border is yellow for its full height.
+        assert_eq!(pixel_at(&right.0, 0, 0), [255, 255, 0, 255]);
+        assert_eq!(pixel_at(&right.0, 0, 40), [255, 255, 0, 255]);
+        assert_eq!(pixel_at(&right.0, 0, 149), [255, 255, 0, 255]);
+        // Bottom border: left corner keeps left color at top row, far-right keeps
+        // right color at top row, and the middle row uses the bottom color.
+        assert_eq!(pixel_at(&bottom.0, 0, 0), [0, 0, 255, 255]);
+        assert_eq!(pixel_at(&bottom.0, 100, 0), [0, 255, 0, 255]);
+        let right_top = pixel_at(&bottom.0, 309, 0);
+        assert_eq!(right_top, [255, 255, 0, 255]);
+
+        // A zero-height client has no side or bottom borders.
+        let zero_h = render_ssd(
+            Size::from((300, 0)),
+            "",
+            true,
+            false,
+            false,
+            None,
+            metrics,
+            &theme,
+            &rc,
+            &font,
+        );
+        assert!(zero_h.side_borders.is_empty());
+
+        // Texture border right side: sub_x must vary the sampled texture column;
+        // shifting sub_x past outer_w clamps every pixel to the last column.
+        let mut pixels = Vec::with_capacity(32 * 32 * 4);
+        for y in 0..32u32 {
+            for x in 0..32u32 {
+                pixels.extend_from_slice(&[x as u8, y as u8, ((x * 7 + y * 13) & 0xff) as u8, 255]);
+            }
+        }
+        let texture = crate::theme::border::BorderTexture::from_rgba(32, 32, pixels).unwrap();
+        theme.active.border = BorderStyle::Texture {
+            texture: std::sync::Arc::new(texture),
+            fallback: Rgba::rgb(1, 2, 3),
+        };
+        let textured =
+            render_ssd(client_sz, "", true, false, false, None, metrics, &theme, &rc, &font);
+        let right_tex = &textured.side_borders[1].0;
+        let mut columns_differ = false;
+        for x in 1..5 {
+            if pixel_at(right_tex, 0, 0) != pixel_at(right_tex, x, 0) {
+                columns_differ = true;
+            }
+        }
+        assert!(columns_differ, "textured right border must sample different columns");
+        theme.active.border = side;
+
+        // Unshaded rounded top border gets the rounded mask on top corners only;
+        // bottom corners of the titlebar strip stay square.
+        rc.corner_radius = 10;
+        let rounded =
+            render_ssd(client_sz, "", true, false, false, None, metrics, &theme, &rc, &font);
+        let (tb, _, _) = rounded.titlebar.unwrap();
+        assert_eq!(pixel_at(&tb, 0, 34), [0, 0, 255, 255]);
+        assert_eq!(pixel_at(&tb, 0, 0)[3], 0);
+    }
 }

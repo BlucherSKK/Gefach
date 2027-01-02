@@ -177,3 +177,216 @@ pub fn select_best_mode_index(
     }
     best_idx
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(x: i32, y: i32, w: i32, h: i32) -> Rectangle<i32, Logical> {
+        Rectangle::new(Point::from((x, y)), Size::from((w, h)))
+    }
+
+    #[test]
+    fn logical_output_size_all_transforms_scales_and_rounding() {
+        let transforms = [
+            (Transform::Normal, false),
+            (Transform::_90, true),
+            (Transform::_180, false),
+            (Transform::_270, true),
+            (Transform::Flipped, false),
+            (Transform::Flipped90, true),
+            (Transform::Flipped180, false),
+            (Transform::Flipped270, true),
+        ];
+        for (tf, swap) in transforms {
+            let expected = if swap {
+                Size::from((720, 1280))
+            } else {
+                Size::from((1280, 720))
+            };
+            assert_eq!(logical_output_size(1280, 720, tf, 1.0), expected, "{tf:?}");
+        }
+        assert_eq!(
+            logical_output_size(2560, 1440, Transform::Normal, 2.0),
+            Size::from((1280, 720))
+        );
+        assert_eq!(
+            logical_output_size(1921, 1081, Transform::Normal, 1.5),
+            Size::from((1281, 721))
+        );
+        assert_eq!(
+            logical_output_size(1920, 1080, Transform::Normal, 0.1),
+            Size::from((1920, 1080))
+        );
+        assert_eq!(
+            logical_output_size(1920, 1080, Transform::Normal, 0.0),
+            Size::from((1920, 1080))
+        );
+        assert_eq!(
+            logical_output_size(1920, 1080, Transform::Normal, -2.0),
+            Size::from((1920, 1080))
+        );
+        assert_eq!(logical_output_size(1, 1, Transform::Normal, 100.0), Size::from((1, 1)));
+    }
+
+    #[test]
+    fn clamp_pointer_to_outputs_empty_inside_edges_and_ties() {
+        let proposed = Point::from((50.0, 60.0));
+        assert_eq!(clamp_pointer_to_outputs(proposed, &[]), proposed);
+
+        let rects = [rect(0, 0, 100, 100), rect(120, 0, 100, 100)];
+        for p in [
+            Point::from((0.0, 0.0)),
+            Point::from((99.0, 99.0)),
+            Point::from((50.0, 0.0)),
+            Point::from((120.0, 0.0)),
+            Point::from((219.0, 99.0)),
+        ] {
+            assert_eq!(clamp_pointer_to_outputs(p, &rects), p, "{p:?}");
+        }
+        assert_eq!(
+            clamp_pointer_to_outputs(Point::from((-10.0, 50.0)), &rects),
+            Point::from((0.0, 50.0))
+        );
+        assert_eq!(
+            clamp_pointer_to_outputs(Point::from((250.0, 50.0)), &rects),
+            Point::from((219.0, 50.0))
+        );
+        assert_eq!(
+            clamp_pointer_to_outputs(Point::from((50.0, -5.0)), &rects),
+            Point::from((50.0, 0.0))
+        );
+        assert_eq!(
+            clamp_pointer_to_outputs(Point::from((50.0, 150.0)), &rects),
+            Point::from((50.0, 99.0))
+        );
+        assert_eq!(
+            clamp_pointer_to_outputs(
+                Point::from((109.5, 50.0)),
+                &[rect(0, 0, 100, 100), rect(120, 0, 100, 100)]
+            ),
+            Point::from((99.0, 50.0))
+        );
+        assert_eq!(
+            clamp_pointer_to_outputs(
+                Point::from((109.5, 50.0)),
+                &[rect(120, 0, 100, 100), rect(0, 0, 100, 100)]
+            ),
+            Point::from((120.0, 50.0))
+        );
+
+        let one = [rect(10, 20, 1, 1)];
+        assert_eq!(
+            clamp_pointer_to_outputs(Point::from((10.0, 20.0)), &one),
+            Point::from((10.0, 20.0))
+        );
+        assert_eq!(
+            clamp_pointer_to_outputs(Point::from((11.5, 20.5)), &one),
+            Point::from((10.0, 20.0))
+        );
+        assert_eq!(
+            clamp_pointer_to_outputs(Point::from((8.0, 18.0)), &one),
+            Point::from((10.0, 20.0))
+        );
+
+        // Just past the right/bottom edge of an output is clamped to size - 1.
+        let edge = [rect(0, 0, 100, 100)];
+        assert_eq!(
+            clamp_pointer_to_outputs(Point::from((100.0, 0.0)), &edge),
+            Point::from((99.0, 0.0))
+        );
+        assert_eq!(
+            clamp_pointer_to_outputs(Point::from((0.0, 100.0)), &edge),
+            Point::from((0.0, 99.0))
+        );
+        // Far outside right/bottom with nonzero origin catches the max-bound
+        // arithmetic inside the "already inside" loop.
+        let horizontal_far = [rect(0, 0, 100, 100), rect(120, 0, 100, 100)];
+        assert_eq!(
+            clamp_pointer_to_outputs(Point::from((220.0, 0.0)), &horizontal_far),
+            Point::from((219.0, 0.0))
+        );
+        let vertical_far = [rect(0, 0, 100, 100), rect(0, 120, 100, 100)];
+        assert_eq!(
+            clamp_pointer_to_outputs(Point::from((0.0, 220.0)), &vertical_far),
+            Point::from((0.0, 219.0))
+        );
+        // Different vertical positions exercise dy and the d2 sum/product terms.
+        assert_eq!(
+            clamp_pointer_to_outputs(Point::from((-20.0, 110.0)), &vertical_far),
+            Point::from((0.0, 120.0))
+        );
+        assert_eq!(
+            clamp_pointer_to_outputs(Point::from((-20.0, -20.0)), &vertical_far),
+            Point::from((0.0, 0.0))
+        );
+
+        // Equal-distance tie keeps the first output.
+        let tie = [rect(0, 0, 10, 10), rect(20, 0, 10, 10)];
+        assert_eq!(
+            clamp_pointer_to_outputs(Point::from((14.5, 5.0)), &tie),
+            Point::from((9.0, 5.0))
+        );
+        assert_eq!(
+            clamp_pointer_to_outputs(Point::from((14.5, 5.0)), &[tie[1], tie[0]]),
+            Point::from((20.0, 5.0))
+        );
+    }
+
+    #[test]
+    fn output_index_at_contains_half_open_bounds_and_falls_back_nearest() {
+        let rects = [rect(0, 0, 100, 100), rect(100, 0, 100, 100), rect(0, 100, 100, 100)];
+        assert_eq!(output_index_at(Point::from((0.0, 0.0)), &[]), None);
+        assert_eq!(output_index_at(Point::from((0.0, 0.0)), &rects), Some(0));
+        assert_eq!(output_index_at(Point::from((99.999, 99.999)), &rects), Some(0));
+        assert_eq!(output_index_at(Point::from((100.0, 50.0)), &rects), Some(1));
+        assert_eq!(output_index_at(Point::from((199.999, 99.999)), &rects), Some(1));
+        assert_eq!(output_index_at(Point::from((50.0, 100.0)), &rects), Some(2));
+        assert_eq!(output_index_at(Point::from((200.0, 50.0)), &rects), Some(1));
+        assert_eq!(output_index_at(Point::from((50.0, 200.0)), &rects), Some(2));
+        assert_eq!(output_index_at(Point::from((-10.0, -10.0)), &rects), Some(0));
+        assert_eq!(output_index_at(Point::from((250.0, 50.0)), &[rect(0, 0, 100, 100)]), Some(0));
+
+        let one = [rect(10, 20, 1, 1)];
+        assert_eq!(output_index_at(Point::from((10.0, 20.0)), &one), Some(0));
+        assert_eq!(output_index_at(Point::from((10.5, 20.5)), &one), Some(0));
+        assert_eq!(output_index_at(Point::from((8.0, 18.0)), &one), Some(0));
+
+        let tie = [rect(0, 0, 10, 10), rect(20, 0, 10, 10)];
+        assert_eq!(output_index_at(Point::from((14.5, 5.0)), &tie), Some(0));
+        assert_eq!(output_index_at(Point::from((14.5, 5.0)), &[tie[1], tie[0]]), Some(0));
+
+        // Vertical gap/corner points catch the max_y arithmetic and dy/d2 terms.
+        let vertical = [rect(0, 0, 100, 100), rect(0, 120, 100, 100)];
+        assert_eq!(output_index_at(Point::from((-20.0, 110.0)), &vertical), Some(1));
+        assert_eq!(output_index_at(Point::from((-20.0, 61.0)), &vertical), Some(0));
+        assert_eq!(output_index_at(Point::from((-20.0, -20.0)), &vertical), Some(0));
+        let horizontal = [rect(0, 0, 100, 100), rect(120, 0, 100, 100)];
+        assert_eq!(output_index_at(Point::from((110.0, -20.0)), &horizontal), Some(1));
+        assert_eq!(output_index_at(Point::from((61.0, -20.0)), &horizontal), Some(0));
+        assert_eq!(output_index_at(Point::from((-20.0, -20.0)), &horizontal), Some(0));
+    }
+
+    #[test]
+    fn select_best_mode_index_filters_dimensions_refresh_and_preference() {
+        assert_eq!(select_best_mode_index(&[], 1920, 1080, Some(60_000)), None);
+        let modes = [
+            (1280, 1080, 60_000, true),
+            (1920, 720, 60_000, true),
+            (1920, 1080, 60_000, false),
+            (1920, 1080, 120_000, true),
+            (1920, 1080, 50_000, true),
+        ];
+        assert_eq!(select_best_mode_index(&modes, 1920, 1080, None), Some(3));
+        assert_eq!(select_best_mode_index(&modes, 1920, 1080, Some(50_000)), Some(4));
+        assert_eq!(select_best_mode_index(&modes, 1920, 1080, Some(55_000)), Some(2));
+        assert_eq!(select_best_mode_index(&modes, 1920, 1080, Some(61_000)), Some(2));
+        assert_eq!(select_best_mode_index(&modes, 1920, 1080, Some(200_000)), Some(3));
+        assert_eq!(select_best_mode_index(&modes, 1920, 1080, Some(105_000)), Some(3));
+        assert_eq!(select_best_mode_index(&modes, 1024, 768, Some(60_000)), None);
+        assert_eq!(select_best_mode_index(&[(640, 480, 60_000, false)], 640, 480, None), Some(0));
+        // Equal refresh distance keeps the first matching mode.
+        let tied = [(1920, 1080, 60_000, false), (1920, 1080, 120_000, false)];
+        assert_eq!(select_best_mode_index(&tied, 1920, 1080, Some(90_000)), Some(0));
+    }
+}

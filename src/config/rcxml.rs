@@ -1994,6 +1994,7 @@ pub fn parse_actions(parent: Node) -> Vec<Action> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::mousebind::MouseButton;
 
     fn merge(xml: &str) -> RcXml {
         let mut rc = RcXml::default();
@@ -2347,5 +2348,941 @@ mod tests {
             </gefach_config>"#,
         );
         assert_eq!(unknown_preserves_new.burn_my_window_theme, BurnMyWindowTheme::AperturePanels);
+    }
+
+    #[test]
+    fn enum_and_small_parser_helpers() {
+        for (name, want) in [
+            ("icon", TitlebarButton::WindowMenu),
+            ("menu", TitlebarButton::WindowMenu),
+            ("windowmenu", TitlebarButton::WindowMenu),
+            ("iconify", TitlebarButton::Iconify),
+            ("minimize", TitlebarButton::Iconify),
+            ("max", TitlebarButton::Maximize),
+            ("maximize", TitlebarButton::Maximize),
+            ("close", TitlebarButton::Close),
+            ("shade", TitlebarButton::Shade),
+            ("desk", TitlebarButton::AllDesktops),
+            ("alldesktops", TitlebarButton::AllDesktops),
+            ("omnipresent", TitlebarButton::AllDesktops),
+        ] {
+            assert_eq!(TitlebarButton::from_name(name), Some(want), "{name}");
+        }
+        assert_eq!(TitlebarButton::from_name(" Close "), Some(TitlebarButton::Close));
+        assert_eq!(TitlebarButton::from_name("unknown"), None);
+
+        for (raw, parsed, s, tr) in [
+            ("normal", OutputTransform::Normal, "normal", Transform::Normal),
+            ("0", OutputTransform::Normal, "normal", Transform::Normal),
+            ("90", OutputTransform::Rotate90, "90", Transform::_90),
+            ("rotate90", OutputTransform::Rotate90, "90", Transform::_90),
+            ("vertical", OutputTransform::Rotate90, "90", Transform::_90),
+            ("180", OutputTransform::Rotate180, "180", Transform::_180),
+            ("rotate180", OutputTransform::Rotate180, "180", Transform::_180),
+            ("270", OutputTransform::Rotate270, "270", Transform::_270),
+            ("rotate270", OutputTransform::Rotate270, "270", Transform::_270),
+            ("flipped", OutputTransform::Flipped, "flipped", Transform::Flipped),
+            ("flipped-90", OutputTransform::Flipped90, "flipped-90", Transform::Flipped90),
+            ("flipped90", OutputTransform::Flipped90, "flipped-90", Transform::Flipped90),
+            ("flipped-180", OutputTransform::Flipped180, "flipped-180", Transform::Flipped180),
+            ("flipped180", OutputTransform::Flipped180, "flipped-180", Transform::Flipped180),
+            ("flipped-270", OutputTransform::Flipped270, "flipped-270", Transform::Flipped270),
+            ("flipped270", OutputTransform::Flipped270, "flipped-270", Transform::Flipped270),
+        ] {
+            assert_eq!(OutputTransform::parse(raw), Some(parsed), "{raw}");
+            assert_eq!(parsed.as_str(), s, "{raw}");
+            assert_eq!(parsed.to_transform(), tr, "{raw}");
+            assert_eq!(OutputTransform::from_transform(tr), parsed, "{raw}");
+        }
+        assert_eq!(OutputTransform::parse("bogus"), None);
+
+        assert_eq!(OutputConfig::parse_mode("1280x720"), Some((1280, 720, None)));
+        assert_eq!(OutputConfig::parse_mode(" 1280X720@60Hz "), Some((1280, 720, Some(60_000))));
+        assert_eq!(OutputConfig::parse_mode("720x480@59.94fps"), Some((720, 480, Some(59_940))));
+        assert_eq!(OutputConfig::parse_mode("800x600@60.0"), Some((800, 600, Some(60_000))));
+        assert_eq!(OutputConfig::parse_mode("0x600"), None);
+        assert_eq!(OutputConfig::parse_mode("800x0"), None);
+        assert_eq!(OutputConfig::parse_mode("800x600@bad"), None);
+        assert_eq!(OutputConfig::parse_mode("800"), None);
+
+        assert_eq!(OutputConfig::parse_pos("-10,20"), Some((-10, 20)));
+        assert_eq!(OutputConfig::parse_pos("10"), None);
+
+        assert_eq!(KeyboardLayoutConfig::from_code("en").code, "us");
+        assert_eq!(KeyboardLayoutConfig::from_code("EN").name, "English (US)");
+        assert_eq!(KeyboardLayoutConfig::from_code("ru").short, "RU");
+        assert_eq!(KeyboardLayoutConfig::from_code("zz").name, "ZZ");
+        assert_eq!(KeyboardLayoutConfig::from_code("zz").short, "ZZ");
+
+        assert_eq!(XwaylandMode::parse("lazy"), XwaylandMode::Lazy);
+        assert_eq!(XwaylandMode::parse("off"), XwaylandMode::Off);
+        assert_eq!(XwaylandMode::parse("yes"), XwaylandMode::Always);
+
+        assert!(DecorationMode::Server.draw_ssd());
+        assert!(!DecorationMode::Client.draw_ssd());
+        assert!(!DecorationMode::None.draw_ssd());
+        assert_eq!(DecorationMode::from_config("client"), DecorationMode::Client);
+        assert_eq!(DecorationMode::from_config("none"), DecorationMode::None);
+        assert_eq!(DecorationMode::from_config("server"), DecorationMode::Server);
+
+        assert_eq!(parse_switcher_output_filter(""), WindowSwitcherOutputFilter::All);
+        assert_eq!(parse_switcher_output_filter(" ALL "), WindowSwitcherOutputFilter::All);
+        assert_eq!(parse_switcher_output_filter("mouse"), WindowSwitcherOutputFilter::Cursor);
+        assert_eq!(parse_switcher_output_filter("active"), WindowSwitcherOutputFilter::Focused);
+        assert_eq!(parse_switcher_output_filter("primary"), WindowSwitcherOutputFilter::Primary);
+        assert_eq!(
+            parse_switcher_output_filter(" DP-1 "),
+            WindowSwitcherOutputFilter::Named("DP-1".into())
+        );
+
+        assert_eq!(
+            parse_titlebar_layout("icon,shade:max,close"),
+            (
+                vec![TitlebarButton::WindowMenu, TitlebarButton::Shade],
+                vec![TitlebarButton::Maximize, TitlebarButton::Close]
+            )
+        );
+        assert_eq!(
+            parse_titlebar_layout("close,maximize"),
+            (vec![], vec![TitlebarButton::Close, TitlebarButton::Maximize])
+        );
+
+        let rc = RcXml::default();
+        assert_eq!(rc.switcher_osd_font_px(), 12.0);
+        let mut sized = RcXml::default();
+        sized.font_osd.size = 20.0;
+        assert_eq!(sized.switcher_osd_font_px(), 22.0);
+        sized.switcher_osd_font_size = Some(15.0);
+        assert_eq!(sized.switcher_osd_font_px(), 15.0);
+        sized.switcher_osd_font_size = Some(2.0);
+        assert_eq!(sized.switcher_osd_font_px(), 6.0);
+    }
+
+    #[test]
+    fn core_placement_focus_resistance_resize_and_snapping_sections() {
+        let tearing = |value: &str| {
+            merge(&format!(
+                "<openbox_config><core><allowTearing>{value}</allowTearing></core></openbox_config>"
+            ))
+            .allow_tearing
+        };
+        for yes in ["yes", "true", "ON", "1"] {
+            assert_eq!(tearing(yes), TearingMode::Enabled, "{yes}");
+        }
+        assert_eq!(tearing("fullscreen"), TearingMode::Fullscreen);
+        assert_eq!(tearing("fullscreenforced"), TearingMode::FullscreenForced);
+        assert_eq!(tearing("no"), TearingMode::Disabled);
+
+        let core = merge(
+            r#"<openbox_config><core>
+                <gap>12</gap>
+                <autoEnableOutputs>no</autoEnableOutputs>
+                <reuseOutputMode>yes</reuseOutputMode>
+                <primarySelection>no</primarySelection>
+                <xwayland>lazy</xwayland>
+            </core></openbox_config>"#,
+        );
+        assert_eq!(core.gap, 12);
+        assert!(!core.auto_enable_outputs);
+        assert!(core.reuse_output_mode);
+        assert!(!core.primary_selection);
+        assert_eq!(core.xwayland, XwaylandMode::Lazy);
+
+        for (xml, want) in [
+            ("automatic", PlacementPolicy::Automatic),
+            ("center", PlacementPolicy::Center),
+            ("cursor", PlacementPolicy::Cursor),
+            ("cascade", PlacementPolicy::Cascade),
+        ] {
+            let rc = merge(&format!(
+                "<openbox_config><placement><policy>{xml}</policy></placement></openbox_config>"
+            ));
+            assert_eq!(rc.placement_policy, want);
+        }
+        let placement = merge(
+            r#"<openbox_config><placement><cascadeOffset x="11" y="-7"/></placement></openbox_config>"#,
+        );
+        assert_eq!((placement.cascade_offset_x, placement.cascade_offset_y), (11, -7));
+
+        let focus = merge(
+            r#"<openbox_config><focus>
+                <followMouse>yes</followMouse>
+                <followMouseRequiresMovement>no</followMouseRequiresMovement>
+                <raiseOnFocus>yes</raiseOnFocus>
+                <raiseOnFocusDelay>250</raiseOnFocusDelay>
+            </focus></openbox_config>"#,
+        );
+        assert!(focus.focus_follow_mouse);
+        assert!(!focus.focus_follow_mouse_requires_movement);
+        assert!(focus.raise_on_focus);
+        assert_eq!(focus.raise_on_focus_delay_ms, 250);
+
+        let resistance = merge(
+            r#"<openbox_config><resistance>
+                <screenEdgeStrength>13</screenEdgeStrength>
+                <windowEdgeStrength>27</windowEdgeStrength>
+                <unSnapThreshold>33</unSnapThreshold>
+                <unMaximizeThreshold>44</unMaximizeThreshold>
+            </resistance></openbox_config>"#,
+        );
+        assert_eq!(resistance.screen_edge_strength, 13);
+        assert_eq!(resistance.window_edge_strength, 27);
+        assert_eq!(resistance.unsnap_threshold, 33);
+        assert_eq!(resistance.unmaximize_threshold, 44);
+
+        let resize = merge(
+            r#"<openbox_config><resize>
+                <popupShow>always</popupShow>
+                <drawContents>no</drawContents>
+                <cornerRange>17</cornerRange>
+                <minimumArea>-3</minimumArea>
+            </resize></openbox_config>"#,
+        );
+        assert_eq!(resize.resize_indicator, ResizeIndicatorMode::Always);
+        assert!(!resize.resize_draw_contents);
+        assert_eq!(resize.resize_corner_range, Some(17));
+        assert_eq!(resize.resize_minimum_area, 0);
+        let nonpixel = merge(
+            r#"<openbox_config><resize><popupShow>nonpixel</popupShow></resize></openbox_config>"#,
+        );
+        assert_eq!(nonpixel.resize_indicator, ResizeIndicatorMode::NonPixel);
+
+        let range_text =
+            merge(r#"<openbox_config><snapping><range>15</range></snapping></openbox_config>"#);
+        assert_eq!((range_text.snap_range_inner, range_text.snap_range_outer), (15, 15));
+        let range_attrs = merge(
+            r#"<openbox_config><snapping><range inner="4" outer="9"/></snapping></openbox_config>"#,
+        );
+        assert_eq!((range_attrs.snap_range_inner, range_attrs.snap_range_outer), (4, 9));
+        // Only inner attribute + text is provided: attribute wins and outer stays default.
+        let range_partial = merge(
+            r#"<openbox_config><snapping><range inner="5">7</range></snapping></openbox_config>"#,
+        );
+        assert_eq!((range_partial.snap_range_inner, range_partial.snap_range_outer), (5, 10));
+
+        let snap = merge(
+            r#"<openbox_config><snapping>
+                <cornerRange>23</cornerRange>
+                <topMaximize>no</topMaximize>
+                <notifyClient>region</notifyClient>
+                <overlay enabled="no"><animation><enabled>no</enabled></animation></overlay>
+            </snapping></openbox_config>"#,
+        );
+        assert_eq!(snap.snap_corner_range, 23);
+        assert!(!snap.snap_top_maximize);
+        assert_eq!(snap.snap_tiling_events_mode, TilingEventsMode::Region);
+        assert!(!snap.snap_overlay_enabled);
+        assert!(!snap.snap_overlay_animation_enabled);
+
+        for (text, want) in [
+            ("never", TilingEventsMode::Never),
+            ("edge", TilingEventsMode::Edge),
+            ("always", TilingEventsMode::Always),
+        ] {
+            let rc = merge(&format!(
+                "<openbox_config><snapping><notifyClient>{text}</notifyClient></snapping></openbox_config>"
+            ));
+            assert_eq!(rc.snap_tiling_events_mode, want, "{text}");
+        }
+
+        // Each curve conjunction rejects a single bad coordinate.
+        let valid = "<curve x1=\"0.2\" y1=\"0.3\" x2=\"0.7\" y2=\"0.8\"/>";
+        let rc = merge(&format!(
+            "<openbox_config><snapping><animation>{valid}</animation></snapping></openbox_config>"
+        ));
+        assert_eq!(rc.snap_overlay_animation_curve, CubicBezier::new(0.2, 0.3, 0.7, 0.8));
+        for (attrs, name) in [
+            ("x1=\"NaN\" y1=\"0.3\" x2=\"0.7\" y2=\"0.8\"", "x1 nan"),
+            ("x1=\"0.2\" y1=\"NaN\" x2=\"0.7\" y2=\"0.8\"", "y1 nan"),
+            ("x1=\"0.2\" y1=\"0.3\" x2=\"NaN\" y2=\"0.8\"", "x2 nan"),
+            ("x1=\"0.2\" y1=\"0.3\" x2=\"0.7\" y2=\"NaN\"", "y2 nan"),
+            ("x1=\"2.0\" y1=\"0.3\" x2=\"0.7\" y2=\"0.8\"", "x1 range"),
+            ("x1=\"0.2\" y1=\"0.3\" x2=\"2.0\" y2=\"0.8\"", "x2 range"),
+        ] {
+            let rc = merge(&format!(
+                "<openbox_config><snapping><animation><curve {attrs}/></animation></snapping></openbox_config>"
+            ));
+            assert_eq!(rc.snap_overlay_animation_curve, DEFAULT_SNAP_OVERLAY_CURVE, "{name}");
+        }
+    }
+
+    #[test]
+    fn theme_section_parses_overwrites_buttons_fonts_and_defaults() {
+        let nonempty = merge(
+            r#"<openbox_config><theme>
+                <name>MyTheme</name>
+                <icon>Icons</icon>
+                <fallbackAppIcon>fallback-icon</fallbackAppIcon>
+                <cornerRadius>4</cornerRadius>
+                <keepBorder>no</keepBorder>
+                <maximizedDecoration>none</maximizedDecoration>
+                <dropShadows>yes</dropShadows>
+                <dropShadowsOnTiled>yes</dropShadowsOnTiled>
+                <titlebar>
+                    <showTitle>no</showTitle>
+                    <layout>icon,shade:max,close</layout>
+                </titlebar>
+            </theme></openbox_config>"#,
+        );
+        assert_eq!(nonempty.theme_name.as_deref(), Some("MyTheme"));
+        assert_eq!(nonempty.icon_theme_name.as_deref(), Some("Icons"));
+        assert_eq!(nonempty.fallback_app_icon, "fallback-icon");
+        assert_eq!(nonempty.corner_radius, 4);
+        assert!(!nonempty.keep_border);
+        assert!(nonempty.hide_maximized_titlebar);
+        assert!(nonempty.drop_shadows);
+        assert!(nonempty.drop_shadows_on_tiled);
+        assert!(!nonempty.show_title);
+        assert_eq!(
+            nonempty.title_buttons_left,
+            vec![TitlebarButton::WindowMenu, TitlebarButton::Shade]
+        );
+        assert_eq!(
+            nonempty.title_buttons_right,
+            vec![TitlebarButton::Maximize, TitlebarButton::Close]
+        );
+
+        let empty = merge(
+            r#"<openbox_config><theme>
+                <name>  </name><icon> </icon><fallbackAppIcon>  </fallbackAppIcon>
+            </theme></openbox_config>"#,
+        );
+        assert!(empty.theme_name.is_none());
+        assert!(empty.icon_theme_name.is_none());
+        assert_eq!(empty.fallback_app_icon, "gefach");
+        assert_eq!(
+            merge(
+                "<openbox_config><theme><cornerRadius>-4</cornerRadius></theme></openbox_config>"
+            )
+            .corner_radius,
+            0
+        );
+
+        let overwrite = merge(
+            r##"<openbox_config><theme><overwrite>
+                <item name="plain" value="v"/>
+                <item name="text">hello</item>
+                <item name="skip-other" type="color"/>
+                <item name="coloronly" color="#112233"/>
+                <item name="uponly" color-up="#111111"/>
+                <item name="downonly" color-down="#222222"/>
+                <item name="leftonly" color-left="#333333"/>
+                <item name="rightonly" color-right="#444444"/>
+                <item name="fallback_attr" type="color" value=" ">#ff0000</item>
+                <item name="no_fallback" type="color">   </item>
+                <item name="texcolor" type="texture" texture="x.png" color="#abc">fallback</item>
+                <not-item name="ignored" value="x"/>
+                <item value="nameless"/>
+            </overwrite></theme></openbox_config>"##,
+        );
+        assert_eq!(
+            overwrite.theme_overwrite,
+            vec![("plain".to_string(), "v".to_string()), ("text".to_string(), "hello".to_string())]
+        );
+        let names: Vec<&str> =
+            overwrite.theme_border_overwrites.iter().map(|o| o.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "skip-other",
+                "coloronly",
+                "uponly",
+                "downonly",
+                "leftonly",
+                "rightonly",
+                "fallback_attr",
+                "no_fallback",
+                "texcolor"
+            ]
+        );
+        let by = |name: &str| {
+            overwrite
+                .theme_border_overwrites
+                .iter()
+                .find(|o| o.name == name)
+                .unwrap_or_else(|| panic!("missing {name}"))
+        };
+        assert_eq!(by("coloronly").color.as_deref(), Some("#112233"));
+        assert_eq!(by("uponly").color_up.as_deref(), Some("#111111"));
+        assert_eq!(by("downonly").color_down.as_deref(), Some("#222222"));
+        assert_eq!(by("leftonly").color_left.as_deref(), Some("#333333"));
+        assert_eq!(by("rightonly").color_right.as_deref(), Some("#444444"));
+        assert_eq!(by("fallback_attr").color.as_deref(), Some("#ff0000"));
+        assert_eq!(by("no_fallback").color, None);
+        assert_eq!(by("texcolor").color, None);
+        assert_eq!(by("texcolor").texture.as_deref(), Some("x.png"));
+
+        let fonts = merge(
+            r#"<openbox_config><theme>
+                <font place="activewindow" name="Attr" size="20">
+                    <name>Arial</name><size>12</size><weight>bold</weight><slant>italic</slant>
+                </font>
+                <font place="inactivewindow" name="Inactive"/>
+                <font place="menuheader" name="Header"/>
+                <font place="menuitem" name="Item"/>
+                <font place="onscreendisplay" name="Osd"/>
+                <font place="dockapp" name="Dock"/>
+            </theme></openbox_config>"#,
+        );
+        assert_eq!(fonts.font_active_window.family, "Arial");
+        assert_eq!(fonts.font_active_window.size, 12.0);
+        assert!(fonts.font_active_window.bold);
+        assert!(fonts.font_active_window.italic);
+        assert_eq!(fonts.font_inactive_window.family, "Inactive");
+        assert_eq!(fonts.font_menu_header.family, "Header");
+        assert_eq!(fonts.font_menu_item.family, "Item");
+        assert_eq!(fonts.font_osd.family, "Osd");
+        assert_eq!(fonts.font_dockapp.as_ref().map(|f| f.family.as_str()), Some("Dock"));
+
+        let no_child_name = merge(
+            r#"<openbox_config><theme><font place="activewindow" name="Attr"><name> </name></font></theme></openbox_config>"#,
+        );
+        assert_eq!(no_child_name.font_active_window.family, "Attr");
+        let all_places = merge(
+            r#"<openbox_config><theme><font><name>Global</name><size>3</size></font></theme></openbox_config>"#,
+        );
+        assert_eq!(all_places.font_active_window.family, "Global");
+        assert_eq!(all_places.font_active_window.size, 6.0);
+        assert_eq!(all_places.font_inactive_window.family, "Global");
+        assert_eq!(all_places.font_menu_header.family, "Global");
+        assert_eq!(all_places.font_menu_item.family, "Global");
+        assert_eq!(all_places.font_osd.family, "Global");
+    }
+
+    #[test]
+    fn desktops_margins_regions_and_window_switcher_sections() {
+        let desktops = merge(
+            r#"<openbox_config><desktops popupTime="400" prefix="Attr">
+                <popupTime>600</popupTime>
+                <prefix>Desk</prefix>
+                <initial>Two</initial>
+                <names>
+                    <name> One </name>
+                    <other>Nope</other>
+                    <name>Two</name>
+                </names>
+            </desktops></openbox_config>"#,
+        );
+        assert_eq!(desktops.workspace_popup_time_ms, 600);
+        assert_eq!(desktops.workspace_prefix, "Desk");
+        assert_eq!(desktops.workspace_initial.as_deref(), Some("Two"));
+        assert_eq!(desktops.workspace_names, vec!["One".to_string(), "Two".to_string()]);
+
+        let defaults = RcXml::default();
+        let empty = merge(
+            r#"<openbox_config><desktops><prefix>  </prefix><initial> </initial></desktops></openbox_config>"#,
+        );
+        assert_eq!(empty.workspace_prefix, defaults.workspace_prefix);
+        assert!(empty.workspace_initial.is_none());
+
+        let regions = merge(
+            r#"<openbox_config>
+                <margin top="1" bottom="2" left="3" right="4" output="HDMI-1"/>
+                <margin/>
+                <regions dropIndicator="yes">
+                    <region name="r" x="10%" y="20%" width="30%" height="40%"/>
+                    <region name="" x="1" y="2" width="3" height="4"/>
+                    <region name="partial" x="1" y="2" width="3"/>
+                    <other name="other" x="1" y="2" width="3" height="4"/>
+                </regions>
+            </openbox_config>"#,
+        );
+        assert_eq!(regions.margins.len(), 2);
+        assert_eq!(regions.margins[0].top, 1);
+        assert_eq!(regions.margins[0].bottom, 2);
+        assert_eq!(regions.margins[0].left, 3);
+        assert_eq!(regions.margins[0].right, 4);
+        assert_eq!(regions.margins[0].output.as_deref(), Some("HDMI-1"));
+        assert_eq!(
+            (
+                regions.margins[1].top,
+                regions.margins[1].bottom,
+                regions.margins[1].left,
+                regions.margins[1].right,
+                regions.margins[1].output.clone()
+            ),
+            (0, 0, 0, 0, None)
+        );
+        assert!(regions.regions_drop_indicator);
+        assert_eq!(regions.regions.len(), 1);
+        assert_eq!(regions.regions[0].name, "r");
+        assert_eq!(
+            (
+                regions.regions[0].x_percent,
+                regions.regions[0].y_percent,
+                regions.regions[0].width_percent,
+                regions.regions[0].height_percent
+            ),
+            (10.0, 20.0, 30.0, 40.0)
+        );
+
+        let nonempty = merge(
+            r#"<openbox_config><windowSwitcher>
+                <show>no</show>
+                <preview>no</preview>
+                <outlines>no</outlines>
+                <unshade>no</unshade>
+                <order>age</order>
+                <output>cursor</output>
+                <fontsize>14</fontsize>
+            </windowSwitcher></openbox_config>"#,
+        );
+        assert!(!nonempty.switcher_osd_show);
+        assert!(!nonempty.switcher_preview);
+        assert!(!nonempty.switcher_outlines);
+        assert!(!nonempty.switcher_unshade);
+        assert_eq!(nonempty.switcher_order, WindowSwitcherOrder::Age);
+        assert_eq!(nonempty.switcher_output_filter, WindowSwitcherOutputFilter::Cursor);
+        assert_eq!(nonempty.switcher_osd_font_size, Some(14.0));
+
+        let empty_children = merge(
+            r#"<openbox_config><windowSwitcher show="no" preview="no" outlines="no" unshade="no" order="age" output="cursor" fontSize="14">
+                <show> </show><preview/><outlines> </outlines><unshade> </unshade>
+                <order> </order><output> </output><fontsize> </fontsize>
+            </windowSwitcher></openbox_config>"#,
+        );
+        assert!(!empty_children.switcher_osd_show);
+        assert!(!empty_children.switcher_preview);
+        assert!(!empty_children.switcher_outlines);
+        assert!(!empty_children.switcher_unshade);
+        assert_eq!(empty_children.switcher_order, WindowSwitcherOrder::Age);
+        assert_eq!(empty_children.switcher_output_filter, WindowSwitcherOutputFilter::Cursor);
+        assert_eq!(empty_children.switcher_osd_font_size, Some(14.0));
+
+        let osd_attrs = merge(
+            r#"<openbox_config><windowSwitcher>
+                <osd fontSize="18" show="no" style="thumbnail" output="primary"/>
+            </windowSwitcher></openbox_config>"#,
+        );
+        assert_eq!(osd_attrs.switcher_osd_font_size, Some(18.0));
+        assert!(!osd_attrs.switcher_osd_show);
+        assert_eq!(osd_attrs.switcher_osd_style, WindowSwitcherOsdStyle::Thumbnail);
+        assert_eq!(osd_attrs.switcher_output_filter, WindowSwitcherOutputFilter::Primary);
+
+        let osd_children = merge(
+            r#"<openbox_config><windowSwitcher><osd>
+                <show>no</show>
+                <style>thumbnail</style>
+                <output>focused</output>
+                <fontsize>16</fontsize>
+            </osd></windowSwitcher></openbox_config>"#,
+        );
+        assert!(!osd_children.switcher_osd_show);
+        assert_eq!(osd_children.switcher_osd_style, WindowSwitcherOsdStyle::Thumbnail);
+        assert_eq!(osd_children.switcher_output_filter, WindowSwitcherOutputFilter::Focused);
+        assert_eq!(osd_children.switcher_osd_font_size, Some(16.0));
+    }
+
+    #[test]
+    fn keyboard_section_layouts_defaults_and_bindings() {
+        let keyboard = merge(
+            r#"<openbox_config><keyboard>
+                <repeatRate>40</repeatRate>
+                <repeatDelay>250</repeatDelay>
+                <layouts>
+                    <layout code="de" short="D" name="Deutsch"/>
+                    <layout name="fr"/>
+                    <layout code="es" name="Spanish Custom"/>
+                    <other code="pl"/>
+                </layouts>
+                <layoutSocket>/tmp/gefach-layout.sock</layoutSocket>
+                <numlock>yes</numlock>
+            </keyboard></openbox_config>"#,
+        );
+        assert_eq!(keyboard.repeat_rate, 40);
+        assert_eq!(keyboard.repeat_delay, 250);
+        assert_eq!(keyboard.keyboard_layouts.len(), 3);
+        assert_eq!(keyboard.keyboard_layouts[0].code, "de");
+        assert_eq!(keyboard.keyboard_layouts[0].short, "D");
+        assert_eq!(keyboard.keyboard_layouts[0].name, "Deutsch");
+        assert_eq!(keyboard.keyboard_layouts[1].code, "fr");
+        assert_eq!(keyboard.keyboard_layouts[1].name, "French");
+        assert_eq!(keyboard.keyboard_layouts[2].code, "es");
+        assert_eq!(keyboard.keyboard_layouts[2].name, "Spanish Custom");
+        assert_eq!(
+            keyboard.layout_socket,
+            Some(std::path::PathBuf::from("/tmp/gefach-layout.sock"))
+        );
+        assert_eq!(keyboard.numlock_enable, Some(true));
+        let mut no_numlock = RcXml::default();
+        no_numlock.keyboard_layouts.clear();
+        no_numlock
+            .merge_xml(
+                "<openbox_config><keyboard><numlock>no</numlock></keyboard></openbox_config>",
+            )
+            .unwrap();
+        assert_eq!(no_numlock.numlock_enable, Some(false));
+
+        let blank_name = merge(
+            r#"<openbox_config><keyboard><layouts><layout code="fr" name=" "/></layouts></keyboard></openbox_config>"#,
+        );
+        assert_eq!(blank_name.keyboard_layouts.len(), 1);
+        assert_eq!(blank_name.keyboard_layouts[0].name, "French");
+
+        let fallback_text = merge(
+            r#"<openbox_config><keyboard><layouts>it<layout code="de"/></layouts></keyboard></openbox_config>"#,
+        );
+        assert_eq!(fallback_text.keyboard_layouts.len(), 1);
+        assert_eq!(fallback_text.keyboard_layouts[0].code, "de");
+
+        let custom_bind = merge(
+            r#"<openbox_config><keyboard><keybind key="A"><action name="Close"/></keybind></keyboard></openbox_config>"#,
+        );
+        assert_eq!(custom_bind.keybinds.len(), 1);
+        assert_eq!(custom_bind.keybinds[0].raw_spec, "A");
+
+        let mut restored = RcXml::default();
+        restored.keybinds.clear();
+        restored
+            .merge_xml("<openbox_config><keyboard><default/></keyboard></openbox_config>")
+            .unwrap();
+        assert_eq!(restored.keybinds.len(), default_keybinds().len());
+
+        let keeps_defaults = merge(
+            r#"<openbox_config><keyboard><repeatRate>30</repeatRate></keyboard></openbox_config>"#,
+        );
+        assert_eq!(keeps_defaults.keybinds.len(), default_keybinds().len());
+    }
+
+    #[test]
+    fn mouse_section_scalars_contexts_retain_and_actions() {
+        let scalars = merge(
+            r#"<openbox_config><mouse>
+                <doubleClickTime>300</doubleClickTime>
+                <hideCursor>yes</hideCursor>
+                <hideCursorDelay>1200</hideCursorDelay>
+            </mouse></openbox_config>"#,
+        );
+        assert_eq!(scalars.doubleclick_time_ms, 300);
+        assert!(scalars.hide_cursor);
+        assert_eq!(scalars.hide_cursor_delay_ms, 1200);
+
+        let mut restored = RcXml::default();
+        restored.mousebinds.clear();
+        restored.merge_xml("<openbox_config><mouse><default/></mouse></openbox_config>").unwrap();
+        assert_eq!(restored.mousebinds.len(), default_mousebinds().len());
+
+        let context_only = merge(
+            r#"<openbox_config><mouse><context name="Root">
+                <mousebind action="Press" button="Left"><action name="Close"/></mousebind>
+            </context></mouse></openbox_config>"#,
+        );
+        assert_eq!(context_only.mousebinds.len(), 1);
+        assert_eq!(context_only.mousebinds[0].context, MouseContext::Root);
+        assert_eq!(context_only.mousebinds[0].button, MouseButton::Left);
+        assert_eq!(context_only.mousebinds[0].action, MouseAction::Press);
+
+        let keep_defaults = merge(
+            r#"<openbox_config><mouse><doubleClickTime>300</doubleClickTime></mouse></openbox_config>"#,
+        );
+        assert_eq!(keep_defaults.mousebinds.len(), default_mousebinds().len());
+
+        let context_filter = merge(
+            r#"<openbox_config><mouse><context name="Root">
+                <mousebind action="Press" button="Left"><action name="Close"/></mousebind>
+                <other action="Press" button="Right"><action name="Exit"/></other>
+            </context></mouse></openbox_config>"#,
+        );
+        assert_eq!(context_filter.mousebinds.len(), 1);
+        assert_eq!(context_filter.mousebinds[0].button, MouseButton::Left);
+
+        let scroll_and_press = merge(
+            r#"<openbox_config><mouse><context name="Root">
+                <mousebind action="Scroll" direction="Left"><action name="Close"/></mousebind>
+                <mousebind action="Press" button="Left"><action name="Exit"/></mousebind>
+            </context></mouse></openbox_config>"#,
+        );
+        assert_eq!(scroll_and_press.mousebinds.len(), 2);
+        assert_eq!(scroll_and_press.mousebinds[0].action, MouseAction::Scroll);
+        assert_eq!(scroll_and_press.mousebinds[0].button, MouseButton::ScrollLeft);
+        assert_eq!(scroll_and_press.mousebinds[1].action, MouseAction::Press);
+        assert_eq!(scroll_and_press.mousebinds[1].button, MouseButton::Left);
+
+        let replace = merge(
+            r#"<openbox_config><mouse><context name="Root">
+                <mousebind action="Press" button="Left"><action name="Close"/></mousebind>
+                <mousebind action="Press" button="Left"><action name="Exit"/></mousebind>
+            </context></mouse></openbox_config>"#,
+        );
+        assert_eq!(replace.mousebinds.len(), 1);
+        assert!(matches!(replace.mousebinds[0].actions.as_slice(), [Action::Exit]));
+
+        let keep_different = |first: &str, second: &str| {
+            merge(&format!(
+                "<openbox_config><mouse><context name=\"Root\">{first}{second}</context></mouse></openbox_config>"
+            ))
+            .mousebinds
+            .len()
+        };
+        let close = r#"<mousebind action="Press" button="Left"><action name="Close"/></mousebind>"#;
+        let exit = r#"<mousebind action="Press" button="Left"><action name="Exit"/></mousebind>"#;
+        // Different modifiers are preserved.
+        assert_eq!(
+            keep_different(
+                r#"<mousebind action="Press" button="A-Left"><action name="Close"/></mousebind>"#,
+                exit
+            ),
+            2
+        );
+        // Different buttons are preserved.
+        assert_eq!(
+            keep_different(
+                r#"<mousebind action="Press" button="Right"><action name="Close"/></mousebind>"#,
+                exit
+            ),
+            2
+        );
+        // Different actions are preserved.
+        assert_eq!(
+            keep_different(
+                r#"<mousebind action="Click" button="Left"><action name="Close"/></mousebind>"#,
+                exit
+            ),
+            2
+        );
+        let _ = close;
+
+        let no_actions = merge(
+            r#"<openbox_config><mouse><context name="Root">
+                <mousebind action="Press" button="Left"/>
+            </context></mouse></openbox_config>"#,
+        );
+        assert_eq!(no_actions.mousebinds.len(), 0);
+
+        let none_only = merge(
+            r#"<openbox_config><mouse><context name="Root">
+                <mousebind action="Press" button="Left"><action name="none"/></mousebind>
+            </context></mouse></openbox_config>"#,
+        );
+        assert_eq!(none_only.mousebinds.len(), 0);
+
+        let none_plus = merge(
+            r#"<openbox_config><mouse><context name="Root">
+                <mousebind action="Press" button="Left">
+                    <action name="none"/><action name="Close"/>
+                </mousebind>
+            </context></mouse></openbox_config>"#,
+        );
+        assert_eq!(none_plus.mousebinds.len(), 1);
+        assert_eq!(none_plus.mousebinds[0].actions.len(), 2);
+    }
+
+    #[test]
+    fn libinput_window_rules_and_outputs_sections() {
+        let libinput = merge(
+            r#"<openbox_config><libinput>
+                <device category="touchpad">
+                    <naturalScroll>yes</naturalScroll>
+                    <tap>yes</tap>
+                    <leftHanded>yes</leftHanded>
+                    <middleEmulation>yes</middleEmulation>
+                    <accelSpeed>0.5</accelSpeed>
+                    <scrollMethod>twofinger</scrollMethod>
+                    <accelProfile>adaptive</accelProfile>
+                </device>
+                <other category="bad"><tap>yes</tap></other>
+                <device><accelSpeed>-2.5</accelSpeed></device>
+            </libinput></openbox_config>"#,
+        );
+        assert_eq!(libinput.libinput_categories.len(), 2);
+        let first = &libinput.libinput_categories[0];
+        assert_eq!(first.name, "touchpad");
+        assert_eq!(first.natural_scroll, Some(true));
+        assert_eq!(first.tap, Some(true));
+        assert_eq!(first.left_handed, Some(true));
+        assert_eq!(first.middle_emulation, Some(true));
+        assert_eq!(first.accel_speed, Some(500));
+        assert_eq!(first.scroll_method.as_deref(), Some("twofinger"));
+        assert_eq!(first.accel_profile.as_deref(), Some("adaptive"));
+        assert_eq!(libinput.libinput_categories[1].name, "default");
+        assert_eq!(libinput.libinput_categories[1].accel_speed, Some(-1000));
+
+        let rule = |inner: &str| {
+            merge(&format!("<openbox_config><windowRules>{inner}</windowRules></openbox_config>"))
+        };
+        let identifier_only = rule(
+            r#"<windowRule identifier="app" serverDecoration="no"/><other identifier="bad" skipTaskbar="yes"/>"#,
+        );
+        assert_eq!(identifier_only.window_rules.len(), 1);
+        assert_eq!(identifier_only.window_rules[0].server_decoration, Some(false));
+
+        let title_only = rule(r#"<windowRule title="Win" skipTaskbar="yes"/>"#);
+        assert_eq!(title_only.window_rules.len(), 1);
+        assert_eq!(title_only.window_rules[0].skip_taskbar, Some(true));
+
+        let ignore_only = rule(r#"<windowRule identifier="a" ignoreConfigureRequest="yes"/>"#);
+        assert_eq!(ignore_only.window_rules.len(), 1);
+        assert_eq!(ignore_only.window_rules[0].ignore_configure_request, Some(true));
+
+        let fixed_only = rule(r#"<windowRule identifier="a" fixedPosition="yes"/>"#);
+        assert_eq!(fixed_only.window_rules.len(), 1);
+        assert_eq!(fixed_only.window_rules[0].fixed_position, Some(true));
+
+        let action_only = rule(r#"<windowRule identifier="a"><action name="Close"/></windowRule>"#);
+        assert_eq!(action_only.window_rules.len(), 1);
+        assert_eq!(action_only.window_rules[0].actions.len(), 1);
+
+        let empty_rule = rule(r#"<windowRule identifier="a"/>"#);
+        assert!(empty_rule.window_rules.is_empty());
+
+        let outputs = merge(
+            r#"<openbox_config><outputs>
+                <output name="DP-1" mode="1280x720@60" pos="10,20" transform="90" scale="2.0" primary="yes" enable="no"/>
+                <output name="HDMI-1" scale="0.1"/>
+                <output name="DP-2" scale="0.2"/>
+                <other name="BAD"/>
+                <output mode="no-name"/>
+            </outputs></openbox_config>"#,
+        );
+        assert_eq!(outputs.outputs.len(), 3);
+        let dp1 = &outputs.outputs[0];
+        assert_eq!(dp1.name, "DP-1");
+        assert_eq!(dp1.mode, Some((1280, 720, Some(60_000))));
+        assert_eq!(dp1.pos, Some((10, 20)));
+        assert_eq!(dp1.transform, OutputTransform::Rotate90);
+        assert_eq!(dp1.scale, 2.0);
+        assert!(dp1.primary);
+        assert!(!dp1.enabled);
+        assert_eq!(outputs.outputs[1].name, "HDMI-1");
+        assert_eq!(outputs.outputs[1].scale, 1.0);
+        assert_eq!(outputs.outputs[2].name, "DP-2");
+        assert_eq!(outputs.outputs[2].scale, 0.2);
+    }
+
+    #[test]
+    fn burn_and_dockapps_sections_edge_cases() {
+        let burn = merge(
+            r#"<openbox_config><burnMyWindow>
+                <enable-on-open value=" ">yes</enable-on-open>
+            </burnMyWindow></openbox_config>"#,
+        );
+        assert!(burn.burn_my_window_enable_on_open);
+
+        let parsed = merge(
+            r#"<openbox_config><dockapps enable="yes" size="80" pos="top-left" output="HDMI-1" resistance="4" gap="3" behavior="above">
+                <dockapp name="gefach-dockapp-gfclock" fmt="%H"/>
+            </dockapps></openbox_config>"#,
+        );
+        assert!(parsed.dockapps.enabled);
+        assert_eq!(parsed.dockapps.size, 80);
+        assert_eq!(parsed.dockapps.output.as_deref(), Some("HDMI-1"));
+        assert_eq!(parsed.dockapps.resistance, 4);
+        assert_eq!(parsed.dockapps.gap, 3);
+        assert_eq!(parsed.dockapps.behavior, DockBehavior::Above);
+        assert_eq!(parsed.dockapps.items.len(), 1);
+        assert_eq!(parsed.dockapps.items[0].name, "gfclock");
+        assert_eq!(parsed.dockapps.items[0].params, vec![("fmt".to_string(), "%H".to_string())]);
+        assert_eq!(parsed.dockapps.docks.len(), 1);
+
+        let mut panel = DockPanelConfig::default();
+        let mut saw_enabled = false;
+        apply_dock_setting(&mut panel, "enable", "no", &mut saw_enabled);
+        assert!(!panel.enabled);
+        assert!(saw_enabled);
+        apply_dock_setting(&mut panel, "enabled", "yes", &mut saw_enabled);
+        assert!(panel.enabled);
+        apply_dock_setting(&mut panel, "output", "HDMI-1", &mut saw_enabled);
+        assert_eq!(panel.output.as_deref(), Some("HDMI-1"));
+        apply_dock_setting(&mut panel, "monitor", "", &mut saw_enabled);
+        assert_eq!(panel.output, None);
+
+        let outer_fallback = merge(
+            r#"<openbox_config><dockapps><size value=" ">48</size><dockapp name="a"/></dockapps></openbox_config>"#,
+        );
+        assert_eq!(outer_fallback.dockapps.size, 48);
+        assert_eq!(outer_fallback.dockapps.docks[0].size, 48);
+
+        let dock_fallback = merge(
+            r#"<openbox_config><dockapps><dock><size value=" ">48</size><dockapp name="a"/></dock></dockapps></openbox_config>"#,
+        );
+        assert_eq!(dock_fallback.dockapps.docks.len(), 1);
+        assert_eq!(dock_fallback.dockapps.docks[0].size, 48);
+
+        let both = merge(
+            r#"<openbox_config><dockapps>
+                <dock><dockapp name="a"/></dock>
+                <dockapp name="b"/>
+            </dockapps></openbox_config>"#,
+        );
+        assert_eq!(both.dockapps.docks.len(), 2);
+        assert_eq!(both.dockapps.docks[0].items[0].name, "b");
+        assert_eq!(both.dockapps.docks[1].items[0].name, "a");
+        assert!(both.dockapps.enabled);
+
+        let disabled_outer = merge(
+            r#"<openbox_config><dockapps enabled="no"><dock><dockapp name="a"/></dock></dockapps></openbox_config>"#,
+        );
+        assert!(!disabled_outer.dockapps.enabled);
+
+        let disabled_panel = merge(
+            r#"<openbox_config><dockapps><dock enabled="no"><dockapp name="a"/></dock></dockapps></openbox_config>"#,
+        );
+        assert!(!disabled_panel.dockapps.enabled);
+
+        let empty_panel =
+            merge(r#"<openbox_config><dockapps><dock enabled="yes"/></dockapps></openbox_config>"#);
+        assert!(!empty_panel.dockapps.enabled);
+
+        let direct =
+            merge(r#"<openbox_config><dockapps><dockapp name="a"/></dockapps></openbox_config>"#);
+        assert!(direct.dockapps.enabled);
+        assert_eq!(direct.dockapps.docks.len(), 1);
+
+        let mut reparsed = RcXml::default();
+        reparsed
+            .merge_xml(
+                r#"<openbox_config><dockapps><dockapp name="a"/></dockapps></openbox_config>"#,
+            )
+            .unwrap();
+        reparsed
+            .merge_xml(
+                r#"<openbox_config><dockapps><size>48</size><gap>7</gap><resistance>5</resistance><output>DP-1</output><position>top-start</position><behavior>below</behavior></dockapps></openbox_config>"#,
+            )
+            .unwrap();
+        assert_eq!(reparsed.dockapps.size, 48);
+        assert_eq!(reparsed.dockapps.docks[0].size, 48);
+        assert_eq!(reparsed.dockapps.docks[0].gap, 7);
+        assert_eq!(reparsed.dockapps.docks[0].resistance, 5);
+        assert_eq!(reparsed.dockapps.docks[0].output.as_deref(), Some("DP-1"));
+        assert_eq!(reparsed.dockapps.docks[0].behavior, DockBehavior::Below);
+        assert_eq!(reparsed.dockapps.docks[0].position.as_str(), "top-start");
+
+        let mut explicit = RcXml::default();
+        explicit
+            .merge_xml(r#"<openbox_config><dockapps><dock><dockapp name="a"/></dock></dockapps></openbox_config>"#)
+            .unwrap();
+        assert_eq!(explicit.dockapps.items.len(), 0);
+        let before = explicit.dockapps.docks[0].size;
+        explicit
+            .merge_xml(r#"<openbox_config><dockapps><size>48</size></dockapps></openbox_config>"#)
+            .unwrap();
+        assert_eq!(explicit.dockapps.size, 48);
+        assert_eq!(explicit.dockapps.docks[0].size, before);
+
+        let entry = merge(
+            r#"<openbox_config><dockapps><dock><dockapp name="gfclock" fmt="%H">
+                <param name="tz">UTC</param>
+                <param name=" ">skip</param>
+                <clock value=" ">12:30</clock>
+                <empty>   </empty>
+                <filled>ok</filled>
+            </dockapp></dock></dockapps></openbox_config>"#,
+        );
+        let item = &entry.dockapps.docks[0].items[0];
+        assert_eq!(item.name, "gfclock");
+        let params: Vec<(&str, &str)> =
+            item.params.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        assert_eq!(
+            params,
+            vec![("fmt", "%H"), ("tz", "UTC"), ("clock", "12:30"), ("filled", "ok")]
+        );
+
+        // parse_actions ignores non-action elements even when they carry a name attribute.
+        let doc = Document::parse(
+            r#"<root><action name="Exit"/><other name="Close"/><action name="none"/></root>"#,
+        )
+        .unwrap();
+        let actions = parse_actions(doc.root_element());
+        assert_eq!(actions, vec![Action::Exit, Action::None]);
     }
 }

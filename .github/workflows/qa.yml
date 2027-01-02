@@ -904,6 +904,7 @@ jobs:
         run: cargo install cargo-mutants --locked
 
       - name: Mutate ${{ matrix.file }}
+        timeout-minutes: 300
         run: |
           set -uo pipefail
           mkdir -p reports
@@ -914,13 +915,21 @@ jobs:
             --jobs 1 \
             --no-shuffle \
             --cargo-arg=--locked \
-            >reports/mutants.log 2>&1 || failed=1
-          python3 - "${failed}" "${{ matrix.id }}" "${{ matrix.file }}" <<'PY'
+            >reports/mutants.log 2>&1 || failed=$?
+          printf '%s\n' "${failed}" > reports/mutants.exit
+          exit "${failed}"
+
+      - name: Build mutants report
+        if: always()
+        run: |
+          python3 - "${{ matrix.id }}" "${{ matrix.file }}" <<'PY'
           import pathlib, sys
-          failed = sys.argv[1] != "0"
-          ident = sys.argv[2]
-          path = sys.argv[3]
-          log = pathlib.Path("reports/mutants.log").read_text(encoding="utf-8", errors="replace")
+          ident = sys.argv[1]
+          path = sys.argv[2]
+          exit_path = pathlib.Path("reports/mutants.exit")
+          failed = exit_path.read_text(encoding="utf-8").strip() != "0" if exit_path.is_file() else True
+          log_path = pathlib.Path("reports/mutants.log")
+          log = log_path.read_text(encoding="utf-8", errors="replace") if log_path.is_file() else "(no cargo-mutants log)"
           out_dir = pathlib.Path("mutants.out")
 
           def read_list(name):
@@ -956,7 +965,6 @@ jobs:
           lines += ["## Log (tail)", "", "```", log[-80000:], "```", ""]
           pathlib.Path(f"reports/{ident}.md").write_text("\n".join(lines), encoding="utf-8")
           PY
-          exit "${failed}"
 
       - name: Upload mutants report
         if: always()
@@ -997,6 +1005,7 @@ jobs:
         run: cargo install cargo-mutants --locked
 
       - name: Mutate changed files
+        timeout-minutes: 300
         env:
           DIFF_BASE: ${{ inputs.mutants_diff_base }}
         run: |
@@ -1017,12 +1026,20 @@ jobs:
             echo "empty diff from ${DIFF_BASE}; nothing to mutate" | tee -a reports/mutants-diff.log
           elif [ "${failed}" = 0 ]; then
             cargo mutants --in-diff mutants.diff --timeout 240 --jobs 1 --no-shuffle \
-              --cargo-arg=--locked >>reports/mutants-diff.log 2>&1 || failed=1
+              --cargo-arg=--locked >>reports/mutants-diff.log 2>&1 || failed=$?
           fi
-          python3 - "${failed}" <<'PY'
-          import pathlib, sys
-          failed = sys.argv[1] != "0"
-          log = pathlib.Path("reports/mutants-diff.log").read_text(encoding="utf-8", errors="replace")
+          printf '%s\n' "${failed}" > reports/mutants-diff.exit
+          exit "${failed}"
+
+      - name: Build mutants diff report
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import pathlib
+          exit_path = pathlib.Path("reports/mutants-diff.exit")
+          failed = exit_path.read_text(encoding="utf-8").strip() != "0" if exit_path.is_file() else True
+          log_path = pathlib.Path("reports/mutants-diff.log")
+          log = log_path.read_text(encoding="utf-8", errors="replace") if log_path.is_file() else "(no cargo-mutants log)"
           out_dir = pathlib.Path("mutants.out")
           def read_list(name):
               p = out_dir / name
@@ -1055,7 +1072,6 @@ jobs:
           lines += ["## Log (tail)", "", "```", log[-80000:], "```", ""]
           pathlib.Path("reports/mutants-diff.md").write_text("\n".join(lines), encoding="utf-8")
           PY
-          exit "${failed}"
 
       - name: Upload mutants diff report
         if: always()

@@ -67,13 +67,15 @@ struct EmitCtx {
     instance_id: u64,
     task_id: u64,
     tx: mpsc::Sender<WorkerResult>,
+    emitted: bool,
 }
 
 extern "C" fn emit_task_output(out_ctx: *mut c_void, data_ptr: *const u8, data_len: usize) {
     if out_ctx.is_null() {
         return;
     }
-    let ctx = unsafe { &*(out_ctx as *const EmitCtx) };
+    let ctx = unsafe { &mut *(out_ctx as *mut EmitCtx) };
+    ctx.emitted = true;
     let data = if data_ptr.is_null() || data_len == 0 {
         Vec::new()
     } else {
@@ -119,9 +121,19 @@ impl DockappWorkerPool {
                         instance_id: task.instance_id,
                         task_id: task.task_id,
                         tx: tx.clone(),
+                        emitted: false,
                     };
                     let raw_data = task.task_data;
                     (task.run)(raw_data, (&mut emit_ctx as *mut EmitCtx).cast(), emit_task_output);
+                    if !emit_ctx.emitted {
+                        // A failed poll still completes: the instance must clear its
+                        // in_flight flag so the next tick can retry.
+                        let _ = emit_ctx.tx.send(WorkerResult {
+                            instance_id: emit_ctx.instance_id,
+                            task_id: emit_ctx.task_id,
+                            data: Vec::new(),
+                        });
+                    }
                     // Drop task_data via WorkerTask::drop right here on the worker thread.
                 }
             }) {
@@ -686,6 +698,121 @@ impl Drop for DockappInstance {
                 drop(Box::from_raw(self.host_ctx));
             }
             self.host_ctx = std::ptr::null_mut();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    extern "C" fn task_without_output(
+        _data: *mut c_void,
+        _out_ctx: *mut c_void,
+        _emit: gefach_dockapp_abi::TaskOutputFn,
+    ) {
+    }
+
+    extern "C" fn drop_nothing(_data: *mut c_void) {}
+
+    #[test]
+    fn task_without_output_still_delivers_empty_result() {
+        let pool = DockappWorkerPool::new();
+        let tx = pool.sender().expect("worker sender");
+        tx.send(WorkerTask {
+            instance_id: 7,
+            task_id: 9,
+            task_data: std::ptr::null_mut(),
+            run: task_without_output,
+            drop_data: drop_nothing,
+        })
+        .expect("queue task");
+        let result = pool.result_rx.recv_timeout(Duration::from_secs(2)).expect("completion");
+        assert_eq!(result.instance_id, 7);
+        assert_eq!(result.task_id, 9);
+        assert!(result.data.is_empty());
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+    use std::sync::atomic::AtomicU32;
+
+    pub static POINTER_KIND: AtomicU32 = AtomicU32::new(u32::MAX);
+    pub static POINTER_SCROLL_BITS: AtomicU32 = AtomicU32::new(0);
+
+    pub fn reset_pointer() {
+        POINTER_KIND.store(u32::MAX, Ordering::SeqCst);
+        POINTER_SCROLL_BITS.store(0, Ordering::SeqCst);
+    }
+
+    extern "C" fn fake_create(
+        _host: HostApi,
+        _style: DockappStyle,
+        _params: *const DockappParam,
+        _params_len: usize,
+    ) -> *mut c_void {
+        std::ptr::null_mut()
+    }
+    extern "C" fn fake_destroy(_instance: *mut c_void) {}
+    extern "C" fn fake_update_style(_instance: *mut c_void, _style: DockappStyle) {}
+    extern "C" fn fake_tick(_instance: *mut c_void, _now_ms: u64) -> bool {
+        false
+    }
+    extern "C" fn fake_on_task_result(
+        _instance: *mut c_void,
+        _task_id: u64,
+        _data_ptr: *const u8,
+        _data_len: usize,
+    ) -> bool {
+        false
+    }
+    extern "C" fn fake_on_pointer(_instance: *mut c_void, ev: DockappPointerEvent) -> bool {
+        POINTER_KIND.store(ev.kind, Ordering::SeqCst);
+        POINTER_SCROLL_BITS.store(ev.scroll_y.to_bits(), Ordering::SeqCst);
+        false
+    }
+    extern "C" fn fake_render(
+        _instance: *mut c_void,
+        _out_rgba: *mut u8,
+        _width: u32,
+        _height: u32,
+    ) {
+    }
+
+    static FAKE_DESCRIPTOR: DockappDescriptor = DockappDescriptor {
+        abi_version: GEFACH_DOCKAPP_ABI_VERSION,
+        name_ptr: std::ptr::null(),
+        name_len: 0,
+        version_ptr: std::ptr::null(),
+        version_len: 0,
+        tick_interval_ms: 0,
+        create: fake_create,
+        destroy: fake_destroy,
+        update_style: fake_update_style,
+        tick: fake_tick,
+        on_task_result: fake_on_task_result,
+        on_pointer: fake_on_pointer,
+        render: fake_render,
+    };
+
+    pub fn test_instance(id: u64, name: &str) -> DockappInstance {
+        DockappInstance {
+            id,
+            name: name.to_string(),
+            lib: LoadedLibrary {
+                handle: std::ptr::null_mut(),
+                descriptor: &FAKE_DESCRIPTOR,
+                path: PathBuf::new(),
+            },
+            instance_ptr: std::ptr::null_mut(),
+            host_ctx: std::ptr::null_mut(),
+            dirty: Arc::new(AtomicBool::new(false)),
+            cached_buffer: None,
+            last_tick: Instant::now(),
+            inner_scratch: Vec::new(),
         }
     }
 }

@@ -655,6 +655,36 @@ impl DockappManager {
     pub fn set_runtime_placement(&mut self, output_index: usize, pos: DockPosition) {
         self.set_panel_placement(0, output_index, pos);
     }
+
+    #[cfg(test)]
+    pub(crate) fn add_test_panel(
+        &mut self,
+        dock_rect: Rectangle<i32, Logical>,
+        tile_rects: Vec<Rectangle<i32, Logical>>,
+        behavior: DockBehavior,
+    ) {
+        let instances = tile_rects
+            .iter()
+            .enumerate()
+            .map(|(i, _)| runtime::test_support::test_instance(i as u64 + 1, "test"))
+            .collect();
+        self.panels.push(DockPanel {
+            config_index: 1,
+            config: DockPanelConfig {
+                behavior,
+                size: dock_rect.size.w.min(dock_rect.size.h).max(1),
+                ..Default::default()
+            },
+            output_index: 0,
+            position: DockPosition::default(),
+            dock_rect,
+            tile_rects,
+            suppressed: false,
+            config_conflict: false,
+            warned_overlap_with: None,
+            instances,
+        });
+    }
 }
 
 fn select_output_index(

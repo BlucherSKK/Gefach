@@ -2891,4 +2891,222 @@ mod tests {
 
         drop((im, _grab, cli, qh, eq, conn, state, display));
     }
+
+    #[test]
+    fn lock_state_change_broadcasts_layout_snapshot_only_when_changed() {
+        use crate::ipc::LayoutIpcServer;
+        use std::io::Read;
+        use std::os::unix::net::UnixStream;
+
+        let (_disp, mut state, tmp) = make_input_state();
+        let socket = tmp.path().join("layout.sock");
+        let snapshot = state.layout_snapshot();
+        let (mut server, _listener) = LayoutIpcServer::bind(socket, &snapshot).unwrap();
+        let (server_stream, mut client_stream) = UnixStream::pair().unwrap();
+        server.add_client(server_stream).unwrap();
+        client_stream.set_nonblocking(true).unwrap();
+
+        let drain = |stream: &mut UnixStream| -> Vec<u8> {
+            let mut out = Vec::new();
+            let mut buf = [0u8; 512];
+            loop {
+                match stream.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => out.extend_from_slice(&buf[..n]),
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(err) => panic!("layout ipc read: {err}"),
+                }
+            }
+            out
+        };
+        let initial = drain(&mut client_stream);
+        assert!(initial.contains(&b'\n'), "initial snapshot should be sent on connect");
+        assert!(!state.seat.keyboard.caps_lock());
+        assert!(!state.seat.keyboard.num_lock());
+
+        state.layout_ipc = Some(server);
+
+        // An ordinary key does not change locks, so no layout broadcast is sent.
+        press_key(&mut state, KEY_A, 1);
+        assert!(drain(&mut client_stream).is_empty(), "unchanged locks must not broadcast");
+        release_key(&mut state, KEY_A, 2);
+
+        // Caps Lock toggles lock state and must broadcast the updated snapshot.
+        press_key(&mut state, 58, 3);
+        assert!(state.seat.keyboard.caps_lock());
+        let changed = drain(&mut client_stream);
+        assert!(changed.contains(&b'\n'), "lock change must broadcast layout JSON");
+        release_key(&mut state, 58, 4);
+    }
+
+    #[test]
+    fn dock_hidden_button_motion_and_scroll_gates() {
+        use crate::dockapps::runtime::test_support;
+        use crate::dockapps::{DockPanelConfig, PendingDockPress};
+
+        const BTN_MIDDLE: u32 = 0x112;
+        let (_disp, mut state, _tmp) = make_input_state();
+        let tile = Rectangle::new(Point::from((300, 200)), Size::from((64, 64)));
+        let point = Point::from((310.0, 210.0));
+        state.dockapps.add_test_panel(tile, vec![tile], crate::dockapps::DockBehavior::Above);
+
+        // Above docks are never hidden, even with a window underneath.
+        assert!(!dock_hidden_by_window(&state, 0, point));
+        let vid = add_test_view(&mut state, tile, false);
+        assert_eq!(state.view_under(point).map(|(v, _)| v), Some(vid));
+        assert!(!dock_hidden_by_window(&state, 0, point));
+
+        // Below docks are hidden only when a window/popup covers the point.
+        state.dockapps.panels[0].config.behavior = crate::dockapps::DockBehavior::Below;
+        assert!(dock_hidden_by_window(&state, 0, point));
+        state.views.clear();
+        assert!(!dock_hidden_by_window(&state, 0, point));
+
+        // Restore an Above dock and remove the view for button/motion tests.
+        state.dockapps.panels[0].config.behavior = crate::dockapps::DockBehavior::Above;
+        state.cursor_pos = point;
+
+        // Left press creates a pending dock press with the left ABI button.
+        state.pending_dock_press = None;
+        state.pending_press = None;
+        handle_pointer_button(&mut state, BTN_LEFT, ButtonState::Pressed, 10);
+        let press = state.pending_dock_press.expect("left press on dock");
+        assert_eq!(press.button, gefach_dockapp_abi::DOCKAPP_BUTTON_LEFT);
+        assert!(state.dock_drag.is_none());
+
+        // Right press creates a right ABI press.
+        state.pending_dock_press = None;
+        handle_pointer_button(&mut state, BTN_RIGHT, ButtonState::Pressed, 11);
+        let press = state.pending_dock_press.expect("right press on dock");
+        assert_eq!(press.button, gefach_dockapp_abi::DOCKAPP_BUTTON_RIGHT);
+
+        // Middle press starts a dock drag instead of a click.
+        state.pending_dock_press = None;
+        state.dock_drag = None;
+        handle_pointer_button(&mut state, BTN_MIDDLE, ButtonState::Pressed, 12);
+        assert!(state.dock_drag.is_some(), "middle press should start dock drag");
+        assert!(state.pending_dock_press.is_none());
+
+        // Left+Alt and Left+Super drag; Right+Alt stays a click.
+        state.dock_drag = None;
+        state.pending_dock_press = None;
+        press_key(&mut state, KEY_LEFTALT, 13);
+        handle_pointer_button(&mut state, BTN_LEFT, ButtonState::Pressed, 14);
+        assert!(state.dock_drag.is_some(), "left+alt should drag dock");
+        assert!(state.pending_dock_press.is_none());
+        state.dock_drag = None;
+        state.pending_dock_press = None;
+        handle_pointer_button(&mut state, BTN_RIGHT, ButtonState::Pressed, 15);
+        assert!(state.dock_drag.is_none(), "right+alt must not drag dock");
+        assert_eq!(
+            state.pending_dock_press.as_ref().map(|p| p.button),
+            Some(gefach_dockapp_abi::DOCKAPP_BUTTON_RIGHT)
+        );
+        release_key(&mut state, KEY_LEFTALT, 16);
+
+        state.dock_drag = None;
+        state.pending_dock_press = None;
+        press_key(&mut state, KEY_LEFTMETA, 17);
+        handle_pointer_button(&mut state, BTN_LEFT, ButtonState::Pressed, 18);
+        assert!(state.dock_drag.is_some(), "left+super should drag dock");
+        release_key(&mut state, KEY_LEFTMETA, 19);
+        state.dock_drag = None;
+        state.pending_dock_press = None;
+
+        // A covered Below dock does not intercept button presses.
+        state.dockapps.panels[0].config.behavior = crate::dockapps::DockBehavior::Below;
+        let _cover = add_test_view(&mut state, tile, false);
+        state.pending_dock_press = None;
+        handle_pointer_button(&mut state, BTN_LEFT, ButtonState::Pressed, 20);
+        assert!(state.pending_dock_press.is_none(), "covered below dock must not get click");
+        state.views.clear();
+        state.dockapps.panels[0].config.behavior = crate::dockapps::DockBehavior::Above;
+
+        // Pending dock press motion: exact 5px axis threshold starts a drag.
+        let prime_press = |state: &mut GefachState, button: u32, at: Point<f64, Logical>| {
+            state.dock_drag = None;
+            state.pending_dock_press = Some(PendingDockPress {
+                dock_idx: 0,
+                tile_idx: 0,
+                local: Point::from((10.0, 10.0)),
+                press_pos: at,
+                button,
+            });
+        };
+        let left = gefach_dockapp_abi::DOCKAPP_BUTTON_LEFT;
+        prime_press(&mut state, left, Point::from((300.0, 200.0)));
+        handle_pointer_motion(&mut state, Point::from((305.0, 200.0)), 21);
+        assert!(state.dock_drag.is_some(), "5px horizontal motion starts drag");
+        assert!(state.pending_dock_press.is_none());
+
+        // (4,3) gives 16+9=25; kills sum -> difference and dx/dy multiply -> add/div.
+        prime_press(&mut state, left, Point::from((300.0, 200.0)));
+        handle_pointer_motion(&mut state, Point::from((304.0, 203.0)), 22);
+        assert!(state.dock_drag.is_some(), "(4,3) diagonal threshold starts drag");
+
+        // (0,5) gives 25; kills y-square arithmetic and sum -> product.
+        prime_press(&mut state, left, Point::from((300.0, 200.0)));
+        handle_pointer_motion(&mut state, Point::from((300.0, 205.0)), 23);
+        assert!(state.dock_drag.is_some(), "(0,5) vertical threshold starts drag");
+
+        // Just below threshold stays pending.
+        prime_press(&mut state, left, Point::from((300.0, 200.0)));
+        handle_pointer_motion(&mut state, Point::from((304.0, 200.0)), 24);
+        assert!(state.dock_drag.is_none());
+        assert!(state.pending_dock_press.is_some());
+
+        // Negative dx=-3 (9<25) must not start; dx + prep would become 303 -> starts.
+        prime_press(&mut state, left, Point::from((100.0, 10.0)));
+        handle_pointer_motion(&mut state, Point::from((97.0, 10.0)), 25);
+        assert!(state.dock_drag.is_none(), "negative 3px dx stays below threshold");
+
+        // dx=4 with press.x=1: correct 16<25; dx / press.x = 5 -> starts.
+        prime_press(&mut state, left, Point::from((1.0, 1.0)));
+        handle_pointer_motion(&mut state, Point::from((5.0, 1.0)), 26);
+        assert!(state.dock_drag.is_none(), "dx division must not inflate distance");
+
+        // Same two checks for dy.
+        prime_press(&mut state, left, Point::from((10.0, 100.0)));
+        handle_pointer_motion(&mut state, Point::from((10.0, 97.0)), 27);
+        assert!(state.dock_drag.is_none(), "negative 3px dy stays below threshold");
+        prime_press(&mut state, left, Point::from((1.0, 1.0)));
+        handle_pointer_motion(&mut state, Point::from((1.0, 5.0)), 28);
+        assert!(state.dock_drag.is_none(), "dy division must not inflate distance");
+
+        // Non-left press never drags even past the threshold.
+        prime_press(
+            &mut state,
+            gefach_dockapp_abi::DOCKAPP_BUTTON_RIGHT,
+            Point::from((300.0, 200.0)),
+        );
+        handle_pointer_motion(&mut state, Point::from((320.0, 220.0)), 29);
+        assert!(state.dock_drag.is_none(), "right press must not start dock drag");
+        assert!(state.pending_dock_press.is_some());
+        state.pending_dock_press = None;
+
+        // Visible Above dock receives scroll events.
+        state.cursor_pos = point;
+        test_support::reset_pointer();
+        handle_pointer_axis(&mut state, 0.0, 4.5, None, None, AxisSource::Wheel, 30);
+        assert_eq!(
+            test_support::POINTER_KIND.load(std::sync::atomic::Ordering::SeqCst),
+            gefach_dockapp_abi::DOCKAPP_POINTER_SCROLL
+        );
+        assert_eq!(
+            test_support::POINTER_SCROLL_BITS.load(std::sync::atomic::Ordering::SeqCst),
+            4.5f32.to_bits()
+        );
+
+        // A Below dock covered by a window does not receive scroll events.
+        state.dockapps.panels[0].config.behavior = crate::dockapps::DockBehavior::Below;
+        let _cover = add_test_view(&mut state, tile, false);
+        test_support::reset_pointer();
+        handle_pointer_axis(&mut state, 0.0, 4.5, None, None, AxisSource::Wheel, 31);
+        assert_eq!(
+            test_support::POINTER_KIND.load(std::sync::atomic::Ordering::SeqCst),
+            u32::MAX,
+            "covered dock must not intercept scroll"
+        );
+        let _ = DockPanelConfig::default();
+    }
 }

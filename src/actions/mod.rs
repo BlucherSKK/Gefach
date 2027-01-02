@@ -451,3 +451,572 @@ impl Action {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use roxmltree::Document;
+
+    fn parse_action(xml: &str) -> Option<Action> {
+        let wrapped = format!("<root>{xml}</root>");
+        let doc = Document::parse(&wrapped).expect("xml");
+        Action::from_xml(doc.root_element().first_element_child().expect("element"))
+    }
+
+    #[test]
+    fn move_to_center_outputs_tokens_defaults_and_last_wins() {
+        assert_eq!(
+            parse_move_to_center_outputs(""),
+            MoveToCenterOutputs {
+                output_name: None,
+                cursor_output: false,
+                focus_output: false,
+                warp_cursor: false,
+                focus_window: true,
+            }
+        );
+        assert_eq!(
+            parse_move_to_center_outputs("HDMI-A-1, cursor nofocus"),
+            MoveToCenterOutputs {
+                output_name: Some("HDMI-A-1".into()),
+                cursor_output: true,
+                focus_output: false,
+                warp_cursor: true,
+                focus_window: false,
+            }
+        );
+        assert_eq!(
+            parse_move_to_center_outputs("cursor nocursor focus nofocus   DP-2"),
+            MoveToCenterOutputs {
+                output_name: Some("DP-2".into()),
+                cursor_output: false,
+                focus_output: false,
+                warp_cursor: false,
+                focus_window: false,
+            }
+        );
+        assert_eq!(
+            parse_move_to_center_outputs("nofocus,focus,cursor,nocursor"),
+            MoveToCenterOutputs {
+                output_name: None,
+                cursor_output: false,
+                focus_output: true,
+                warp_cursor: false,
+                focus_window: true,
+            }
+        );
+        assert_eq!(
+            parse_move_to_center_outputs("left right"),
+            MoveToCenterOutputs {
+                output_name: Some("right".into()),
+                ..parse_move_to_center_outputs("")
+            }
+        );
+    }
+
+    #[test]
+    fn action_from_xml_covers_every_variant_and_default() {
+        let cases: Vec<(&str, Action)> = vec![
+            (r#"<action name="none"/>"#, Action::None),
+            (r#"<action name="CLOSE"/>"#, Action::Close),
+            (r#"<action name="kill"/>"#, Action::Kill),
+            (r#"<action name="debug"/>"#, Action::Debug),
+            (
+                r#"<action name="execute" command="firefox"/>"#,
+                Action::Execute {
+                    command: "firefox".into(),
+                },
+            ),
+            (
+                r#"<action name="execute"><execute>wmctrl -l</execute></action>"#,
+                Action::Execute {
+                    command: "wmctrl -l".into(),
+                },
+            ),
+            (
+                r#"<action name="execute"/>"#,
+                Action::Execute {
+                    command: String::new(),
+                },
+            ),
+            (r#"<action name="exit"/>"#, Action::Exit),
+            (r#"<action name="reconfigure"/>"#, Action::Reconfigure),
+            (
+                r#"<action name="showmenu"/>"#,
+                Action::ShowMenu {
+                    menu: "root-menu".into(),
+                    at_cursor: true,
+                },
+            ),
+            (
+                r#"<action name="showmenu" menu="app"><atCursor>no</atCursor></action>"#,
+                Action::ShowMenu {
+                    menu: "app".into(),
+                    at_cursor: false,
+                },
+            ),
+            (r#"<action name="focus"/>"#, Action::Focus),
+            (r#"<action name="unfocus"/>"#, Action::Unfocus),
+            (r#"<action name="raise"/>"#, Action::Raise),
+            (r#"<action name="lower"/>"#, Action::Lower),
+            (r#"<action name="iconify"/>"#, Action::Iconify),
+            (r#"<action name="move"/>"#, Action::Move),
+            (r#"<action name="resize"/>"#, Action::Resize),
+            (
+                r#"<action name="moveto" x="10" y="-20"/>"#,
+                Action::MoveTo {
+                    x: 10,
+                    y: -20,
+                },
+            ),
+            (
+                r#"<action name="moveto"><x>7</x><y>8</y></action>"#,
+                Action::MoveTo {
+                    x: 7,
+                    y: 8,
+                },
+            ),
+            (
+                r#"<action name="moverelative" x="3" y="4"/>"#,
+                Action::MoveRelative {
+                    x: 3,
+                    y: 4,
+                },
+            ),
+            (
+                r#"<action name="moverelative"><x>5</x><y>6</y></action>"#,
+                Action::MoveRelative {
+                    x: 5,
+                    y: 6,
+                },
+            ),
+            (
+                r#"<action name="resizeto" width="300" height="200"/>"#,
+                Action::ResizeTo {
+                    width: Some(300),
+                    height: Some(200),
+                },
+            ),
+            (
+                r#"<action name="resizeto"><width>55</width></action>"#,
+                Action::ResizeTo {
+                    width: Some(55),
+                    height: None,
+                },
+            ),
+            (
+                r#"<action name="resizerelative" left="1" right="2" top="3" bottom="4"/>"#,
+                Action::ResizeRelative {
+                    left: 1,
+                    right: 2,
+                    top: 3,
+                    bottom: 4,
+                },
+            ),
+            (
+                r#"<action name="resizerelative"><left>5</left><bottom>6</bottom></action>"#,
+                Action::ResizeRelative {
+                    left: 5,
+                    right: 0,
+                    top: 0,
+                    bottom: 6,
+                },
+            ),
+            (
+                r#"<action name="movetoedge"/>"#,
+                Action::MoveToEdge {
+                    direction: "left".into(),
+                },
+            ),
+            (
+                r#"<action name="movetoedge"><direction>top</direction></action>"#,
+                Action::MoveToEdge {
+                    direction: "top".into(),
+                },
+            ),
+            (r#"<action name="movetocursor"/>"#, Action::MoveToCursor),
+            (
+                r#"<action name="movetocenter"/>"#,
+                Action::MoveToCenter {
+                    outputs: String::new(),
+                },
+            ),
+            (
+                r#"<action name="movetocenter" outputs="cursor"/>"#,
+                Action::MoveToCenter {
+                    outputs: "cursor".into(),
+                },
+            ),
+            (
+                r#"<action name="growtoedge"/>"#,
+                Action::GrowToEdge {
+                    direction: "right".into(),
+                },
+            ),
+            (
+                r#"<action name="growtoedge" direction="down"/>"#,
+                Action::GrowToEdge {
+                    direction: "down".into(),
+                },
+            ),
+            (
+                r#"<action name="shrinktoedge"/>"#,
+                Action::ShrinkToEdge {
+                    direction: "left".into(),
+                },
+            ),
+            (
+                r#"<action name="shrinktoedge" direction="up"/>"#,
+                Action::ShrinkToEdge {
+                    direction: "up".into(),
+                },
+            ),
+            (
+                r#"<action name="maximize"/>"#,
+                Action::Maximize {
+                    horizontal: true,
+                    vertical: true,
+                },
+            ),
+            (
+                r#"<action name="maximize" direction="horizontal"/>"#,
+                Action::Maximize {
+                    horizontal: true,
+                    vertical: false,
+                },
+            ),
+            (
+                r#"<action name="maximize"><direction>vertical</direction></action>"#,
+                Action::Maximize {
+                    horizontal: false,
+                    vertical: true,
+                },
+            ),
+            (
+                r#"<action name="maximize" direction="both"/>"#,
+                Action::Maximize {
+                    horizontal: true,
+                    vertical: true,
+                },
+            ),
+            (
+                r#"<action name="maximize" direction="weird"/>"#,
+                Action::Maximize {
+                    horizontal: true,
+                    vertical: true,
+                },
+            ),
+            (
+                r#"<action name="unmaximize" direction="horizontal"/>"#,
+                Action::UnMaximize {
+                    horizontal: true,
+                    vertical: false,
+                },
+            ),
+            (
+                r#"<action name="unmaximize" direction="vertical"/>"#,
+                Action::UnMaximize {
+                    horizontal: false,
+                    vertical: true,
+                },
+            ),
+            (
+                r#"<action name="togglemaximize" direction="vertical"/>"#,
+                Action::ToggleMaximize {
+                    horizontal: false,
+                    vertical: true,
+                },
+            ),
+            (r#"<action name="togglefullscreen"/>"#, Action::ToggleFullscreen),
+            (r#"<action name="setfullscreen"/>"#, Action::SetFullscreen),
+            (r#"<action name="unsetfullscreen"/>"#, Action::UnsetFullscreen),
+            (
+                r#"<action name="setdecorations"/>"#,
+                Action::SetDecorations {
+                    decorations: "full".into(),
+                },
+            ),
+            (
+                r#"<action name="setdecorations"><decorations>none</decorations></action>"#,
+                Action::SetDecorations {
+                    decorations: "none".into(),
+                },
+            ),
+            (r#"<action name="toggledecorations"/>"#, Action::ToggleDecorations),
+            (r#"<action name="togglealwaysontop"/>"#, Action::ToggleAlwaysOnTop),
+            (r#"<action name="togglealwaysonbottom"/>"#, Action::ToggleAlwaysOnBottom),
+            (r#"<action name="toggleomnipresent"/>"#, Action::ToggleOmnipresent),
+            (r#"<action name="shade"/>"#, Action::Shade),
+            (r#"<action name="unshade"/>"#, Action::Unshade),
+            (r#"<action name="toggleshade"/>"#, Action::ToggleShade),
+            (
+                r#"<action name="snaptoedge"/>"#,
+                Action::SnapToEdge {
+                    direction: "left".into(),
+                    combine: false,
+                },
+            ),
+            (
+                r#"<action name="snaptoedge" direction="right" combine="yes"/>"#,
+                Action::SnapToEdge {
+                    direction: "right".into(),
+                    combine: true,
+                },
+            ),
+            (
+                r#"<action name="togglesnaptoedge"/>"#,
+                Action::ToggleSnapToEdge {
+                    direction: "left".into(),
+                    combine: false,
+                },
+            ),
+            (
+                r#"<action name="togglesnaptoedge" direction="top" combine="no"/>"#,
+                Action::ToggleSnapToEdge {
+                    direction: "top".into(),
+                    combine: false,
+                },
+            ),
+            (
+                r#"<action name="snaptoregion"/>"#,
+                Action::SnapToRegion {
+                    region: String::new(),
+                },
+            ),
+            (
+                r#"<action name="snaptoregion" region="left"/>"#,
+                Action::SnapToRegion {
+                    region: "left".into(),
+                },
+            ),
+            (
+                r#"<action name="togglesnaptoregion" region="center"/>"#,
+                Action::ToggleSnapToRegion {
+                    region: "center".into(),
+                },
+            ),
+            (r#"<action name="unsnap"/>"#, Action::UnSnap),
+            (
+                r#"<action name="gotodesktop"/>"#,
+                Action::GoToDesktop {
+                    to: "right".into(),
+                    wrap: true,
+                },
+            ),
+            (
+                r#"<action name="gotodesktop" to="1" wrap="no"/>"#,
+                Action::GoToDesktop {
+                    to: "1".into(),
+                    wrap: false,
+                },
+            ),
+            (
+                r#"<action name="sendtodesktop"/>"#,
+                Action::SendToDesktop {
+                    to: "right".into(),
+                    follow: true,
+                    wrap: true,
+                },
+            ),
+            (
+                r#"<action name="sendtodesktop" to="2" follow="no" wrap="no"/>"#,
+                Action::SendToDesktop {
+                    to: "2".into(),
+                    follow: false,
+                    wrap: false,
+                },
+            ),
+            (r#"<action name="toggleshowdesktop"/>"#, Action::ToggleShowDesktop),
+            (r#"<action name="nextwindow"/>"#, Action::NextWindow),
+            (r#"<action name="previouswindow"/>"#, Action::PreviousWindow),
+            (r#"<action name="nextwindowimmediate"/>"#, Action::NextWindowImmediate),
+            (r#"<action name="previouswindowimmediate"/>"#, Action::PreviousWindowImmediate),
+            (
+                r#"<action name="focusoutput"/>"#,
+                Action::FocusOutput {
+                    output: None,
+                    direction: None,
+                    wrap: false,
+                },
+            ),
+            (
+                r#"<action name="focusoutput" output="DP-1" direction="right" wrap="yes"/>"#,
+                Action::FocusOutput {
+                    output: Some("DP-1".into()),
+                    direction: Some("right".into()),
+                    wrap: true,
+                },
+            ),
+            (
+                r#"<action name="movetooutput"><output>HDMI-1</output><direction>left</direction><wrap>yes</wrap></action>"#,
+                Action::MoveToOutput {
+                    output: Some("HDMI-1".into()),
+                    direction: Some("left".into()),
+                    wrap: true,
+                },
+            ),
+            (r#"<action name="fittooutput"/>"#, Action::FitToOutput),
+            (
+                r#"<action name="autoplace"/>"#,
+                Action::AutoPlace {
+                    policy: None,
+                },
+            ),
+            (
+                r#"<action name="autoplace" policy="center"/>"#,
+                Action::AutoPlace {
+                    policy: Some("center".into()),
+                },
+            ),
+            (r#"<action name="togglekeybinds"/>"#, Action::ToggleKeybinds),
+            (
+                r#"<action name="warpcursor"/>"#,
+                Action::WarpCursor {
+                    to: "output".into(),
+                    x: 0,
+                    y: 0,
+                },
+            ),
+            (
+                r#"<action name="warpcursor" to="window" x="12" y="34"/>"#,
+                Action::WarpCursor {
+                    to: "window".into(),
+                    x: 12,
+                    y: 34,
+                },
+            ),
+            (r#"<action name="hidecursor"/>"#, Action::HideCursor),
+            (
+                r#"<action name="virtualoutputadd"/>"#,
+                Action::VirtualOutputAdd {
+                    output_name: None,
+                },
+            ),
+            (
+                r#"<action name="virtualoutputadd" output_name="V-1"/>"#,
+                Action::VirtualOutputAdd {
+                    output_name: Some("V-1".into()),
+                },
+            ),
+            (
+                r#"<action name="virtualoutputremove"/>"#,
+                Action::VirtualOutputRemove {
+                    output_name: None,
+                },
+            ),
+            (
+                r#"<action name="virtualoutputremove"><output_name>V-1</output_name></action>"#,
+                Action::VirtualOutputRemove {
+                    output_name: Some("V-1".into()),
+                },
+            ),
+            (r#"<action name="nextlayout"/>"#, Action::NextLayout),
+            (r#"<action name="previouslayout"/>"#, Action::PreviousLayout),
+            (r#"<action name="prevlayout"/>"#, Action::PreviousLayout),
+            (
+                r#"<action name="setlayout" layout="us"/>"#,
+                Action::SetLayout {
+                    layout: "us".into(),
+                },
+            ),
+            (
+                r#"<action name="setlayout"><to>ru</to></action>"#,
+                Action::SetLayout {
+                    layout: "ru".into(),
+                },
+            ),
+            (
+                r#"<action name="setlayout"/>"#,
+                Action::SetLayout {
+                    layout: String::new(),
+                },
+            ),
+        ];
+        for (xml, expected) in cases {
+            assert_eq!(parse_action(xml), Some(expected), "{xml}");
+        }
+        assert_eq!(parse_action(r#"<action name="not-an-action"/>"#), None);
+        assert_eq!(parse_action(r#"<action/>"#), None);
+
+        // Attribute wins over a same-named child element.
+        assert_eq!(
+            parse_action(
+                r#"<action name="execute" command="attr"><command>child</command></action>"#
+            ),
+            Some(Action::Execute {
+                command: "attr".into()
+            })
+        );
+    }
+
+    #[test]
+    fn action_if_and_foreach_parse_query_then_else_and_fallbacks() {
+        let action = parse_action(
+            r#"<action name="if">
+                <other><identifier>wrong</identifier></other>
+                <query>
+                    <other>fake</other>
+                    <identifier>real</identifier>
+                    <title>My Window</title>
+                    <shaded>yes</shaded>
+                    <maximized>no</maximized>
+                </query>
+                <other><action name="Exit"/></other>
+                <then><action name="Close"/></then>
+                <other2><action name="Exit"/></other2>
+                <else><action name="Kill"/></else>
+            </action>"#,
+        )
+        .unwrap();
+        assert_eq!(
+            action,
+            Action::If {
+                query_identifier: Some("real".into()),
+                query_title: Some("My Window".into()),
+                query_shaded: Some(true),
+                query_maximized: Some(false),
+                then_actions: vec![Action::Close],
+                else_actions: vec![Action::Kill],
+            }
+        );
+
+        // Blank query fields are ignored rather than producing empty strings.
+        let blank = parse_action(
+            r#"<action name="if"><query><identifier>   </identifier><title> </title></query></action>"#,
+        )
+        .unwrap();
+        assert_eq!(
+            blank,
+            Action::If {
+                query_identifier: None,
+                query_title: None,
+                query_shaded: None,
+                query_maximized: None,
+                then_actions: vec![],
+                else_actions: vec![],
+            }
+        );
+
+        let foreach_then = parse_action(
+            r#"<action name="foreach">
+                <other><action name="Exit"/></other>
+                <then><action name="Close"/></then>
+            </action>"#,
+        )
+        .unwrap();
+        assert_eq!(
+            foreach_then,
+            Action::ForEach {
+                then_actions: vec![Action::Close],
+            }
+        );
+        let foreach_fallback =
+            parse_action(r#"<action name="foreach"><action name="Shade"/></action>"#).unwrap();
+        assert_eq!(
+            foreach_fallback,
+            Action::ForEach {
+                then_actions: vec![Action::Shade],
+            }
+        );
+    }
+}

@@ -217,6 +217,11 @@ impl GfMix {
             self.host.submit_boxed_task::<(), _>(TASK_POLL, move |emit| {
                 if let Some((vol, muted)) = query_audio(kind) {
                     emit(&[vol, u8::from(muted)]);
+                } else {
+                    // Keep the poll cycle alive while PipeWire/PulseAudio is
+                    // still starting after login; an empty result clears
+                    // in_flight so the next tick retries.
+                    emit(&[]);
                 }
             })
         };

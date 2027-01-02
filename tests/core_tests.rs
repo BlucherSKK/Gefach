@@ -7047,7 +7047,9 @@ fn snap_preview_animation_lifecycle_and_edge_switch() {
 
     // Right at t = 0, preview is fully transparent (no solid quads emitted) and stays animating.
     let now = Instant::now();
-    state.snap_preview.as_mut().unwrap().started_at = now;
+    // Keep started_at ahead of the render timestamp so the t == 0 frame is
+    // deterministic even when the machine is loaded.
+    state.snap_preview.as_mut().unwrap().started_at = now + Duration::from_secs(1);
     let items_t0 = collect_output_render_items(&mut state, "OUT", false);
     assert!(!items_t0.iter().any(|i| matches!(i, RenderItem::Solid { .. })));
     assert!(state.snap_preview_animating_rect().is_some());

@@ -390,6 +390,8 @@ pub fn apply_screen_edge_resistance_per_edge(
     let u_right = u_left + usable.size.w;
     let u_bottom = u_top + usable.size.h;
 
+    // Relaxing `> 0` to `>= 0` is equivalent: a zero-strength edge only
+    // matches when already aligned, and snapping it returns the same coordinate.
     if strength.left > 0 && (x - u_left).abs() <= strength.left {
         x = u_left;
     } else if strength.right > 0 && (right - u_right).abs() <= strength.right {
