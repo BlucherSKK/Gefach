@@ -31,7 +31,7 @@ use crate::wayland::data_device::DataDeviceState;
 use crate::wayland::dmabuf::DmabufState;
 use crate::wayland::layer_shell::{LayerShellState, LayerSurfaceHandle};
 use crate::wayland::output::{OutputHandle, OutputManagerState};
-use crate::wayland::seat::SeatState;
+use crate::wayland::seat::{PointerConstraint, SeatState};
 use crate::wayland::session_lock::{LockSurfaceHandle, SessionLockState};
 use crate::wayland::shm::ShmState;
 use crate::wayland::xdg_shell::{
@@ -298,6 +298,7 @@ pub struct GefachState {
     pub shm_state: ShmState,
     pub output_manager_state: OutputManagerState,
     pub seat: SeatState,
+    pub pointer_constraints: Vec<PointerConstraint>,
     pub data_device_state: DataDeviceState,
     pub session_lock_state: SessionLockState,
     pub dmabuf_state: Option<DmabufState>,
@@ -431,6 +432,7 @@ impl GefachState {
             shm_state,
             output_manager_state,
             seat,
+            pointer_constraints: Vec::new(),
             data_device_state,
             session_lock_state,
             dmabuf_state: None,
@@ -682,6 +684,7 @@ impl GefachState {
 
     pub fn on_surface_commit(&mut self, surface: &WlSurface) {
         crate::xwayland::on_commit(self, surface);
+        self.on_pointer_constraint_surface_commit(surface);
         let scale = self.primary_output_index().map(|i| self.outputs[i].scale).unwrap_or(1.0);
         SurfaceData::set_preferred_scale(surface, scale);
 
@@ -899,6 +902,9 @@ impl GefachState {
     }
 
     pub fn clamp_cursor(&mut self, proposed: Point<f64, Logical>) -> Point<f64, Logical> {
+        if self.pointer_is_locked() {
+            return self.cursor_pos;
+        }
         let mut inside = false;
         let mut has_any = false;
         let mut best = proposed;
@@ -937,6 +943,7 @@ impl GefachState {
         } else {
             proposed
         };
+        let clamped = self.clamp_pointer_constraints(clamped);
         if self.cursor_pos != clamped || self.cursor_hidden {
             let old = self.cursor_pos;
             self.mark_cursor_dirty_at(old);
@@ -1945,8 +1952,9 @@ impl GefachState {
             return;
         }
         let time = self.now_msec();
-        self.seat.pointer.motion(under, next_serial(), time);
+        self.seat.pointer.motion(under, next_serial(), time, self.cursor_pos);
         self.seat.pointer.frame();
+        self.refresh_pointer_constraints();
     }
 
     /// Ask the client to close. An X11 window gets `WM_DELETE_WINDOW`, or `KillClient` when

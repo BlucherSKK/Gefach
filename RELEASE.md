@@ -27,6 +27,7 @@
 
 ## Fixes
 
+- `zwp_pointer_constraints_v1` is now fully implemented (fixes #1). `lock_pointer` and `confine_pointer` track `locked`/`unlocked` and `confined`/`unconfined` state, honor oneshot and persistent lifetimes, enforce the intersection of the constraint region and the surface input region, apply double-buffered `set_region` and `set_cursor_position_hint` on `wl_surface.commit`, freeze the pointer while locked, clamp confined motion, and reject duplicate constraints with `already_constrained`. Relative motion is still delivered under pointer lock and is followed by `wl_pointer.frame`, so SDL3/gamescope relative mode works; unlock warps to the cursor position hint without emitting relative motion.
 - `gfmix` no longer stays at 50% for volume and microphone after a reboot. The first audio poll during login can run before PipeWire/PulseAudio is ready; failed polls now explicitly emit an empty result, and `DockappWorkerPool` always delivers an empty `WorkerResult` if a task emits nothing, clearing `in_flight` so the next tick retries.
 - Configuration parsers no longer panic on multibyte UTF-8 values found by fuzzing: `parse_duration_ms` (`<burnMyWindow duration>`) and `Rgba::parse` (`themerc` colors) now slice safely by bytes/ASCII.
 - Headless backend now handles `pending_reconfigure`, so SIGHUP / `--reconfigure` reloads configuration and emits the reconfigure notification.
@@ -34,6 +35,7 @@
 
 ## QA and tests
 
+- Added protocol-level regression tests for pointer lock/confine: relative motion and frame delivery while locked, frozen cursor and working buttons, double-buffered region and cursor hint commits, region/input-region intersection, region-change warping, oneshot/persistent reactivation, surface-destroy and focus-loss cleanup, and `already_constrained`.
 - Added broad unit coverage for `rcxml`, `actions`, `keybind`, `mousebind`, `dockapps::layout`, `output::layout`, `view::placement`, `theme::color`, `input`, `view::ssd`, and `PZDCguard`/buffer-pool/ABI behavior.
 - Equivalent mutants are documented and excluded in `.cargo/mutants.toml`; the manual QA workflow now builds mutants reports in an always-running step with a bounded mutation timeout.
 - The manual QA workflow covers preflight, five fuzz targets, workspace coverage, ASan/LSan, Miri, runtime smoke tests (headless, Xwayland, D-Bus notification, winit under Xvfb), and cargo-mutants.

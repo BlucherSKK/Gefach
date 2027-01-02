@@ -111,6 +111,11 @@ pub fn handle_input_event(state: &mut GefachState, event: InputEvent) {
             dy,
             time_msec,
         } => {
+            if state.pointer_is_locked() {
+                state.seat.pointer.relative_motion(dx, dy, time_msec as u64 * 1000);
+                state.seat.pointer.frame();
+                return;
+            }
             let proposed = Point::new(state.cursor_pos.x + dx, state.cursor_pos.y + dy);
             let pos = state.clamp_cursor(proposed);
             state.seat.pointer.relative_motion(dx, dy, time_msec as u64 * 1000);
@@ -121,6 +126,9 @@ pub fn handle_input_event(state: &mut GefachState, event: InputEvent) {
             norm_y,
             time_msec,
         } => {
+            if state.pointer_is_locked() {
+                return;
+            }
             let bounds = state.total_layout_bounds();
             let proposed = Point::new(
                 bounds.loc.x as f64 + norm_x.clamp(0.0, 1.0) * bounds.size.w as f64,
@@ -548,6 +556,7 @@ fn handle_pointer_motion(state: &mut GefachState, pos: Point<f64, Logical>, time
 
     if state.dock_drag.is_some() {
         state.update_dock_drag(pos);
+        state.seat.pointer.frame();
         return;
     }
 
@@ -559,9 +568,11 @@ fn handle_pointer_motion(state: &mut GefachState, pos: Point<f64, Logical>, time
                 state.pending_dock_press = None;
                 state.start_dock_drag_panel(press.dock_idx, press.press_pos);
                 state.update_dock_drag(pos);
+                state.seat.pointer.frame();
                 return;
             }
         }
+        state.seat.pointer.frame();
         return;
     }
 
@@ -577,11 +588,13 @@ fn handle_pointer_motion(state: &mut GefachState, pos: Point<f64, Logical>, time
         if !state.data_device_state.drag_grabbing() {
             state.settle_toplevel_drag(false);
         }
+        state.seat.pointer.frame();
         return;
     }
 
     if state.interactive_move.is_some() || state.interactive_resize.is_some() {
         state.update_interactive_grab(pos);
+        state.seat.pointer.frame();
         return;
     }
 
@@ -590,6 +603,7 @@ fn handle_pointer_motion(state: &mut GefachState, pos: Point<f64, Logical>, time
         menu.update_hover(pos, &state.theme, &state.font, font_sz);
         state.cursor_from_client = false;
         state.cursor_icon = CursorIcon::Default;
+        state.seat.pointer.frame();
         return;
     }
 
@@ -617,6 +631,7 @@ fn handle_pointer_motion(state: &mut GefachState, pos: Point<f64, Logical>, time
                     if state.interactive_move.is_some() || state.interactive_resize.is_some() {
                         state.update_interactive_grab(pos);
                     }
+                    state.seat.pointer.frame();
                     return;
                 }
             }
@@ -628,8 +643,9 @@ fn handle_pointer_motion(state: &mut GefachState, pos: Point<f64, Logical>, time
 
     let under = state.surface_under_with_hit(pos, view_hit);
     let serial = next_serial();
-    state.seat.pointer.motion(under, serial, time_msec);
+    state.seat.pointer.motion(under, serial, time_msec, pos);
     state.seat.pointer.frame();
+    state.refresh_pointer_constraints();
 }
 
 fn handle_pointer_button(
@@ -808,7 +824,9 @@ fn handle_pointer_button(
             state.focus_layer_surface_on_demand(layer.wl_surface());
         }
         let under = state.surface_under(pos);
-        state.seat.pointer.motion(under, serial, time);
+        state.seat.pointer.motion(under, serial, time, pos);
+        state.seat.pointer.frame();
+        state.refresh_pointer_constraints();
         state.seat.pointer.button(button_code, true, serial, time);
         state.seat.pointer.frame();
         return;
@@ -846,8 +864,9 @@ fn handle_pointer_button(
 
     // Route clicks directly to active XDG popups (menus, dropdowns, URL bar).
     if let Some((_root_vid, surf, local)) = state.popup_under(pos) {
-        state.seat.pointer.motion(Some((surf, local)), serial, time);
+        state.seat.pointer.motion(Some((surf, local)), serial, time, pos);
         state.seat.pointer.frame();
+        state.refresh_pointer_constraints();
         let btn_serial = next_serial();
         state.note_user_serial(btn_serial);
         state.seat.pointer.button(button_code, true, btn_serial, time);
@@ -928,8 +947,9 @@ fn handle_pointer_button(
         let under = state.surface_under(pos);
         let current_focus = state.seat.pointer.focused_surface().cloned();
         if current_focus.as_ref() != under.as_ref().map(|(s, _)| s) {
-            state.seat.pointer.motion(under, next_serial(), time);
+            state.seat.pointer.motion(under, next_serial(), time, pos);
             state.seat.pointer.frame();
+            state.refresh_pointer_constraints();
         }
         let btn_serial = next_serial();
         state.note_user_serial(btn_serial);
@@ -3184,5 +3204,838 @@ mod tests {
         );
         state.interactive_move = None;
         state.force_pzdc_guard(false);
+    }
+
+    mod pointer_constraint_tests {
+        use super::*;
+        use std::os::unix::net::UnixStream;
+        use std::sync::Arc;
+        use wayland_client::protocol::{
+            wl_compositor::WlCompositor as CComp, wl_pointer::WlPointer as CPtr,
+            wl_region::WlRegion as CRegion, wl_registry, wl_seat::WlSeat as CSeat,
+            wl_surface::WlSurface as CSurf,
+        };
+        use wayland_client::{Connection, EventQueue, Proxy, QueueHandle};
+        use wayland_protocols::wp::pointer_constraints::zv1::client::{
+            zwp_confined_pointer_v1::{self as c_conf, ZwpConfinedPointerV1 as CConfined},
+            zwp_locked_pointer_v1::{self as c_lock, ZwpLockedPointerV1 as CLocked},
+            zwp_pointer_constraints_v1::{Lifetime, ZwpPointerConstraintsV1 as CConstraints},
+        };
+        use wayland_protocols::wp::relative_pointer::zv1::client::{
+            zwp_relative_pointer_manager_v1::ZwpRelativePointerManagerV1 as CRelMgr,
+            zwp_relative_pointer_v1::{self as c_rp, ZwpRelativePointerV1 as CRelPtr},
+        };
+
+        #[derive(Debug, Clone, PartialEq)]
+        enum PcEvent {
+            Enter {
+                x: f64,
+                y: f64,
+            },
+            Leave,
+            Motion {
+                x: f64,
+                y: f64,
+            },
+            Button {
+                button: u32,
+                pressed: bool,
+            },
+            Frame,
+            Rel {
+                dx: f64,
+                dy: f64,
+            },
+            Locked,
+            Unlocked,
+            Confined,
+            Unconfined,
+        }
+
+        #[derive(Default)]
+        struct PcCli {
+            reg: Option<wl_registry::WlRegistry>,
+            comp: Option<CComp>,
+            seat: Option<CSeat>,
+            constraints: Option<CConstraints>,
+            rel_mgr: Option<CRelMgr>,
+            events: Vec<PcEvent>,
+        }
+
+        impl wayland_client::Dispatch<wl_registry::WlRegistry, ()> for PcCli {
+            fn event(
+                s: &mut Self,
+                reg: &wl_registry::WlRegistry,
+                ev: wl_registry::Event,
+                _: &(),
+                _: &Connection,
+                qh: &QueueHandle<Self>,
+            ) {
+                if let wl_registry::Event::Global {
+                    name,
+                    interface,
+                    version,
+                } = ev
+                {
+                    match interface.as_str() {
+                        "wl_compositor" => {
+                            s.comp = Some(reg.bind(name, version.min(4), qh, ()));
+                            s.reg = Some(reg.clone());
+                        }
+                        "wl_seat" => s.seat = Some(reg.bind(name, version.min(5), qh, ())),
+                        "zwp_pointer_constraints_v1" => {
+                            s.constraints = Some(reg.bind(name, 1, qh, ()));
+                        }
+                        "zwp_relative_pointer_manager_v1" => {
+                            s.rel_mgr = Some(reg.bind(name, 1, qh, ()));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        macro_rules! ignore_pc_events {
+            ($($t:ty),* $(,)?) => {
+                $(
+                    impl wayland_client::Dispatch<$t, ()> for PcCli {
+                        fn event(
+                            _: &mut Self,
+                            _: &$t,
+                            _: <$t as Proxy>::Event,
+                            _: &(),
+                            _: &Connection,
+                            _: &QueueHandle<Self>,
+                        ) {
+                        }
+                    }
+                )*
+            };
+        }
+        ignore_pc_events!(CComp, CSurf, CSeat, CRegion, CConstraints, CRelMgr,);
+
+        impl wayland_client::Dispatch<CPtr, ()> for PcCli {
+            fn event(
+                s: &mut Self,
+                _: &CPtr,
+                ev: wayland_client::protocol::wl_pointer::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                use wayland_client::protocol::wl_pointer::Event as P;
+                match ev {
+                    P::Enter {
+                        surface_x,
+                        surface_y,
+                        ..
+                    } => s.events.push(PcEvent::Enter {
+                        x: surface_x,
+                        y: surface_y,
+                    }),
+                    P::Leave {
+                        ..
+                    } => s.events.push(PcEvent::Leave),
+                    P::Motion {
+                        surface_x,
+                        surface_y,
+                        ..
+                    } => s.events.push(PcEvent::Motion {
+                        x: surface_x,
+                        y: surface_y,
+                    }),
+                    P::Button {
+                        button,
+                        state,
+                        ..
+                    } => {
+                        let pressed = matches!(
+                            state,
+                            wayland_client::WEnum::Value(
+                                wayland_client::protocol::wl_pointer::ButtonState::Pressed
+                            )
+                        );
+                        s.events.push(PcEvent::Button {
+                            button,
+                            pressed,
+                        });
+                    }
+                    P::Frame => s.events.push(PcEvent::Frame),
+                    _ => {}
+                }
+            }
+        }
+
+        impl wayland_client::Dispatch<CRelPtr, ()> for PcCli {
+            fn event(
+                s: &mut Self,
+                _: &CRelPtr,
+                ev: c_rp::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                if let c_rp::Event::RelativeMotion {
+                    dx,
+                    dy,
+                    ..
+                } = ev
+                {
+                    s.events.push(PcEvent::Rel {
+                        dx,
+                        dy,
+                    });
+                }
+            }
+        }
+
+        impl wayland_client::Dispatch<CLocked, ()> for PcCli {
+            fn event(
+                s: &mut Self,
+                _: &CLocked,
+                ev: c_lock::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                match ev {
+                    c_lock::Event::Locked => s.events.push(PcEvent::Locked),
+                    c_lock::Event::Unlocked => s.events.push(PcEvent::Unlocked),
+                    _ => {}
+                }
+            }
+        }
+
+        impl wayland_client::Dispatch<CConfined, ()> for PcCli {
+            fn event(
+                s: &mut Self,
+                _: &CConfined,
+                ev: c_conf::Event,
+                _: &(),
+                _: &Connection,
+                _: &QueueHandle<Self>,
+            ) {
+                match ev {
+                    c_conf::Event::Confined => s.events.push(PcEvent::Confined),
+                    c_conf::Event::Unconfined => s.events.push(PcEvent::Unconfined),
+                    _ => {}
+                }
+            }
+        }
+
+        struct PcHarness {
+            display: wayland_server::Display<GefachState>,
+            state: GefachState,
+            _tmp: tempfile::TempDir,
+            conn: Connection,
+            eq: EventQueue<PcCli>,
+            qh: QueueHandle<PcCli>,
+            cli: PcCli,
+            srv_client: wayland_server::Client,
+        }
+
+        impl PcHarness {
+            fn new() -> Self {
+                let (display, state, _tmp) = make_input_state();
+                let (srv_sock, cli_sock) = UnixStream::pair().unwrap();
+                let srv_client = display
+                    .handle()
+                    .insert_client(srv_sock, Arc::new(crate::state::GefachClientState::default()))
+                    .unwrap();
+                let conn = Connection::from_socket(cli_sock).unwrap();
+                let eq = conn.new_event_queue::<PcCli>();
+                let qh = eq.handle();
+                let _reg = conn.display().get_registry(&qh, ());
+                let mut h = Self {
+                    display,
+                    state,
+                    _tmp,
+                    conn,
+                    eq,
+                    qh,
+                    cli: PcCli::default(),
+                    srv_client,
+                };
+                h.cli.reg = Some(_reg);
+                h.state.rc.mousebinds.clear();
+                h.pump();
+                h
+            }
+
+            fn pump(&mut self) {
+                let Self {
+                    display,
+                    state,
+                    conn,
+                    eq,
+                    cli,
+                    ..
+                } = self;
+                for _ in 0..4 {
+                    let _ = conn.flush();
+                    let _ = display.dispatch_clients(state);
+                    let _ = display.flush_clients();
+                    let _ = eq.dispatch_pending(cli);
+                    if let Some(guard) = eq.prepare_read() {
+                        let _ = guard.read();
+                    }
+                    let _ = eq.dispatch_pending(cli);
+                }
+            }
+
+            fn take_events(&mut self) -> Vec<PcEvent> {
+                self.pump();
+                std::mem::take(&mut self.cli.events)
+            }
+
+            fn create_surface(
+                &mut self,
+                size: Size<i32, Logical>,
+                location: Point<i32, Logical>,
+            ) -> (CSurf, wayland_server::protocol::wl_surface::WlSurface, u64) {
+                let comp = self.cli.comp.clone().expect("wl_compositor");
+                let c_surf = comp.create_surface(&self.qh, ());
+                self.pump();
+                let srv_surf: wayland_server::protocol::wl_surface::WlSurface = self
+                    .srv_client
+                    .object_from_protocol_id(&self.display.handle(), c_surf.id().protocol_id())
+                    .unwrap();
+                if let Some(data) = crate::wayland::compositor::SurfaceData::of(&srv_surf) {
+                    let mut st = data.inner.lock().unwrap();
+                    st.buffer_px = (size.w, size.h);
+                    st.buffer_size = size;
+                }
+                let tl = ToplevelHandle::default();
+                {
+                    let mut inner = tl.inner.lock().unwrap();
+                    inner.wl_surface = Some(srv_surf.clone());
+                    inner.geometry = Some(Rectangle::from_size(size));
+                }
+                let id = self.state.next_view_id;
+                self.state.next_view_id += 1;
+                let mut view = View::new(id, tl, 0, false);
+                view.location = location;
+                view.placed = true;
+                self.state.views.push(view);
+                (c_surf, srv_surf, id)
+            }
+
+            fn region_rect(&self, x: i32, y: i32, w: i32, h: i32) -> CRegion {
+                let comp = self.cli.comp.clone().expect("wl_compositor");
+                let region = comp.create_region(&self.qh, ());
+                region.add(x, y, w, h);
+                region
+            }
+
+            fn set_input_rect(&mut self, surf: &CSurf, x: i32, y: i32, w: i32, h: i32) {
+                let region = self.region_rect(x, y, w, h);
+                surf.set_input_region(Some(&region));
+                region.destroy();
+                surf.commit();
+                self.pump();
+            }
+
+            fn focus_pointer(&mut self, pos: Point<f64, Logical>, time: u32) {
+                self.state.cursor_pos = pos;
+                handle_input_event(
+                    &mut self.state,
+                    InputEvent::PointerMotion {
+                        dx: 0.0,
+                        dy: 0.0,
+                        time_msec: time,
+                    },
+                );
+            }
+
+            fn pointer(&self) -> CPtr {
+                self.cli.seat.clone().expect("wl_seat").get_pointer(&self.qh, ())
+            }
+
+            fn relative(&self, pointer: &CPtr) -> CRelPtr {
+                self.cli.rel_mgr.clone().expect("relative pointer manager").get_relative_pointer(
+                    pointer,
+                    &self.qh,
+                    (),
+                )
+            }
+
+            fn constraints(&self) -> CConstraints {
+                self.cli.constraints.clone().expect("pointer constraints global")
+            }
+        }
+
+        fn approx(a: f64, b: f64) {
+            assert!((a - b).abs() < 1e-3, "expected {b}, got {a}");
+        }
+
+        #[test]
+        fn pointer_constraint_lock_relative_motion_hint_and_buttons() {
+            let mut h = PcHarness::new();
+            let c_ptr = h.pointer();
+            let _c_rel = h.relative(&c_ptr);
+            let (c_surf, _srv_surf, _vid) =
+                h.create_surface(Size::from((250, 180)), Point::from((150, 150)));
+            h.pump();
+            let constraints = h.constraints();
+            let locked =
+                constraints.lock_pointer(&c_surf, &c_ptr, None, Lifetime::Persistent, &h.qh, ());
+            h.pump();
+            assert!(!h.state.pointer_is_locked());
+            h.cli.events.clear();
+
+            h.focus_pointer(Point::from((250.0, 220.0)), 10);
+            let events = h.take_events();
+            assert_eq!(
+                events,
+                vec![
+                    PcEvent::Enter {
+                        x: 100.0,
+                        y: 70.0
+                    },
+                    PcEvent::Frame,
+                    PcEvent::Locked,
+                ]
+            );
+            assert!(h.state.pointer_is_locked());
+
+            h.cli.events.clear();
+            let frozen = h.state.cursor_pos;
+            handle_input_event(
+                &mut h.state,
+                InputEvent::PointerMotion {
+                    dx: 12.5,
+                    dy: -4.25,
+                    time_msec: 20,
+                },
+            );
+            let events = h.take_events();
+            assert_eq!(
+                events,
+                vec![
+                    PcEvent::Rel {
+                        dx: 12.5,
+                        dy: -4.25
+                    },
+                    PcEvent::Frame,
+                ]
+            );
+            assert_eq!(h.state.cursor_pos, frozen);
+            assert!(
+                !events.iter().any(|e| matches!(e, PcEvent::Motion { .. })),
+                "locked pointer must not emit wl_pointer.motion"
+            );
+
+            h.cli.events.clear();
+            handle_input_event(
+                &mut h.state,
+                InputEvent::PointerButton {
+                    button_code: BTN_LEFT,
+                    state: ButtonState::Pressed,
+                    time_msec: 30,
+                },
+            );
+            let events = h.take_events();
+            assert_eq!(h.state.seat.pointer.buttons_down, 1);
+            assert_eq!(
+                events,
+                vec![
+                    PcEvent::Button {
+                        button: BTN_LEFT,
+                        pressed: true,
+                    },
+                    PcEvent::Frame,
+                ]
+            );
+
+            h.cli.events.clear();
+            locked.set_cursor_position_hint(40.0, 30.0);
+            h.pump();
+            assert!(
+                h.state.pointer_constraints[0].cursor_hint.is_none(),
+                "cursor hint is double-buffered until surface commit"
+            );
+            c_surf.commit();
+            h.pump();
+            assert_eq!(h.state.pointer_constraints[0].cursor_hint, Some((40.0, 30.0)));
+            assert!(h.state.pointer_is_locked());
+
+            h.cli.events.clear();
+            locked.destroy();
+            let events = h.take_events();
+            assert!(!h.state.pointer_is_locked());
+            approx(h.state.cursor_pos.x, 190.0);
+            approx(h.state.cursor_pos.y, 180.0);
+            assert_eq!(
+                events,
+                vec![
+                    PcEvent::Motion {
+                        x: 40.0,
+                        y: 30.0
+                    },
+                    PcEvent::Frame,
+                ],
+                "unlock hint warp must emit motion without relative motion"
+            );
+        }
+
+        #[test]
+        fn pointer_constraint_confine_region_commit_and_unconfine() {
+            let mut h = PcHarness::new();
+            let c_ptr = h.pointer();
+            let _c_rel = h.relative(&c_ptr);
+            let (c_surf, _srv_surf, _vid) =
+                h.create_surface(Size::from((250, 180)), Point::from((150, 150)));
+            h.pump();
+            let region = h.region_rect(20, 20, 80, 60);
+            let confined = h.constraints().confine_pointer(
+                &c_surf,
+                &c_ptr,
+                Some(&region),
+                Lifetime::Persistent,
+                &h.qh,
+                (),
+            );
+            h.pump();
+            assert!(!h.state.pointer_is_locked());
+            h.cli.events.clear();
+
+            h.focus_pointer(Point::from((200.0, 200.0)), 1);
+            let events = h.take_events();
+            assert!(events.contains(&PcEvent::Confined));
+            assert_eq!(h.state.pointer_constraints.len(), 1);
+            assert!(h.state.pointer_constraints[0].active);
+
+            h.cli.events.clear();
+            handle_input_event(
+                &mut h.state,
+                InputEvent::PointerMotion {
+                    dx: 500.0,
+                    dy: 0.0,
+                    time_msec: 2,
+                },
+            );
+            let events = h.take_events();
+            approx(h.state.cursor_pos.x, 150.0 + 100.0 - 1.0 / 256.0);
+            approx(h.state.cursor_pos.y, 200.0);
+            assert!(events.contains(&PcEvent::Rel {
+                dx: 500.0,
+                dy: 0.0
+            }));
+            assert!(events.iter().any(|e| matches!(e, PcEvent::Motion { .. })));
+            assert!(events.contains(&PcEvent::Frame));
+
+            handle_input_event(
+                &mut h.state,
+                InputEvent::PointerMotion {
+                    dx: 0.0,
+                    dy: -500.0,
+                    time_msec: 3,
+                },
+            );
+            h.pump();
+            approx(h.state.cursor_pos.x, 150.0 + 100.0 - 1.0 / 256.0);
+            approx(h.state.cursor_pos.y, 150.0 + 20.0);
+
+            // set_region is double-buffered until the surface commits. The new
+            // region excludes the pointer, so the active confinement warps it
+            // to the nearest allowed point with wl_pointer.motion and no
+            // relative motion.
+            let tiny = h.region_rect(10, 10, 30, 30);
+            confined.set_region(Some(&tiny));
+            h.pump();
+            assert!(h.state.pointer_constraints[0].region.is_some());
+            assert_eq!(
+                h.state.pointer_constraints[0].pending_region.as_ref().map(|r| r.is_some()),
+                Some(true)
+            );
+            h.cli.events.clear();
+            c_surf.commit();
+            let events = h.take_events();
+            approx(h.state.cursor_pos.x, 150.0 + 40.0 - 1.0 / 256.0);
+            approx(h.state.cursor_pos.y, 150.0 + 20.0);
+            assert!(h.state.pointer_constraints[0].active);
+            assert_eq!(
+                events,
+                vec![
+                    PcEvent::Motion {
+                        x: 40.0 - 1.0 / 256.0,
+                        y: 20.0,
+                    },
+                    PcEvent::Frame,
+                ]
+            );
+
+            h.cli.events.clear();
+            confined.destroy();
+            h.pump();
+            assert!(h.state.pointer_constraints.is_empty());
+            assert!(h.cli.events.is_empty());
+        }
+
+        #[test]
+        fn pointer_constraint_confine_without_region_uses_surface_input_region() {
+            let mut h = PcHarness::new();
+            let c_ptr = h.pointer();
+            let (c_surf, _srv_surf, _vid) =
+                h.create_surface(Size::from((250, 180)), Point::from((150, 150)));
+            h.set_input_rect(&c_surf, 50, 40, 100, 80);
+            let confined = h.constraints().confine_pointer(
+                &c_surf,
+                &c_ptr,
+                None,
+                Lifetime::Persistent,
+                &h.qh,
+                (),
+            );
+            h.pump();
+            h.cli.events.clear();
+
+            h.focus_pointer(Point::from((250.0, 230.0)), 1);
+            let events = h.take_events();
+            assert!(events.contains(&PcEvent::Confined));
+
+            handle_input_event(
+                &mut h.state,
+                InputEvent::PointerMotion {
+                    dx: -400.0,
+                    dy: 0.0,
+                    time_msec: 2,
+                },
+            );
+            h.pump();
+            approx(h.state.cursor_pos.x, 150.0 + 50.0);
+            approx(h.state.cursor_pos.y, 230.0);
+
+            handle_input_event(
+                &mut h.state,
+                InputEvent::PointerMotion {
+                    dx: 0.0,
+                    dy: -400.0,
+                    time_msec: 3,
+                },
+            );
+            h.pump();
+            approx(h.state.cursor_pos.x, 150.0 + 50.0);
+            approx(h.state.cursor_pos.y, 150.0 + 40.0);
+
+            handle_input_event(
+                &mut h.state,
+                InputEvent::PointerMotion {
+                    dx: 500.0,
+                    dy: 0.0,
+                    time_msec: 4,
+                },
+            );
+            h.pump();
+            approx(h.state.cursor_pos.x, 150.0 + 150.0 - 1.0 / 256.0);
+            approx(h.state.cursor_pos.y, 150.0 + 40.0);
+            assert!(h.state.pointer_constraints[0].active);
+            drop(confined);
+        }
+
+        #[test]
+        fn pointer_constraint_lock_region_input_intersection_and_reactivation() {
+            let mut h = PcHarness::new();
+            let c_ptr = h.pointer();
+            let (c_surf, _srv_surf, _vid) =
+                h.create_surface(Size::from((250, 180)), Point::from((150, 150)));
+            h.set_input_rect(&c_surf, 100, 80, 60, 50);
+            let disjoint = h.region_rect(0, 0, 50, 50);
+            let locked = h.constraints().lock_pointer(
+                &c_surf,
+                &c_ptr,
+                Some(&disjoint),
+                Lifetime::Persistent,
+                &h.qh,
+                (),
+            );
+            h.pump();
+            h.cli.events.clear();
+
+            // Focus exists inside the surface input region, but the effective
+            // region is the intersection with the disjoint constraint region,
+            // so the lock must not activate yet.
+            h.focus_pointer(Point::from((270.0, 250.0)), 1);
+            let events = h.take_events();
+            assert!(events.contains(&PcEvent::Enter {
+                x: 120.0,
+                y: 100.0
+            }));
+            assert!(!events.contains(&PcEvent::Locked));
+            assert!(!h.state.pointer_is_locked());
+
+            // Clearing the region is double-buffered. Before the commit the
+            // effective region is still the old disjoint one.
+            locked.set_region(None);
+            let events = h.take_events();
+            assert!(!events.contains(&PcEvent::Locked));
+            assert!(!h.state.pointer_is_locked());
+            c_surf.commit();
+            let events = h.take_events();
+            assert_eq!(events, vec![PcEvent::Locked]);
+            assert!(h.state.pointer_is_locked());
+
+            // Active lock: shrink the region so the pointer is no longer in it.
+            let relock = h.region_rect(150, 80, 10, 50);
+            locked.set_region(Some(&relock));
+            c_surf.commit();
+            let events = h.take_events();
+            assert_eq!(events, vec![PcEvent::Unlocked]);
+            assert!(!h.state.pointer_is_locked());
+            assert_eq!(h.state.pointer_constraints.len(), 1);
+            assert!(!h.state.pointer_constraints[0].defunct);
+
+            // Persistent constraint reactivates when the pointer enters the
+            // new region after the commit applied it.
+            h.cli.events.clear();
+            handle_input_event(
+                &mut h.state,
+                InputEvent::PointerMotion {
+                    dx: 35.0,
+                    dy: 0.0,
+                    time_msec: 2,
+                },
+            );
+            let events = h.take_events();
+            assert!(events.contains(&PcEvent::Motion {
+                x: 155.0,
+                y: 100.0
+            }));
+            assert!(events.contains(&PcEvent::Locked));
+            assert!(h.state.pointer_is_locked());
+            drop(locked);
+        }
+
+        #[test]
+        fn pointer_constraint_surface_destroy_unlocks_and_cleans_up() {
+            let mut h = PcHarness::new();
+            let c_ptr = h.pointer();
+            let (c_surf, _srv_surf, _vid) =
+                h.create_surface(Size::from((250, 180)), Point::from((150, 150)));
+            let locked = h.constraints().lock_pointer(
+                &c_surf,
+                &c_ptr,
+                None,
+                Lifetime::Persistent,
+                &h.qh,
+                (),
+            );
+            h.pump();
+            h.cli.events.clear();
+            h.focus_pointer(Point::from((250.0, 220.0)), 1);
+            let events = h.take_events();
+            assert!(events.contains(&PcEvent::Locked));
+            assert!(h.state.pointer_is_locked());
+
+            h.cli.events.clear();
+            c_surf.destroy();
+            let events = h.take_events();
+            assert!(events.contains(&PcEvent::Unlocked));
+            assert!(h.state.pointer_constraints.is_empty());
+            assert!(!h.state.pointer_is_locked());
+            drop(locked);
+        }
+
+        #[test]
+        fn pointer_constraint_duplicate_raises_already_constrained() {
+            let mut h = PcHarness::new();
+            let c_ptr = h.pointer();
+            let (c_surf, srv_surf, _vid) =
+                h.create_surface(Size::from((250, 180)), Point::from((150, 150)));
+            let constraints = h.constraints();
+            let locked =
+                constraints.lock_pointer(&c_surf, &c_ptr, None, Lifetime::Persistent, &h.qh, ());
+            h.pump();
+            assert_eq!(h.state.pointer_constraints.len(), 1);
+            assert!(h.state.pointer_constraint_conflict(&srv_surf));
+
+            // The second request on the same surface raises `already_constrained`;
+            // wayland-server disconnects the offending client, whose resources
+            // are then cleaned up instead of leaving a second constraint behind.
+            let duplicate =
+                constraints.confine_pointer(&c_surf, &c_ptr, None, Lifetime::Persistent, &h.qh, ());
+            h.pump();
+            assert!(h.state.pointer_constraints.is_empty());
+            assert!(!h.state.pointer_constraint_conflict(&srv_surf));
+            drop(duplicate);
+            drop(locked);
+        }
+
+        #[test]
+        fn pointer_constraint_oneshot_defunct_after_deactivation() {
+            let mut h = PcHarness::new();
+            let c_ptr = h.pointer();
+            let (c_surf, _srv_surf, _vid) =
+                h.create_surface(Size::from((250, 180)), Point::from((150, 150)));
+            let region = h.region_rect(0, 0, 50, 50);
+            let locked = h.constraints().lock_pointer(
+                &c_surf,
+                &c_ptr,
+                Some(&region),
+                Lifetime::Oneshot,
+                &h.qh,
+                (),
+            );
+            h.pump();
+            h.focus_pointer(Point::from((170.0, 170.0)), 1);
+            let events = h.take_events();
+            assert!(events.contains(&PcEvent::Locked));
+            assert!(h.state.pointer_is_locked());
+
+            // A region change that excludes the pointer unlocks and defuncts a
+            // oneshot constraint: moving into the new region must not re-lock.
+            let next = h.region_rect(100, 100, 50, 50);
+            locked.set_region(Some(&next));
+            c_surf.commit();
+            let events = h.take_events();
+            assert_eq!(events, vec![PcEvent::Unlocked]);
+            assert!(!h.state.pointer_is_locked());
+            assert!(h.state.pointer_constraints.is_empty());
+
+            h.cli.events.clear();
+            handle_input_event(
+                &mut h.state,
+                InputEvent::PointerMotion {
+                    dx: 100.0,
+                    dy: 100.0,
+                    time_msec: 2,
+                },
+            );
+            let events = h.take_events();
+            assert!(events.iter().any(|e| matches!(e, PcEvent::Motion { .. })));
+            assert!(!events.contains(&PcEvent::Locked));
+            assert!(h.state.pointer_constraints.is_empty());
+        }
+
+        #[test]
+        fn pointer_constraint_confine_focus_loss_unconfines() {
+            let mut h = PcHarness::new();
+            let c_ptr = h.pointer();
+            let (c_surf, _srv_surf, vid) =
+                h.create_surface(Size::from((250, 180)), Point::from((150, 150)));
+            let confined = h.constraints().confine_pointer(
+                &c_surf,
+                &c_ptr,
+                None,
+                Lifetime::Persistent,
+                &h.qh,
+                (),
+            );
+            h.pump();
+            h.focus_pointer(Point::from((200.0, 200.0)), 1);
+            let events = h.take_events();
+            assert!(events.contains(&PcEvent::Confined));
+            assert!(h.state.pointer_constraints[0].active);
+
+            // Removing the focused view makes the pointer lose focus.
+            h.state.views.retain(|v| v.id != vid);
+            h.state.sync_pointer_focus();
+            let events = h.take_events();
+            assert!(events.contains(&PcEvent::Leave));
+            assert!(events.contains(&PcEvent::Unconfined));
+            assert!(!h.state.pointer_constraints[0].active);
+            assert_eq!(h.state.pointer_constraints.len(), 1);
+            drop(confined);
+        }
     }
 }

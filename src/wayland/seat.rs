@@ -39,6 +39,7 @@ use wayland_server::protocol::wl_keyboard::{
 use wayland_server::protocol::wl_pointer::{
     self, Axis as WlAxis, AxisSource as WlAxisSource, ButtonState as WlButtonState, WlPointer,
 };
+use wayland_server::protocol::wl_region::WlRegion;
 use wayland_server::protocol::wl_seat::{self, Capability, WlSeat};
 use wayland_server::protocol::wl_surface::WlSurface;
 use wayland_server::protocol::wl_touch::{self, WlTouch};
@@ -49,7 +50,8 @@ use xkbcommon::xkb;
 
 use crate::config::keybind::{ModifiersState, modifier_bit_for_keysym};
 use crate::state::GefachState;
-use crate::types::{CursorIcon, Logical, Point};
+use crate::types::{CursorIcon, Logical, Point, Rectangle, Size, next_serial};
+use crate::wayland::compositor::{RegionData, RegionOp, RegionState, SurfaceData};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KeyHandleInfo {
@@ -454,6 +456,9 @@ pub struct PointerState {
     pub enter_serial: u32,
     button_serial: u32,
     pub client_cursor: ClientCursor,
+    focus_local: Point<f64, Logical>,
+    focus_global: Point<f64, Logical>,
+    motion_locked: bool,
 }
 
 impl PointerState {
@@ -467,6 +472,9 @@ impl PointerState {
             enter_serial: 0,
             button_serial: 0,
             client_cursor: ClientCursor::Default,
+            focus_local: Point::from((0.0, 0.0)),
+            focus_global: Point::from((0.0, 0.0)),
+            motion_locked: false,
         }
     }
 
@@ -482,12 +490,36 @@ impl PointerState {
         self.focus.as_ref()
     }
 
+    pub fn focus_local(&self) -> Point<f64, Logical> {
+        self.focus_local
+    }
+
+    pub fn focus_global(&self) -> Point<f64, Logical> {
+        self.focus_global
+    }
+
+    pub fn set_motion_locked(&mut self, locked: bool) {
+        self.motion_locked = locked;
+    }
+
     pub fn motion(
         &mut self,
         target: Option<(WlSurface, Point<f64, Logical>)>,
         serial: u32,
         time: u32,
+        global: Point<f64, Logical>,
     ) {
+        if self.motion_locked {
+            let same_surface = match (&self.focus, target.as_ref().map(|(s, _)| s)) {
+                (Some(cur), Some(next)) => cur == next,
+                (None, None) => true,
+                _ => false,
+            };
+            if same_surface {
+                // A locked pointer never emits wl_pointer.motion and keeps its frozen position.
+                return;
+            }
+        }
         self.resources.retain(Resource::is_alive);
         let next_surface = target.as_ref().map(|(s, _)| s);
         if self.focus.as_ref() != next_surface {
@@ -517,9 +549,16 @@ impl PointerState {
                         }
                     }
                 }
+                self.focus_local = local;
+                self.focus_global = global;
                 self.focus = Some(surf);
+            } else {
+                self.focus_local = Point::from((0.0, 0.0));
+                self.focus_global = global;
             }
         } else if let Some((surf, local)) = target {
+            self.focus_local = local;
+            self.focus_global = global;
             if let Some(c) = surf.client() {
                 for p in &self.resources {
                     if p.client().as_ref() == Some(&c) {
@@ -634,6 +673,495 @@ impl PointerState {
                 p.frame();
             }
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PointerConstraintKind {
+    Locked,
+    Confined,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PointerConstraintLifetime {
+    Oneshot,
+    Persistent,
+}
+
+#[derive(Clone)]
+pub enum PointerConstraintResource {
+    Locked(ZwpLockedPointerV1),
+    Confined(ZwpConfinedPointerV1),
+}
+
+impl PointerConstraintResource {
+    pub fn is_alive(&self) -> bool {
+        match self {
+            Self::Locked(r) => r.is_alive(),
+            Self::Confined(r) => r.is_alive(),
+        }
+    }
+
+    pub fn matches_locked(&self, resource: &ZwpLockedPointerV1) -> bool {
+        matches!(self, Self::Locked(r) if r == resource)
+    }
+
+    pub fn matches_confined(&self, resource: &ZwpConfinedPointerV1) -> bool {
+        matches!(self, Self::Confined(r) if r == resource)
+    }
+
+    pub fn send_activated(&self) {
+        match self {
+            Self::Locked(r) if r.is_alive() => r.locked(),
+            Self::Confined(r) if r.is_alive() => r.confined(),
+            _ => {}
+        }
+    }
+
+    pub fn send_deactivated(&self) {
+        match self {
+            Self::Locked(r) if r.is_alive() => r.unlocked(),
+            Self::Confined(r) if r.is_alive() => r.unconfined(),
+            _ => {}
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct PointerConstraint {
+    pub kind: PointerConstraintKind,
+    pub lifetime: PointerConstraintLifetime,
+    pub resource: PointerConstraintResource,
+    pub surface: WlSurface,
+    pub pointer: WlPointer,
+    /// Committed constraint region. `None` means the whole surface input region.
+    pub region: Option<RegionState>,
+    /// `set_region` is double-buffered and applied on the next surface commit.
+    pub pending_region: Option<Option<RegionState>>,
+    pub cursor_hint: Option<(f64, f64)>,
+    pub pending_cursor_hint: Option<(f64, f64)>,
+    pub active: bool,
+    pub defunct: bool,
+    /// Global top-left of the surface when the constraint became active.
+    pub origin: Point<f64, Logical>,
+}
+
+const POINTER_EDGE_EPS: f64 = 1.0 / 256.0;
+
+fn pointer_surface_state(surface: &WlSurface) -> Option<(Size<i32, Logical>, Option<RegionState>)> {
+    if !surface.is_alive() {
+        return None;
+    }
+    let data = SurfaceData::of(surface)?;
+    let st = data.inner.lock().unwrap();
+    Some((st.logical_size(), st.input_region.clone()))
+}
+
+fn pointer_local_allowed(
+    size: Size<i32, Logical>,
+    constraint_region: Option<&RegionState>,
+    input_region: Option<&RegionState>,
+    local: Point<f64, Logical>,
+) -> bool {
+    Rectangle::from_size(size).contains_f64(local)
+        && constraint_region.is_none_or(|r| r.contains(local))
+        && input_region.is_none_or(|r| r.contains(local))
+}
+
+fn push_region_candidates(region: &RegionState, xs: &mut Vec<f64>, ys: &mut Vec<f64>) {
+    for op in &region.ops {
+        let (RegionOp::Add(r) | RegionOp::Subtract(r)) = op;
+        let x0 = r.loc.x as f64;
+        let y0 = r.loc.y as f64;
+        let x1 = (r.loc.x + r.size.w) as f64;
+        let y1 = (r.loc.y + r.size.h) as f64;
+        xs.extend([
+            x0,
+            x1,
+            x0 - POINTER_EDGE_EPS,
+            x0 + POINTER_EDGE_EPS,
+            x1 - POINTER_EDGE_EPS,
+            x1 + POINTER_EDGE_EPS,
+        ]);
+        ys.extend([
+            y0,
+            y1,
+            y0 - POINTER_EDGE_EPS,
+            y0 + POINTER_EDGE_EPS,
+            y1 - POINTER_EDGE_EPS,
+            y1 + POINTER_EDGE_EPS,
+        ]);
+    }
+}
+
+fn nearest_allowed_local(
+    size: Size<i32, Logical>,
+    constraint_region: Option<&RegionState>,
+    input_region: Option<&RegionState>,
+    local: Point<f64, Logical>,
+) -> Option<Point<f64, Logical>> {
+    if size.w <= 0 || size.h <= 0 {
+        return None;
+    }
+    if pointer_local_allowed(size, constraint_region, input_region, local) {
+        return Some(local);
+    }
+    let max_x = (size.w as f64 - POINTER_EDGE_EPS).max(0.0);
+    let max_y = (size.h as f64 - POINTER_EDGE_EPS).max(0.0);
+    let clamp_local = |p: Point<f64, Logical>| -> Point<f64, Logical> {
+        Point::new(p.x.clamp(0.0, max_x), p.y.clamp(0.0, max_y))
+    };
+    let clamped_local: Point<f64, Logical> =
+        Point::new(local.x.clamp(0.0, max_x), local.y.clamp(0.0, max_y));
+    let mut xs = vec![
+        0.0,
+        max_x,
+        clamped_local.x,
+        clamped_local.x - POINTER_EDGE_EPS,
+        clamped_local.x + POINTER_EDGE_EPS,
+    ];
+    let mut ys = vec![
+        0.0,
+        max_y,
+        clamped_local.y,
+        clamped_local.y - POINTER_EDGE_EPS,
+        clamped_local.y + POINTER_EDGE_EPS,
+    ];
+    if let Some(region) = constraint_region {
+        push_region_candidates(region, &mut xs, &mut ys);
+    }
+    if let Some(region) = input_region {
+        push_region_candidates(region, &mut xs, &mut ys);
+    }
+    let mut best: Option<(f64, Point<f64, Logical>)> = None;
+    for &x in &xs {
+        for &y in &ys {
+            let candidate = clamp_local(Point::new(x, y));
+            if !pointer_local_allowed(size, constraint_region, input_region, candidate) {
+                continue;
+            }
+            let dx = candidate.x - local.x;
+            let dy = candidate.y - local.y;
+            let d2 = dx * dx + dy * dy;
+            if best.is_none_or(|(best_d, _)| d2 < best_d) {
+                best = Some((d2, candidate));
+            }
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+fn snapshot_region(region: Option<&WlRegion>) -> Option<RegionState> {
+    region.map(|r| r.data::<RegionData>().map(RegionData::snapshot).unwrap_or_default())
+}
+
+impl GefachState {
+    pub(crate) fn pointer_constraint_conflict(&self, surface: &WlSurface) -> bool {
+        self.pointer_constraints
+            .iter()
+            .any(|c| !c.defunct && c.surface == *surface && c.resource.is_alive())
+    }
+
+    pub(crate) fn add_pointer_constraint(&mut self, constraint: PointerConstraint) {
+        self.pointer_constraints.push(constraint);
+        self.refresh_pointer_constraints();
+    }
+
+    pub(crate) fn refresh_pointer_constraints(&mut self) {
+        self.pointer_constraints.retain(|c| c.resource.is_alive());
+        self.seat.pointer.set_motion_locked(false);
+
+        let focused = self.seat.pointer.focused_surface().cloned();
+        let focus_local = self.seat.pointer.focus_local();
+        let focus_global = self.seat.pointer.focus_global();
+        let focus_origin =
+            Point::new(focus_global.x - focus_local.x, focus_global.y - focus_local.y);
+
+        let mut remove: Vec<usize> = Vec::new();
+        let mut warps: Vec<(WlSurface, Point<f64, Logical>, Point<f64, Logical>)> = Vec::new();
+
+        for idx in 0..self.pointer_constraints.len() {
+            if !self.pointer_constraints[idx].resource.is_alive() {
+                remove.push(idx);
+                continue;
+            }
+            let surface = self.pointer_constraints[idx].surface.clone();
+            if !surface.is_alive() {
+                if self.pointer_constraints[idx].active {
+                    self.pointer_constraints[idx].active = false;
+                    self.pointer_constraints[idx].resource.send_deactivated();
+                }
+                self.pointer_constraints[idx].defunct = true;
+                remove.push(idx);
+                continue;
+            }
+            let focus_match = focused.as_ref() == Some(&surface);
+            let surface_state = if focus_match {
+                pointer_surface_state(&surface)
+            } else {
+                None
+            };
+
+            if self.pointer_constraints[idx].active {
+                if !focus_match {
+                    self.pointer_constraints[idx].active = false;
+                    self.pointer_constraints[idx].resource.send_deactivated();
+                    if self.pointer_constraints[idx].lifetime == PointerConstraintLifetime::Oneshot
+                    {
+                        self.pointer_constraints[idx].defunct = true;
+                        remove.push(idx);
+                    }
+                    continue;
+                }
+                let Some((size, input)) = surface_state else {
+                    self.pointer_constraints[idx].active = false;
+                    self.pointer_constraints[idx].resource.send_deactivated();
+                    if self.pointer_constraints[idx].lifetime == PointerConstraintLifetime::Oneshot
+                    {
+                        self.pointer_constraints[idx].defunct = true;
+                        remove.push(idx);
+                    }
+                    continue;
+                };
+                self.pointer_constraints[idx].origin = focus_origin;
+                let region = self.pointer_constraints[idx].region.clone();
+                if !pointer_local_allowed(size, region.as_ref(), input.as_ref(), focus_local) {
+                    if self.pointer_constraints[idx].kind == PointerConstraintKind::Confined
+                        && let Some(new_local) = nearest_allowed_local(
+                            size,
+                            region.as_ref(),
+                            input.as_ref(),
+                            focus_local,
+                        )
+                    {
+                        warps.push((surface.clone(), new_local, focus_origin));
+                        continue;
+                    }
+                    self.pointer_constraints[idx].active = false;
+                    self.pointer_constraints[idx].resource.send_deactivated();
+                    if self.pointer_constraints[idx].lifetime == PointerConstraintLifetime::Oneshot
+                    {
+                        self.pointer_constraints[idx].defunct = true;
+                        remove.push(idx);
+                    }
+                }
+            } else if !self.pointer_constraints[idx].defunct && focus_match {
+                let can_activate = surface_state.as_ref().is_some_and(|(size, input)| {
+                    size.w > 0
+                        && size.h > 0
+                        && pointer_local_allowed(
+                            *size,
+                            self.pointer_constraints[idx].region.as_ref(),
+                            input.as_ref(),
+                            focus_local,
+                        )
+                });
+                if can_activate {
+                    self.pointer_constraints[idx].origin = focus_origin;
+                    self.pointer_constraints[idx].active = true;
+                    self.pointer_constraints[idx].resource.send_activated();
+                }
+            }
+        }
+
+        remove.sort_unstable();
+        remove.dedup();
+        for idx in remove.into_iter().rev() {
+            if idx < self.pointer_constraints.len() {
+                self.pointer_constraints.remove(idx);
+            }
+        }
+
+        for (surface, local, origin) in warps {
+            self.warp_pointer_to_local_no_relative(&surface, local, origin);
+        }
+
+        let locked = self.pointer_is_locked();
+        self.seat.pointer.set_motion_locked(locked);
+    }
+
+    pub(crate) fn pointer_is_locked(&self) -> bool {
+        let Some(focus) = self.seat.pointer.focused_surface() else {
+            return false;
+        };
+        self.pointer_constraints.iter().any(|c| {
+            c.active
+                && c.kind == PointerConstraintKind::Locked
+                && c.resource.is_alive()
+                && &c.surface == focus
+        })
+    }
+
+    pub(crate) fn clamp_pointer_constraints(
+        &self,
+        proposed: Point<f64, Logical>,
+    ) -> Point<f64, Logical> {
+        let Some(focus) = self.seat.pointer.focused_surface() else {
+            return proposed;
+        };
+        let Some(c) = self.pointer_constraints.iter().find(|c| {
+            c.active
+                && c.kind == PointerConstraintKind::Confined
+                && c.resource.is_alive()
+                && &c.surface == focus
+        }) else {
+            return proposed;
+        };
+        let Some((size, input)) = pointer_surface_state(focus) else {
+            return proposed;
+        };
+        let focus_local = self.seat.pointer.focus_local();
+        let focus_global = self.seat.pointer.focus_global();
+        let origin: Point<f64, Logical> =
+            Point::new(focus_global.x - focus_local.x, focus_global.y - focus_local.y);
+        let local = Point::new(proposed.x - origin.x, proposed.y - origin.y);
+        match nearest_allowed_local(size, c.region.as_ref(), input.as_ref(), local) {
+            Some(clamped) => Point::new(origin.x + clamped.x, origin.y + clamped.y),
+            None => focus_global,
+        }
+    }
+
+    pub(crate) fn on_pointer_constraint_surface_commit(&mut self, surface: &WlSurface) {
+        for c in &mut self.pointer_constraints {
+            if c.surface == *surface {
+                if let Some(region) = c.pending_region.take() {
+                    c.region = region;
+                }
+                if let Some(hint) = c.pending_cursor_hint.take() {
+                    c.cursor_hint = Some(hint);
+                }
+            }
+        }
+        self.refresh_pointer_constraints();
+    }
+
+    fn warp_pointer_to_local_no_relative(
+        &mut self,
+        surface: &WlSurface,
+        local: Point<f64, Logical>,
+        origin: Point<f64, Logical>,
+    ) {
+        if !surface.is_alive() {
+            return;
+        }
+        let global = Point::new(origin.x + local.x, origin.y + local.y);
+        let clamped = self.clamp_cursor(global);
+        let actual_local = Point::new(clamped.x - origin.x, clamped.y - origin.y);
+        let serial = next_serial();
+        let time = self.now_msec();
+        self.seat.pointer.motion(Some((surface.clone(), actual_local)), serial, time, clamped);
+        self.seat.pointer.frame();
+    }
+
+    fn warp_pointer_to_hint(
+        &mut self,
+        surface: &WlSurface,
+        hint: (f64, f64),
+        origin: Point<f64, Logical>,
+    ) {
+        if !surface.is_alive() {
+            return;
+        }
+        let global = Point::new(origin.x + hint.0, origin.y + hint.1);
+        let clamped = self.clamp_cursor(global);
+        let serial = next_serial();
+        let time = self.now_msec();
+        let target = self.surface_under(clamped);
+        self.seat.pointer.motion(target, serial, time, clamped);
+        self.seat.pointer.frame();
+    }
+
+    pub(crate) fn remove_pointer_constraint_locked(&mut self, resource: &ZwpLockedPointerV1) {
+        let Some(idx) =
+            self.pointer_constraints.iter().position(|c| c.resource.matches_locked(resource))
+        else {
+            return;
+        };
+        let was_active = self.pointer_constraints[idx].active;
+        let resource_alive = self.pointer_constraints[idx].resource.is_alive();
+        let warp = if was_active && resource_alive {
+            let c = &self.pointer_constraints[idx];
+            c.surface
+                .is_alive()
+                .then_some(())
+                .and(c.cursor_hint)
+                .map(|hint| (c.surface.clone(), hint, c.origin))
+        } else {
+            None
+        };
+        self.pointer_constraints[idx].active = false;
+        self.pointer_constraints.remove(idx);
+        self.seat.pointer.set_motion_locked(false);
+        if let Some((surface, hint, origin)) = warp {
+            self.warp_pointer_to_hint(&surface, hint, origin);
+        }
+        self.refresh_pointer_constraints();
+    }
+
+    pub(crate) fn remove_pointer_constraint_confined(&mut self, resource: &ZwpConfinedPointerV1) {
+        let Some(idx) =
+            self.pointer_constraints.iter().position(|c| c.resource.matches_confined(resource))
+        else {
+            return;
+        };
+        self.pointer_constraints[idx].active = false;
+        self.pointer_constraints.remove(idx);
+        self.refresh_pointer_constraints();
+    }
+
+    pub(crate) fn set_pointer_constraint_region_locked(
+        &mut self,
+        resource: &ZwpLockedPointerV1,
+        region: Option<RegionState>,
+    ) {
+        if let Some(c) =
+            self.pointer_constraints.iter_mut().find(|c| c.resource.matches_locked(resource))
+        {
+            c.pending_region = Some(region);
+        }
+    }
+
+    pub(crate) fn set_pointer_constraint_region_confined(
+        &mut self,
+        resource: &ZwpConfinedPointerV1,
+        region: Option<RegionState>,
+    ) {
+        if let Some(c) =
+            self.pointer_constraints.iter_mut().find(|c| c.resource.matches_confined(resource))
+        {
+            c.pending_region = Some(region);
+        }
+    }
+
+    pub(crate) fn set_pointer_constraint_cursor_hint(
+        &mut self,
+        resource: &ZwpLockedPointerV1,
+        x: f64,
+        y: f64,
+    ) {
+        if let Some(c) =
+            self.pointer_constraints.iter_mut().find(|c| c.resource.matches_locked(resource))
+        {
+            c.pending_cursor_hint = Some((x, y));
+        }
+    }
+
+    pub(crate) fn on_pointer_surface_destroyed(&mut self, surface: &WlSurface) {
+        let mut remove = Vec::new();
+        for idx in 0..self.pointer_constraints.len() {
+            if self.pointer_constraints[idx].surface == *surface {
+                if self.pointer_constraints[idx].active {
+                    self.pointer_constraints[idx].active = false;
+                    self.pointer_constraints[idx].resource.send_deactivated();
+                }
+                self.pointer_constraints[idx].defunct = true;
+                remove.push(idx);
+            }
+        }
+        for idx in remove.into_iter().rev() {
+            self.pointer_constraints.remove(idx);
+        }
+        self.refresh_pointer_constraints();
     }
 }
 
@@ -1033,26 +1561,87 @@ impl GlobalDispatch<ZwpPointerConstraintsV1, ()> for GefachState {
 
 impl Dispatch<ZwpPointerConstraintsV1, ()> for GefachState {
     fn request(
-        _state: &mut Self,
+        state: &mut Self,
         _client: &Client,
-        _resource: &ZwpPointerConstraintsV1,
+        resource: &ZwpPointerConstraintsV1,
         request: zwp_pointer_constraints_v1::Request,
         _data: &(),
         _dhandle: &DisplayHandle,
         data_init: &mut DataInit<'_, Self>,
     ) {
         match request {
+            zwp_pointer_constraints_v1::Request::Destroy => {}
             zwp_pointer_constraints_v1::Request::LockPointer {
                 id,
-                ..
+                surface,
+                pointer,
+                region,
+                lifetime,
             } => {
-                data_init.init(id, ());
+                if state.pointer_constraint_conflict(&surface) {
+                    resource.post_error(
+                        zwp_pointer_constraints_v1::Error::AlreadyConstrained,
+                        "pointer constraint already requested on that surface",
+                    );
+                    return;
+                }
+                let lifetime = match lifetime {
+                    WEnum::Value(zwp_pointer_constraints_v1::Lifetime::Oneshot) => {
+                        PointerConstraintLifetime::Oneshot
+                    }
+                    _ => PointerConstraintLifetime::Persistent,
+                };
+                let locked = data_init.init(id, ());
+                state.add_pointer_constraint(PointerConstraint {
+                    kind: PointerConstraintKind::Locked,
+                    lifetime,
+                    resource: PointerConstraintResource::Locked(locked),
+                    surface,
+                    pointer,
+                    region: snapshot_region(region.as_ref()),
+                    pending_region: None,
+                    cursor_hint: None,
+                    pending_cursor_hint: None,
+                    active: false,
+                    defunct: false,
+                    origin: Point::from((0.0, 0.0)),
+                });
             }
             zwp_pointer_constraints_v1::Request::ConfinePointer {
                 id,
-                ..
+                surface,
+                pointer,
+                region,
+                lifetime,
             } => {
-                data_init.init(id, ());
+                if state.pointer_constraint_conflict(&surface) {
+                    resource.post_error(
+                        zwp_pointer_constraints_v1::Error::AlreadyConstrained,
+                        "pointer constraint already requested on that surface",
+                    );
+                    return;
+                }
+                let lifetime = match lifetime {
+                    WEnum::Value(zwp_pointer_constraints_v1::Lifetime::Oneshot) => {
+                        PointerConstraintLifetime::Oneshot
+                    }
+                    _ => PointerConstraintLifetime::Persistent,
+                };
+                let confined = data_init.init(id, ());
+                state.add_pointer_constraint(PointerConstraint {
+                    kind: PointerConstraintKind::Confined,
+                    lifetime,
+                    resource: PointerConstraintResource::Confined(confined),
+                    surface,
+                    pointer,
+                    region: snapshot_region(region.as_ref()),
+                    pending_region: None,
+                    cursor_hint: None,
+                    pending_cursor_hint: None,
+                    active: false,
+                    defunct: false,
+                    origin: Point::from((0.0, 0.0)),
+                });
             }
             _ => {}
         }
@@ -1061,26 +1650,78 @@ impl Dispatch<ZwpPointerConstraintsV1, ()> for GefachState {
 
 impl Dispatch<ZwpLockedPointerV1, ()> for GefachState {
     fn request(
-        _state: &mut Self,
+        state: &mut Self,
         _client: &Client,
-        _resource: &ZwpLockedPointerV1,
-        _request: zwp_locked_pointer_v1::Request,
+        resource: &ZwpLockedPointerV1,
+        request: zwp_locked_pointer_v1::Request,
         _data: &(),
         _dhandle: &DisplayHandle,
         _data_init: &mut DataInit<'_, Self>,
     ) {
+        match request {
+            zwp_locked_pointer_v1::Request::Destroy => {
+                state.remove_pointer_constraint_locked(resource);
+            }
+            zwp_locked_pointer_v1::Request::SetCursorPositionHint {
+                surface_x,
+                surface_y,
+            } => {
+                state.set_pointer_constraint_cursor_hint(resource, surface_x, surface_y);
+            }
+            zwp_locked_pointer_v1::Request::SetRegion {
+                region,
+            } => {
+                state.set_pointer_constraint_region_locked(
+                    resource,
+                    snapshot_region(region.as_ref()),
+                );
+            }
+            _ => {}
+        }
+    }
+
+    fn destroyed(
+        state: &mut Self,
+        _client: wayland_server::backend::ClientId,
+        resource: &ZwpLockedPointerV1,
+        _data: &(),
+    ) {
+        state.remove_pointer_constraint_locked(resource);
     }
 }
 
 impl Dispatch<ZwpConfinedPointerV1, ()> for GefachState {
     fn request(
-        _state: &mut Self,
+        state: &mut Self,
         _client: &Client,
-        _resource: &ZwpConfinedPointerV1,
-        _request: zwp_confined_pointer_v1::Request,
+        resource: &ZwpConfinedPointerV1,
+        request: zwp_confined_pointer_v1::Request,
         _data: &(),
         _dhandle: &DisplayHandle,
         _data_init: &mut DataInit<'_, Self>,
     ) {
+        match request {
+            zwp_confined_pointer_v1::Request::Destroy => {
+                state.remove_pointer_constraint_confined(resource);
+            }
+            zwp_confined_pointer_v1::Request::SetRegion {
+                region,
+            } => {
+                state.set_pointer_constraint_region_confined(
+                    resource,
+                    snapshot_region(region.as_ref()),
+                );
+            }
+            _ => {}
+        }
+    }
+
+    fn destroyed(
+        state: &mut Self,
+        _client: wayland_server::backend::ClientId,
+        resource: &ZwpConfinedPointerV1,
+        _data: &(),
+    ) {
+        state.remove_pointer_constraint_confined(resource);
     }
 }

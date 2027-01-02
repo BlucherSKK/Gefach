@@ -921,6 +921,7 @@ impl Dispatch<WlSurface, SurfaceData> for GefachState {
                     }
                 }
                 crate::xwayland::on_destroy(state, resource);
+                state.on_pointer_surface_destroyed(resource);
                 state.on_layer_surface_removed(resource);
                 state.mark_all_outputs_dirty();
             }
@@ -950,6 +951,7 @@ impl Dispatch<WlSurface, SurfaceData> for GefachState {
             st.subsurfaces_below_count = 0;
             matches!(st.role, SurfaceRole::LayerSurface)
         };
+        state.on_pointer_surface_destroyed(resource);
         if is_layer {
             state.on_layer_surface_removed(resource);
         }
