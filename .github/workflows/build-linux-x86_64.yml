@@ -206,7 +206,7 @@ jobs:
           install -m 0755 clients/gefach-config-wizard "${STAGE}/bin/gefach-config-wizard"
           install -m 0755 clients/gefach-update-wizard "${STAGE}/bin/gefach-update-wizard"
           mkdir -p "${STAGE}/lib/gefach/dockapps"
-          for dock in gfclock gfsystemtray gfinfo gfeyes gfscreensaver gfmix; do
+          for dock in gfclock gfsystemtray gfinfo gfeyes gfscreensaver gfmix gflayout; do
             install -m 0644 "target/x86_64-unknown-linux-gnu/release/libgefach_dockapp_${dock}.so" \
               "${STAGE}/lib/gefach/dockapps/gefach-dockapp-${dock}.so"
           done
@@ -391,7 +391,7 @@ jobs:
           install -m 0755 target-musl/release/gefach "${STAGE}/bin/gefach"
           install -m 0755 target-musl/release/gefnag "${STAGE}/bin/gefnag"
           mkdir -p "${STAGE}/lib/gefach/dockapps"
-          for dock in gfclock gfsystemtray gfinfo gfeyes gfscreensaver gfmix; do
+          for dock in gfclock gfsystemtray gfinfo gfeyes gfscreensaver gfmix gflayout; do
             install -m 0644 "target-musl/release/libgefach_dockapp_${dock}.so" \
               "${STAGE}/lib/gefach/dockapps/gefach-dockapp-${dock}.so"
           done
@@ -533,7 +533,7 @@ jobs:
           install -m 0755 "${BIN}" "${STAGE}/bin/gefach"
           install -m 0755 target/aarch64-unknown-linux-gnu/release/gefnag "${STAGE}/bin/gefnag"
           mkdir -p "${STAGE}/lib/gefach/dockapps"
-          for dock in gfclock gfsystemtray gfinfo gfeyes gfscreensaver gfmix; do
+          for dock in gfclock gfsystemtray gfinfo gfeyes gfscreensaver gfmix gflayout; do
             install -m 0644 "target/aarch64-unknown-linux-gnu/release/libgefach_dockapp_${dock}.so" \
               "${STAGE}/lib/gefach/dockapps/gefach-dockapp-${dock}.so"
           done
@@ -716,7 +716,7 @@ jobs:
           install -m 0755 target-musl/release/gefach "${STAGE}/bin/gefach"
           install -m 0755 target-musl/release/gefnag "${STAGE}/bin/gefnag"
           mkdir -p "${STAGE}/lib/gefach/dockapps"
-          for dock in gfclock gfsystemtray gfinfo gfeyes gfscreensaver gfmix; do
+          for dock in gfclock gfsystemtray gfinfo gfeyes gfscreensaver gfmix gflayout; do
             install -m 0644 "target-musl/release/libgefach_dockapp_${dock}.so" \
               "${STAGE}/lib/gefach/dockapps/gefach-dockapp-${dock}.so"
           done
@@ -1416,7 +1416,7 @@ jobs:
           ssh-keyscan -H aur.archlinux.org >> "${HOME}/.ssh/known_hosts" 2>/dev/null
           export GIT_SSH_COMMAND="ssh -i ${HOME}/.ssh/aur_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes"
 
-          for DOCK in gfclock gfsystemtray gfinfo gfeyes gfscreensaver gfmix; do
+          for DOCK in gfclock gfsystemtray gfinfo gfeyes gfscreensaver gfmix gflayout; do
             PKGNAME="gefach-dockapp-${DOCK}"
             AUR_DIR="/tmp/aur-${PKGNAME}"
             rm -rf "${AUR_DIR}"

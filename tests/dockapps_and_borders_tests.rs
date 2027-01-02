@@ -10,6 +10,7 @@ use gefach::config::rcxml::RcXml;
 use gefach::dockapps::{
     DockAnchor, DockBehavior, DockEdge, DockPosition, dock_rect_for, reserve_dock_usable_area,
 };
+use gefach::ipc::{LayoutCommand, LayoutIpcServer, LayoutSnapshot};
 use gefach::output::{OutputModeInfo, OutputState};
 use gefach::render::collect_output_render_items;
 use gefach::state::GefachState;
@@ -162,11 +163,12 @@ fn rcxml_parses_dockapps_behavior() {
 }
 
 #[test]
-fn all_six_dockapp_modules_load_render_run_mpsc_drag_and_shift_windows() {
+fn all_seven_dockapp_modules_load_render_run_mpsc_drag_and_shift_windows() {
     let dock_dir = find_dockapp_dir();
-    let all_present = ["gfclock", "gfsystemtray", "gfinfo", "gfeyes", "gfscreensaver", "gfmix"]
-        .iter()
-        .all(|n| dock_dir.join(format!("libgefach_dockapp_{n}.so")).is_file());
+    let all_present =
+        ["gfclock", "gfsystemtray", "gfinfo", "gfeyes", "gfscreensaver", "gfmix", "gflayout"]
+            .iter()
+            .all(|n| dock_dir.join(format!("libgefach_dockapp_{n}.so")).is_file());
     if !all_present {
         eprintln!(
             "Skipping dynamic dlopen test because dockapp .so files are not built yet in {}",
@@ -191,11 +193,12 @@ fn all_six_dockapp_modules_load_render_run_mpsc_drag_and_shift_windows() {
         <dockapp name="gfeyes" />
         <dockapp name="gfscreensaver" style="gears" />
         <dockapp name="gfmix" backend="dummy" step="5" />
+        <dockapp name="gflayout" />
       </dockapps>
     </gefach_config>
     "#;
     let (_display, mut state, _tmp) = make_state_with_config(xml);
-    assert_eq!(state.dockapps.len(), 6, "all 6 dockapp modules should dlopen cleanly");
+    assert_eq!(state.dockapps.len(), 7, "all 7 dockapp modules should dlopen cleanly");
     assert!(state.dockapps.is_visible());
 
     // Output usable area reserves 64 (dock) + 16 (resistance) = 80 px on the right.
@@ -213,13 +216,13 @@ fn all_six_dockapp_modules_load_render_run_mpsc_drag_and_shift_windows() {
         assert!(buf.bytes.lock().iter().any(|&b| b != 0));
     }
 
-    // Scene includes all 6 dockapp tiles.
+    // Scene includes all 7 dockapp tiles.
     let items = collect_output_render_items(&mut state, "HEADLESS-1", false);
     let pixel_items = items
         .iter()
         .filter(|i| matches!(i, gefach::render::RenderItem::Pixel { size, .. } if *size == Size::new(64, 64)))
         .count();
-    assert_eq!(pixel_items, 6);
+    assert_eq!(pixel_items, 7);
 
     // Pointer move notifies gfeyes and click/scroll interact with modules cleanly.
     assert!(state.dockapps.on_pointer_move_global(Point::new(100.0, 100.0), &state.theme));
@@ -272,7 +275,7 @@ fn all_six_dockapp_modules_load_render_run_mpsc_drag_and_shift_windows() {
             edge: DockEdge::Left,
             anchor: DockAnchor::Quarter,
         },
-        6,
+        7,
         64,
         2,
     );
@@ -598,4 +601,140 @@ fn fullscreen_reserve_behaviors_overlap_rejection_nearest_snap_and_gfinfo_sandwi
 
     state.dockapps.clear();
     assert!(state.dockapps.is_empty());
+}
+
+#[test]
+fn gflayout_follows_layout_ipc_socket_and_clicks_cycle() {
+    let dock_dir = find_dockapp_dir();
+    if !dock_dir.join("libgefach_dockapp_gflayout.so").is_file() {
+        eprintln!(
+            "Skipping gflayout IPC test because the module is not built yet in {}",
+            dock_dir.display()
+        );
+        return;
+    }
+    unsafe {
+        std::env::set_var("GEFACH_DOCKAPP_DIR", &dock_dir);
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let socket_path = tmp.path().join("layout.sock");
+    let initial = LayoutSnapshot {
+        index: 0,
+        code: "us".to_string(),
+        name: "English (US)".to_string(),
+        short: "US".to_string(),
+        layouts: vec!["us".to_string(), "ru".to_string()],
+        capslock: false,
+        numlock: false,
+    };
+    let (mut server, listener) = LayoutIpcServer::bind(socket_path.clone(), &initial).unwrap();
+    let xml = format!(
+        r#"<gefach_config><dockapps enabled="yes" size="64"><dockapp name="gflayout" socket="{}" /></dockapps></gefach_config>"#,
+        socket_path.display()
+    );
+    let (_display, mut state, _tmp) = make_state_with_config(&xml);
+    assert_eq!(state.dockapps.len(), 1, "gflayout should load");
+
+    let stream = loop {
+        match listener.accept() {
+            Ok((stream, _)) => break stream,
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(err) => panic!("accept failed: {err}"),
+        }
+    };
+    let (client_id, _read_clone) = server.add_client(stream).expect("layout client");
+
+    let mut now = Instant::now();
+    now += Duration::from_secs(1);
+    let _ = state.dockapps.tick(now, &state.theme);
+    let us_pixels = state
+        .dockapps
+        .tile_buffers()
+        .next()
+        .map(|(buf, _)| buf.bytes.lock().to_vec())
+        .expect("gflayout tile");
+    assert!(us_pixels.iter().any(|&b| b != 0));
+
+    // Left click asks the compositor for the next layout.
+    assert!(state.dockapps.on_pointer_click(
+        0,
+        Point::new(20.0, 20.0),
+        Point::new(1200.0, 300.0),
+        gefach_dockapp_abi::DOCKAPP_BUTTON_LEFT,
+        &state.theme,
+    ));
+    std::thread::sleep(Duration::from_millis(5));
+    let (commands, closed) = server.read_client_commands(client_id);
+    assert!(!closed);
+    assert_eq!(commands, vec![LayoutCommand::Next]);
+
+    let next = LayoutSnapshot {
+        index: 1,
+        code: "ru".to_string(),
+        name: "Russian".to_string(),
+        short: "RU".to_string(),
+        layouts: vec!["us".to_string(), "ru".to_string()],
+        capslock: false,
+        numlock: false,
+    };
+    server.broadcast(&next);
+    now += Duration::from_secs(1);
+    let _ = state.dockapps.tick(now, &state.theme);
+    let ru_pixels = state
+        .dockapps
+        .tile_buffers()
+        .next()
+        .map(|(buf, _)| buf.bytes.lock().to_vec())
+        .expect("gflayout tile");
+    assert_ne!(us_pixels, ru_pixels, "layout change should repaint the tile");
+
+    // Caps Lock toggles the footer even when the layout did not change.
+    let caps_on = LayoutSnapshot {
+        capslock: true,
+        ..next.clone()
+    };
+    server.broadcast(&caps_on);
+    now += Duration::from_secs(1);
+    let _ = state.dockapps.tick(now, &state.theme);
+    let caps_pixels = state
+        .dockapps
+        .tile_buffers()
+        .next()
+        .map(|(buf, _)| buf.bytes.lock().to_vec())
+        .expect("gflayout tile");
+    assert_ne!(ru_pixels, caps_pixels, "Caps Lock change should repaint the tile");
+
+    // Num Lock toggles its own footer label too.
+    let num_on = LayoutSnapshot {
+        numlock: true,
+        ..caps_on.clone()
+    };
+    server.broadcast(&num_on);
+    now += Duration::from_secs(1);
+    let _ = state.dockapps.tick(now, &state.theme);
+    let num_pixels = state
+        .dockapps
+        .tile_buffers()
+        .next()
+        .map(|(buf, _)| buf.bytes.lock().to_vec())
+        .expect("gflayout tile");
+    assert_ne!(caps_pixels, num_pixels, "Num Lock change should repaint the tile");
+
+    // Right click asks for the previous layout.
+    assert!(state.dockapps.on_pointer_click(
+        0,
+        Point::new(20.0, 20.0),
+        Point::new(1200.0, 300.0),
+        gefach_dockapp_abi::DOCKAPP_BUTTON_RIGHT,
+        &state.theme,
+    ));
+    std::thread::sleep(Duration::from_millis(5));
+    let (commands, closed) = server.read_client_commands(client_id);
+    assert!(!closed);
+    assert_eq!(commands, vec![LayoutCommand::Prev]);
+
+    state.dockapps.clear();
 }

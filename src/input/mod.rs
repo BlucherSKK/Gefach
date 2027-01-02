@@ -244,6 +244,7 @@ fn handle_keyboard(state: &mut GefachState, keycode: u32, key_state: KeyState, t
         dirty: state.mod_chord_dirty,
     };
     let swallow_release = is_release && state.consumed_keys.remove(&keycode);
+    let locks_before = (state.seat.keyboard.caps_lock(), state.seat.keyboard.num_lock());
 
     let key_result = {
         let keybinds = &state.rc.keybinds;
@@ -396,6 +397,9 @@ fn handle_keyboard(state: &mut GefachState, keycode: u32, key_state: KeyState, t
             KeyFilterResult::Forward
         })
     };
+    if (state.seat.keyboard.caps_lock(), state.seat.keyboard.num_lock()) != locks_before {
+        state.broadcast_layout();
+    }
     if !is_release && matches!(key_result, KeyFilterResult::Intercept) {
         state.consumed_keys.insert(keycode);
     }

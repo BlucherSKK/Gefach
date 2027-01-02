@@ -453,6 +453,8 @@ fn layout_ipc_unix_socket_streaming_and_commands() {
         name: "English (US)".to_string(),
         short: "US".to_string(),
         layouts: vec!["us".to_string(), "ru".to_string()],
+        capslock: false,
+        numlock: false,
     };
     let snap_ru = LayoutSnapshot {
         index: 1,
@@ -460,6 +462,8 @@ fn layout_ipc_unix_socket_streaming_and_commands() {
         name: "Russian".to_string(),
         short: "RU".to_string(),
         layouts: vec!["us".to_string(), "ru".to_string()],
+        capslock: true,
+        numlock: true,
     };
 
     let (mut server, listener) = LayoutIpcServer::bind(sock_path.clone(), &snap_us).unwrap();
@@ -473,7 +477,7 @@ fn layout_ipc_unix_socket_streaming_and_commands() {
     reader.read_line(&mut line).unwrap();
     assert_eq!(
         line,
-        "{\"text\":\"US\",\"alt\":\"us\",\"tooltip\":\"English (US)\",\"class\":\"us\",\"index\":0,\"code\":\"us\",\"name\":\"English (US)\",\"layouts\":[\"us\",\"ru\"]}\n"
+        "{\"text\":\"US\",\"alt\":\"us\",\"tooltip\":\"English (US)\",\"class\":\"us\",\"index\":0,\"code\":\"us\",\"name\":\"English (US)\",\"layouts\":[\"us\",\"ru\"],\"capslock\":false,\"numlock\":false}\n"
     );
 
     // Broadcast switch to RU
@@ -482,6 +486,8 @@ fn layout_ipc_unix_socket_streaming_and_commands() {
     reader.read_line(&mut line).unwrap();
     assert!(line.contains("\"code\":\"ru\""));
     assert!(line.contains("\"text\":\"RU\""));
+    assert!(line.contains("\"capslock\":true"));
+    assert!(line.contains("\"numlock\":true"));
 
     // Send commands from client
     let mut writer = client;
@@ -8384,4 +8390,25 @@ fn clicking_link_transfers_focus_to_browser_via_xdg_activation() {
     pump_both(&mut display, &mut state, &ca, &mut ea, &mut sa, &cb, &mut eb, &mut sb);
     assert_eq!(state.active_view_id, Some(app_a_id), "unfocused notification must not steal focus");
     assert!(state.activation_pending_surfaces.is_empty());
+}
+
+#[test]
+fn caps_and_num_lock_toggle_in_keyboard_state() {
+    use gefach::wayland::seat::{KeyFilterResult, KeyboardState};
+
+    let mut kb = KeyboardState::new("us", 500, 30);
+    assert!(!kb.caps_lock());
+    assert!(!kb.num_lock());
+    kb.process_key(58, true, 1, 0, |_, _| KeyFilterResult::Forward);
+    kb.process_key(58, false, 2, 0, |_, _| KeyFilterResult::Forward);
+    assert!(kb.caps_lock());
+    kb.process_key(69, true, 3, 0, |_, _| KeyFilterResult::Forward);
+    kb.process_key(69, false, 4, 0, |_, _| KeyFilterResult::Forward);
+    assert!(kb.num_lock());
+    kb.process_key(58, true, 5, 0, |_, _| KeyFilterResult::Forward);
+    kb.process_key(58, false, 6, 0, |_, _| KeyFilterResult::Forward);
+    assert!(!kb.caps_lock());
+    kb.process_key(69, true, 7, 0, |_, _| KeyFilterResult::Forward);
+    kb.process_key(69, false, 8, 0, |_, _| KeyFilterResult::Forward);
+    assert!(!kb.num_lock());
 }

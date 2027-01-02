@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Copyright (C) 2026 BlucherSKK <rus.bondarenko2007@gmail.com>
-//! `gfmix` — Window Maker `wmix`-inspired volume knob + LED meter dockapp.
+//! `gfmix` — Window Maker `wmix`-inspired volume/microphone knob + LED meter dockapp.
+//!
+//! `type="volume"` (default) controls the default audio sink, `type="microphone"`
+//! controls the default audio source. Both use the same knob and LED meter.
 
 use std::ffi::c_void;
 use std::process::Command;
@@ -22,9 +25,70 @@ const MOD_VERSION: &[u8] = match option_env!("GEFACH_VERSION") {
 const TASK_POLL: u64 = 1;
 const TASK_APPLY: u64 = 2;
 
-fn query_audio() -> Option<(u8, bool)> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MixKind {
+    Volume,
+    Microphone,
+}
+
+impl MixKind {
+    fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "microphone" | "mic" | "micro" | "input" => Self::Microphone,
+            _ => Self::Volume,
+        }
+    }
+
+    fn target(self) -> AudioTarget {
+        match self {
+            Self::Volume => VOLUME_TARGET,
+            Self::Microphone => MICROPHONE_TARGET,
+        }
+    }
+
+    fn title(self, phrases: &Phrases) -> &'static str {
+        match self {
+            Self::Volume => phrases.vol,
+            Self::Microphone => i18n::microphone_label(phrases.id),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct AudioTarget {
+    wpctl_target: &'static str,
+    pactl_get_volume: &'static str,
+    pactl_get_mute: &'static str,
+    pactl_set_volume: &'static str,
+    pactl_set_mute: &'static str,
+    pactl_target: &'static str,
+    alsa_control: &'static str,
+}
+
+const VOLUME_TARGET: AudioTarget = AudioTarget {
+    wpctl_target: "@DEFAULT_AUDIO_SINK@",
+    pactl_get_volume: "get-sink-volume",
+    pactl_get_mute: "get-sink-mute",
+    pactl_set_volume: "set-sink-volume",
+    pactl_set_mute: "set-sink-mute",
+    pactl_target: "@DEFAULT_SINK@",
+    alsa_control: "Master",
+};
+
+const MICROPHONE_TARGET: AudioTarget = AudioTarget {
+    wpctl_target: "@DEFAULT_AUDIO_SOURCE@",
+    pactl_get_volume: "get-source-volume",
+    pactl_get_mute: "get-source-mute",
+    pactl_set_volume: "set-source-volume",
+    pactl_set_mute: "set-source-mute",
+    pactl_target: "@DEFAULT_SOURCE@",
+    alsa_control: "Capture",
+};
+
+fn query_audio(kind: MixKind) -> Option<(u8, bool)> {
+    let target = kind.target();
     // 1. WirePlumber (wpctl)
-    if let Ok(out) = Command::new("wpctl").args(["get-volume", "@DEFAULT_AUDIO_SINK@"]).output() {
+    if let Ok(out) = Command::new("wpctl").args(["get-volume", target.wpctl_target]).output() {
         if out.status.success() {
             let txt = String::from_utf8_lossy(&out.stdout);
             let muted = txt.contains("MUTED");
@@ -34,7 +98,9 @@ fn query_audio() -> Option<(u8, bool)> {
         }
     }
     // 2. PulseAudio / pipewire-pulse (pactl)
-    if let Ok(out) = Command::new("pactl").args(["get-sink-volume", "@DEFAULT_SINK@"]).output() {
+    if let Ok(out) =
+        Command::new("pactl").args([target.pactl_get_volume, target.pactl_target]).output()
+    {
         if out.status.success() {
             let txt = String::from_utf8_lossy(&out.stdout);
             let vol = txt
@@ -45,7 +111,7 @@ fn query_audio() -> Option<(u8, bool)> {
                 .unwrap_or(50)
                 .min(100);
             let muted = Command::new("pactl")
-                .args(["get-sink-mute", "@DEFAULT_SINK@"])
+                .args([target.pactl_get_mute, target.pactl_target])
                 .output()
                 .ok()
                 .is_some_and(|o| String::from_utf8_lossy(&o.stdout).contains("yes"));
@@ -53,7 +119,7 @@ fn query_audio() -> Option<(u8, bool)> {
         }
     }
     // 3. ALSA (amixer)
-    if let Ok(out) = Command::new("amixer").args(["get", "Master"]).output() {
+    if let Ok(out) = Command::new("amixer").args(["get", target.alsa_control]).output() {
         if out.status.success() {
             let txt = String::from_utf8_lossy(&out.stdout);
             let muted = txt.contains("[off]");
@@ -69,17 +135,18 @@ fn query_audio() -> Option<(u8, bool)> {
     None
 }
 
-fn apply_audio(volume: u8, muted: bool) {
+fn apply_audio(kind: MixKind, volume: u8, muted: bool) {
+    let target = kind.target();
     let pct = volume.min(100);
     if Command::new("wpctl")
-        .args(["set-volume", "@DEFAULT_AUDIO_SINK@", &format!("{pct}%")])
+        .args(["set-volume", target.wpctl_target, &format!("{pct}%")])
         .status()
         .is_ok_and(|s| s.success())
     {
         let _ = Command::new("wpctl")
             .args([
                 "set-mute",
-                "@DEFAULT_AUDIO_SINK@",
+                target.wpctl_target,
                 if muted {
                     "1"
                 } else {
@@ -90,14 +157,14 @@ fn apply_audio(volume: u8, muted: bool) {
         return;
     }
     if Command::new("pactl")
-        .args(["set-sink-volume", "@DEFAULT_SINK@", &format!("{pct}%")])
+        .args([target.pactl_set_volume, target.pactl_target, &format!("{pct}%")])
         .status()
         .is_ok_and(|s| s.success())
     {
         let _ = Command::new("pactl")
             .args([
-                "set-sink-mute",
-                "@DEFAULT_SINK@",
+                target.pactl_set_mute,
+                target.pactl_target,
                 if muted {
                     "1"
                 } else {
@@ -110,7 +177,7 @@ fn apply_audio(volume: u8, muted: bool) {
     let _ = Command::new("amixer")
         .args([
             "set",
-            "Master",
+            target.alsa_control,
             &format!("{pct}%"),
             if muted {
                 "mute"
@@ -125,6 +192,7 @@ struct GfMix {
     host: HostApi,
     style: DockappStyle,
     phrases: Phrases,
+    kind: MixKind,
     volume: u8,
     muted: bool,
     step: u8,
@@ -145,8 +213,9 @@ impl GfMix {
                 emit(&[vol, u8::from(muted)]);
             })
         } else {
-            self.host.submit_boxed_task::<(), _>(TASK_POLL, |emit| {
-                if let Some((vol, muted)) = query_audio() {
+            let kind = self.kind;
+            self.host.submit_boxed_task::<(), _>(TASK_POLL, move |emit| {
+                if let Some((vol, muted)) = query_audio(kind) {
                     emit(&[vol, u8::from(muted)]);
                 }
             })
@@ -163,8 +232,9 @@ impl GfMix {
         }
         let vol = self.volume;
         let muted = self.muted;
+        let kind = self.kind;
         self.host.submit_boxed_task::<(), _>(TASK_APPLY, move |_emit| {
-            apply_audio(vol, muted);
+            apply_audio(kind, vol, muted);
         });
     }
 
@@ -264,7 +334,7 @@ impl GfMix {
         let title = if self.muted {
             self.phrases.mute
         } else {
-            self.phrases.vol
+            self.kind.title(&self.phrases)
         };
         self.host.draw_text_str(
             buf,
@@ -313,11 +383,13 @@ extern "C" fn create(
         .unwrap_or(5);
     let dummy = unsafe { find_param(params, "backend") }
         .is_some_and(|s| s.trim().eq_ignore_ascii_case("dummy"));
+    let kind = unsafe { find_param(params, "type") }.map(MixKind::parse).unwrap_or(MixKind::Volume);
     let lang = unsafe { i18n::lang_from_params(params) };
     let mut inst = Box::new(GfMix {
         host,
         style,
         phrases: i18n::phrases(lang),
+        kind,
         volume: 50,
         muted: false,
         step,
@@ -454,4 +526,36 @@ static DESCRIPTOR: DockappDescriptor = DockappDescriptor {
 #[unsafe(no_mangle)]
 pub extern "C" fn gefach_dockapp_descriptor() -> *const DockappDescriptor {
     &DESCRIPTOR
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn type_defaults_to_volume_and_accepts_microphone() {
+        assert_eq!(MixKind::parse(""), MixKind::Volume);
+        assert_eq!(MixKind::parse("volume"), MixKind::Volume);
+        assert_eq!(MixKind::parse("nonsense"), MixKind::Volume);
+        assert_eq!(MixKind::parse("microphone"), MixKind::Microphone);
+        assert_eq!(MixKind::parse("  MIC "), MixKind::Microphone);
+    }
+
+    #[test]
+    fn microphone_uses_input_target_and_localized_title() {
+        let mic = MixKind::Microphone.target();
+        assert_eq!(mic.wpctl_target, "@DEFAULT_AUDIO_SOURCE@");
+        assert_eq!(mic.pactl_target, "@DEFAULT_SOURCE@");
+        assert_eq!(mic.pactl_set_volume, "set-source-volume");
+        assert_eq!(mic.alsa_control, "Capture");
+        let vol = MixKind::Volume.target();
+        assert_eq!(vol.wpctl_target, "@DEFAULT_AUDIO_SINK@");
+        assert_eq!(vol.alsa_control, "Master");
+
+        let en = i18n::phrases("en");
+        let ru = i18n::phrases("ru");
+        assert_eq!(MixKind::Volume.title(&en), "VOL");
+        assert_eq!(MixKind::Microphone.title(&en), "MIC");
+        assert_eq!(MixKind::Microphone.title(&ru), "МИКРО");
+    }
 }

@@ -1,6 +1,6 @@
 # Gefach 1.0.28
 
-1.0.28 adds fullscreen-aware reserving dock modes, multiple `<dock>` panels with overlap skipping and nearest-free drag snapping, sandwich mode in `gfinfo`, and link-click focus transfer to the browser. `Cargo.toml` stays 0.1.0.
+1.0.28 adds fullscreen-aware reserving dock modes, multiple `<dock>` panels with overlap skipping and nearest-free drag snapping, sandwich mode in `gfinfo`, link-click focus transfer to the browser, the new `gflayout` keyboard layout dockapp with Caps Lock / Num Lock indicators, and `gfmix` microphone mode. `Cargo.toml` stays 0.1.0.
 
 ## Dockapps
 
@@ -11,6 +11,20 @@
 - Multiple dock panels can now be configured using `<dock>` sub-tags inside `<dockapps>`. Each `<dock>` inherits outer defaults (`size`, `position`, `output`, `resistance`, `gap`, `behavior`) and may override any of them. Direct `<dockapp>` entries without `<dock>` continue to load as a single dock.
 - Two docks cannot occupy the same position on the same output: the second dock in config order is hidden and a warning is logged telling you to choose another position.
 - When dragging a dock onto a position already occupied by another dock, the snap overlay is not shown on the occupied slot; instead it snaps and draws the preview at the nearest free position (falling back to the nearest free slot on another enabled output if all 20 slots on the current one are taken).
+
+## gflayout
+
+- New `gefach-dockapp-gflayout` module (`gflayout`) displays the active keyboard layout from Gefach's layout IPC socket: `socket="..."` parameter, otherwise `GEFACH_LAYOUT_SOCKET`, `XDG_RUNTIME_DIR/gefach-layout.sock`, or `/tmp/gefach-layout-<uid>.sock`.
+- The tile uses the same flat face and inset bevel as the other dockapps: a `LAYOUT` header, a dark well with the active layout short code (the label is capped at four characters), and `CAPS` / `NUM` footer labels that light amber while Caps Lock / Num Lock are active (dim otherwise).
+- Left-click asks for the next layout, right-click for the previous one, and scrolling also cycles. The module retries the connection on its 100 ms tick if the layout socket is not up yet during startup.
+- The layout IPC JSON line now carries `"capslock":true|false` and `"numlock":true|false`, and the compositor broadcasts them immediately when either lock changes. The rest of the Waybar-compatible protocol is unchanged. A running compositor needs the matching binary for live lock updates; the module still loads and shows the layout with an older compositor (both lock labels stay dim).
+- The release workflow packages `gefach-dockapp-gflayout` in all tarballs and publishes it to AUR through `publish_dockapps_aur`.
+
+## gfmix
+
+- New `type` parameter: `type="volume"` (default) controls the default output sink as before, `type="microphone"` controls the default input source.
+- Microphone mode keeps the same knob and LED meter but uses input backends (`wpctl @DEFAULT_AUDIO_SOURCE@`, `pactl get/set-source-* @DEFAULT_SOURCE@`, `amixer Capture`). The header shows the microphone abbreviation: `MIC` in English, `МИКРО` in Russian (mute header still uses the localized mute word).
+- Aliases `mic`, `micro`, and `input` also select microphone mode; unknown values fall back to volume.
 
 ## gfinfo
 
@@ -29,7 +43,7 @@
 
 ### Arch Linux (AUR)
 
-Keep `gefach-bin` if it is already installed, or install `gefach` if you build the compositor from source. Then add any dockapps (`gefach-dockapp-gfclock`, `gefach-dockapp-gfsystemtray`, `gefach-dockapp-gfinfo`, `gefach-dockapp-gfeyes`, `gefach-dockapp-gfscreensaver`, `gefach-dockapp-gfmix`). Do not install `gefach` and `gefach-bin` together.
+Keep `gefach-bin` if it is already installed, or install `gefach` if you build the compositor from source. Then add any dockapps (`gefach-dockapp-gfclock`, `gefach-dockapp-gfsystemtray`, `gefach-dockapp-gfinfo`, `gefach-dockapp-gfeyes`, `gefach-dockapp-gfscreensaver`, `gefach-dockapp-gfmix`, `gefach-dockapp-gflayout`). Do not install `gefach` and `gefach-bin` together.
 
 `gefach-dockapp-*` depends on `gefach` with no version, so an installed `gefach-bin` satisfies it. `gefach-bin` provides `gefach=$pkgver`. PKGBUILDs use the `rustc` on `PATH` (1.95 or newer) and do not force the rustup `stable` channel.
 

@@ -654,6 +654,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "gefach-dockapp-gflayout"
+version = "0.1.0"
+dependencies = [
+ "gefach-dockapp-abi",
+ "libc",
+]
+
+[[package]]
 name = "gefach-dockapp-gfmix"
 version = "0.1.0"
 dependencies = [

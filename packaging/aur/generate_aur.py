@@ -53,6 +53,7 @@ OPTDEPENDS = [
     "gefach-dockapp-gfeyes: Window Maker-style cursor-tracking eyes dockapp module",
     "gefach-dockapp-gfscreensaver: Window Maker-style mini screensaver dockapp module",
     "gefach-dockapp-gfmix: Window Maker-style audio mixer dockapp module",
+    "gefach-dockapp-gflayout: Window Maker-style keyboard layout dockapp module",
 ]
 OPTIONS = ["!lto"]
 OPTIONS_BIN = ["!strip"]

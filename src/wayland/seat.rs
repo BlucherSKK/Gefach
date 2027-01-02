@@ -255,6 +255,14 @@ impl KeyboardState {
         }
     }
 
+    pub fn caps_lock(&self) -> bool {
+        self.xkb_state.mod_name_is_active(xkb::MOD_NAME_CAPS, xkb::STATE_MODS_EFFECTIVE)
+    }
+
+    pub fn num_lock(&self) -> bool {
+        self.xkb_state.mod_name_is_active(xkb::MOD_NAME_NUM, xkb::STATE_MODS_EFFECTIVE)
+    }
+
     pub fn focused_surface(&self) -> Option<&WlSurface> {
         self.focus.as_ref()
     }

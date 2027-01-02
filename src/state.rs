@@ -4327,6 +4327,8 @@ impl GefachState {
             name: active.name.clone(),
             short: active.short.clone(),
             layouts: layouts.iter().map(|l| l.code.clone()).collect(),
+            capslock: self.seat.keyboard.caps_lock(),
+            numlock: self.seat.keyboard.num_lock(),
         }
     }
 

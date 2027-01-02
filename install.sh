@@ -191,7 +191,7 @@ install -Dm644 "${CFG_MENU}" "${PREFIX}/share/doc/gefach/examples/menu.xml"
 install -Dm644 "${CFG_THEME}" "${PREFIX}/share/doc/gefach/examples/themerc"
 
 # Install optional dockapp cdylib modules when present in the archive or target dir.
-for dock_name in gfclock gfsystemtray gfinfo gfeyes gfscreensaver gfmix; do
+for dock_name in gfclock gfsystemtray gfinfo gfeyes gfscreensaver gfmix gflayout; do
   if DOCK_SO="$(pick_first \
     "${SCRIPT_DIR}/lib/gefach/dockapps/gefach-dockapp-${dock_name}.so" \
     "${SCRIPT_DIR}/target/release/libgefach_dockapp_${dock_name}.so" \

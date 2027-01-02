@@ -72,6 +72,7 @@ members = [
     "crates/gefach-dockapp-gfeyes",
     "crates/gefach-dockapp-gfscreensaver",
     "crates/gefach-dockapp-gfmix",
+    "crates/gefach-dockapp-gflayout",
 ]
 exclude = ["fuzz", "crates/xkbcommon"]
 

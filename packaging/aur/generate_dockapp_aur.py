@@ -17,6 +17,7 @@ DOCKAPPS = {
     "gfeyes": "Window Maker-style cursor-tracking eyes dockapp for Gefach",
     "gfscreensaver": "Window Maker-style runtime-rendered mini screensaver dockapp (gears, donut, snow) for Gefach",
     "gfmix": "Window Maker-style rotary volume mixer and LED meter dockapp for Gefach",
+    "gflayout": "Window Maker-style keyboard layout indicator dockapp for Gefach",
 }
 
 

@@ -214,7 +214,15 @@ def main() -> int:
 
         # Optional dockapp cdylib modules built in the workspace
         shlib_targets: list[Path] = [bin_gefach, bin_gefnag]
-        for dock_name in ("gfclock", "gfsystemtray", "gfinfo", "gfeyes", "gfscreensaver", "gfmix"):
+        for dock_name in (
+            "gfclock",
+            "gfsystemtray",
+            "gfinfo",
+            "gfeyes",
+            "gfscreensaver",
+            "gfmix",
+            "gflayout",
+        ):
             src_so = bin_dir / f"libgefach_dockapp_{dock_name}.so"
             if src_so.is_file():
                 dst_so = stage / "usr/lib/gefach/dockapps" / f"gefach-dockapp-{dock_name}.so"

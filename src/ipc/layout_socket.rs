@@ -33,6 +33,8 @@ pub struct LayoutSnapshot {
     pub name: String,
     pub short: String,
     pub layouts: Vec<String>,
+    pub capslock: bool,
+    pub numlock: bool,
 }
 
 impl LayoutSnapshot {
@@ -45,7 +47,7 @@ impl LayoutSnapshot {
             .collect::<Vec<_>>()
             .join(",");
         format!(
-            "{{\"text\":\"{}\",\"alt\":\"{}\",\"tooltip\":\"{}\",\"class\":\"{}\",\"index\":{},\"code\":\"{}\",\"name\":\"{}\",\"layouts\":[{}]}}\n",
+            "{{\"text\":\"{}\",\"alt\":\"{}\",\"tooltip\":\"{}\",\"class\":\"{}\",\"index\":{},\"code\":\"{}\",\"name\":\"{}\",\"layouts\":[{}],\"capslock\":{},\"numlock\":{}}}\n",
             json_escape(&self.short),
             json_escape(&self.code),
             json_escape(&self.name),
@@ -54,6 +56,8 @@ impl LayoutSnapshot {
             json_escape(&self.code),
             json_escape(&self.name),
             layouts_json,
+            self.capslock,
+            self.numlock,
         )
     }
 }

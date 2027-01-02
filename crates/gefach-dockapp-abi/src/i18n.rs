@@ -106,6 +106,15 @@ pub fn canonical_lang(raw: &str) -> &'static str {
     }
 }
 
+/// Short label for the microphone knob. Russian uses the full short word `МИКРО`;
+/// other languages use the common abbreviation `MIC`.
+pub fn microphone_label(lang: &str) -> &'static str {
+    match canonical_lang(lang) {
+        "ru" => "МИКРО",
+        _ => "MIC",
+    }
+}
+
 pub fn phrases(lang: &str) -> Phrases {
     let id = canonical_lang(lang);
     let row = find_row(id).unwrap_or_else(|| find_row("en").expect("english dockapp phrases"));
@@ -200,6 +209,8 @@ mod tests {
         assert_eq!(phrases("ru").days[0], "ВС");
         assert_eq!(phrases("ru").months[0], "ЯНВ");
         assert_eq!(phrases("en").mute, "MUTE");
+        assert_eq!(microphone_label("en"), "MIC");
+        assert_eq!(microphone_label("ru_RU.UTF-8"), "МИКРО");
         assert_eq!(phrases("en").cpu_temp, "cpu-temp");
         assert_eq!(phrases("ru").na, "Н/Д");
         assert_eq!(resolve_lang_from(None, "de_DE.UTF-8"), "de");
