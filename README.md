@@ -409,6 +409,20 @@ Dockapp text follows `<core><language>`, or `LANG` when that is empty.
 
 Available modules:
 
+<table>
+  <tr>
+    <td align="center" width="25%"><img src="docs/dockapps/gfclock.gif" alt="gfclock" width="96" /><br /><code>gfclock</code></td>
+    <td align="center" width="25%"><img src="docs/dockapps/gfsystemtray.gif" alt="gfsystemtray" width="96" /><br /><code>gfsystemtray</code></td>
+    <td align="center" width="25%"><img src="docs/dockapps/gflayout.gif" alt="gflayout" width="96" /><br /><code>gflayout</code></td>
+    <td align="center" width="25%"><img src="docs/dockapps/gfmix.gif" alt="gfmix" width="96" /><br /><code>gfmix</code></td>
+  </tr>
+  <tr>
+    <td align="center" width="25%"><img src="docs/dockapps/gfeyes.gif" alt="gfeyes" width="96" /><br /><code>gfeyes</code></td>
+    <td align="center" width="25%"><img src="docs/dockapps/gfscreensaver.gif" alt="gfscreensaver" width="96" /><br /><code>gfscreensaver</code></td>
+    <td align="center" width="25%"><img src="docs/dockapps/gfinfo.gif" alt="gfinfo" width="96" /><br /><code>gfinfo</code></td>
+  </tr>
+</table>
+
 - `gfclock` — `wmclock`-style 7-segment LCD clock and calendar card (`format="24h|12h"`, click toggles 24h/12h). The day number sits vertically centered on the left. The month is above the weekday on the right.
 - `gfsystemtray` — `wmsystemtray`-style SNI system tray on the same flat background and inset bevel as the other dockapps. Up to four icons sit in a 2×2 grid; further items are clipped. Icons follow Waybar's tray: `IconName` (an absolute file, then `IconThemePath`, then the icon theme), otherwise the largest `IconPixmap`, with an overlay in the corner. `Status=Passive` is hidden. A failed property read keeps the last icon while that service still owns its bus name, and a name that only briefly leaves the watcher stays for a few polls. A click activates the icon under the pointer.
 - `gfinfo` — one trace in the `wmifinfo` well. `metric` (or the same name in `interface`) is `net-load` (default: receive rises from the center, transmit falls from it; a NIC name in `interface` and a click cycle interfaces), `cpu-temp`, `gpu-temp`, `cpu-load`, `gpu-load`, `ram-load`, or `vram-load`. The header is that name. The other metrics rise from the bottom. Loads use 0–100. Temperatures use Celsius by default (`unit="c"`); `unit="f"` shows Fahrenheit. Sandwich mode (`mode="sandwich"`, `sandwich="yes"`, `metric="all"`, or a comma-separated list like `metric="cpu-load,ram-load,gpu-temp"`) keeps all selected metrics updating while displaying only the current one: right-click advances to the next metric, left-click returns to the previous metric, and scrolling cycles network interfaces while `net-load` is active.

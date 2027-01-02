@@ -409,6 +409,20 @@ sudo ./install.sh          # или: ./install.sh --user-only
 
 Доступные модули:
 
+<table>
+  <tr>
+    <td align="center" width="25%"><img src="docs/dockapps/gfclock.gif" alt="gfclock" width="96" /><br /><code>gfclock</code></td>
+    <td align="center" width="25%"><img src="docs/dockapps/gfsystemtray.gif" alt="gfsystemtray" width="96" /><br /><code>gfsystemtray</code></td>
+    <td align="center" width="25%"><img src="docs/dockapps/gflayout.gif" alt="gflayout" width="96" /><br /><code>gflayout</code></td>
+    <td align="center" width="25%"><img src="docs/dockapps/gfmix.gif" alt="gfmix" width="96" /><br /><code>gfmix</code></td>
+  </tr>
+  <tr>
+    <td align="center" width="25%"><img src="docs/dockapps/gfeyes.gif" alt="gfeyes" width="96" /><br /><code>gfeyes</code></td>
+    <td align="center" width="25%"><img src="docs/dockapps/gfscreensaver.gif" alt="gfscreensaver" width="96" /><br /><code>gfscreensaver</code></td>
+    <td align="center" width="25%"><img src="docs/dockapps/gfinfo.gif" alt="gfinfo" width="96" /><br /><code>gfinfo</code></td>
+  </tr>
+</table>
+
 - `gfclock` — часы с 7-сегментным LCD и календарём в духе `wmclock` (`format="24h|12h"`, клик переключает 24ч/12ч). Число дня стоит слева по вертикальному центру, справа месяц над днём недели.
 - `gfsystemtray` — системный трей SNI в духе `wmsystemtray` на том же плоском фоне и врезной фаске, что и остальные докапы. Не больше четырёх иконок сеткой 2×2, остальные обрезаются. Иконки берутся как в трее Waybar: `IconName` (файл, затем `IconThemePath`, затем тема), иначе самый крупный `IconPixmap`, плюс оверлей в углу. `Status=Passive` скрыт. Если свойства не прочитались, остаётся прошлая иконка, пока сервис владеет именем на шине. Краткое исчезновение из списка watcher тоже не убирает иконку сразу. Клик активирует иконку под курсором.
 - `gfinfo` — один график в колодце `wmifinfo`. `metric` (или то же имя в `interface`): `net-load` (по умолчанию: приём вверх от середины, передача вниз; имя сетевого интерфейса в `interface` и клик переключают его), `cpu-temp`, `gpu-temp`, `cpu-load`, `gpu-load`, `ram-load`, `vram-load`. Заголовок — это имя метрики. Остальные метрики идут столбцами снизу вверх. Нагрузка — по шкале 0–100. Температура по умолчанию в Цельсиях (`unit="c"`); `unit="f"` показывает Фаренгейты. Режим «бутерброда» (`mode="sandwich"`, `sandwich="yes"`, `metric="all"` или список через запятую `metric="cpu-load,ram-load,gpu-temp"`) продолжает опрашивать все выбранные метрики, но показывает только текущую: ПКМ — следующая метрика, ЛКМ — предыдущая метрика, колесо прокрутки меняет сетевой интерфейс на `net-load`.
