@@ -1,20 +1,43 @@
-# Gefach 1.0.29
+# Gefach 1.0.30
 
-1.0.29 adds glitch protection under CPU starvation and refreshes the dockapp documentation. `Cargo.toml` stays 0.1.0.
+1.0.30 adds `PZDCguard`, a graceful degradation mode for low-memory situations, fixes `gfmix` staying at 50% after login, and hardens configuration parsing against fuzz-found UTF-8 panics. `Cargo.toml` stays 0.1.0.
 
-## Glitch protection
+## PZDCguard degraded mode
 
-- `DockappManager::tick()` now returns the output indices whose panels changed, and `GefachState::tick_timers()` marks only those outputs dirty instead of repainting every output. Dockapp animations on one monitor no longer dirty an unrelated monitor.
-- On a `page_flip_deadline` timeout, the old scanout buffer is kept in `CrtcSurface::retired_fronts` until a confirmed flip or up to 250 ms (at most two retired buffers). A confirmed page-flip clears the retired list, and CRTC reconfiguration drops it immediately.
-- A missing page-flip event now logs a rate-limited warning (once per second per output) with the elapsed time and the output name; the previous `debug!` message was silent at default log levels.
-- The DRM main loop warns when its work or wake-up overshoot exceeds 50 ms, rate-limited to once per second. This makes CPU starvation and slow operations visible in the log.
-- Added the `dockapp_tick_marks_only_its_output_dirty` integration test covering the per-output dirty behaviour.
+- Added the `<PZDCguard>` section to `rc.xml`:
+  ```xml
+  <PZDCguard>
+    <gracefulDegradation>yes</gracefulDegradation>
+    <retryMs>2000</retryMs>
+  </PZDCguard>
+  ```
+  `gracefulDegradation` defaults to `yes`; `retryMs` defaults to `2000` ms and is clamped to 100..3600000 ms.
+- When a fallible allocation fails (retained CPU buffer pool / `PixelBuffer`, GL texture upload, readback buffer, software renderer), Gefach enters degraded mode immediately. It checks recovery every `retryMs`; recovery requires at least 256 MiB of `MemAvailable` and a successful probe allocation.
+- Degraded mode switches directly to the second-stage visual profile:
+  - burn-my-window, snap preview, switcher preview/thumbnails, workspace OSD and boot splash animations are disabled;
+  - `disableFloatingRender` is forced on, so a moved or resized window is drawn as an outline without its client contents;
+  - server-side window decorations use plain solid borders and titlebars instead of SSD textures, gradients, rounded corners and shadows;
+  - every dockapp is switched through ABI v2 to PZDC mode, redrawn once with the built-in `CHECK RAM|VRAM` texture, and frozen until normal mode returns.
+- Activation posts a D-Bus notification: `PZDCguard activated: CHECK RAM|VRAM`.
+- Runtime control:
+  - `gefach --debug=pzdc` forces PZDCguard on and holds it until released (uses `GEFACH_PID`, like `--exit` and `--reconfigure`);
+  - `gefach --debug=nopzdc` leaves PZDCguard and restores normal rendering.
+- Memory reuse: `PixelBytes`/`PixelBuffer` use a retained CPU free-list (internal 32 MiB cap), readback buffers are kept allocated for reuse, and optional GPU texture caches are tracked against an internal 128 MiB budget with LRU eviction of idle surface textures.
+- Dockapp ABI is now version 2: `DockappDescriptor::set_pzdc_mode` plus `gefach_dockapp_abi::pzdc::PzdcState`. All seven bundled dockapps implement it; previously built dockapp `.so` files must be rebuilt for version 1.0.30.
 
-## Documentation
+## Fixes
 
-- The three READMEs now include a 20-GIF HD dockapp gallery covering every configured dockapp variation (`gfclock`, `gfsystemtray`, `gflayout`, `gfmix` volume/microphone, `gfeyes` default/furry-girl, `gfscreensaver` gears/donut/snow, and `gfinfo` metrics including °F and sandwich mode).
-- Added custom `gfeyes` style guides in English, Russian, and German: `docs/gfeyes-styles.md`, `docs/gfeyes-styles.ru.md`, and `docs/gfeyes-styles.de.md`.
-- Fixed nested XML comments in the example `docs/rc.xml` so `roxmltree` parses it cleanly.
+- `gfmix` no longer stays at 50% for volume and microphone after a reboot. The first audio poll during login can run before PipeWire/PulseAudio is ready; failed polls now explicitly emit an empty result, and `DockappWorkerPool` always delivers an empty `WorkerResult` if a task emits nothing, clearing `in_flight` so the next tick retries.
+- Configuration parsers no longer panic on multibyte UTF-8 values found by fuzzing: `parse_duration_ms` (`<burnMyWindow duration>`) and `Rgba::parse` (`themerc` colors) now slice safely by bytes/ASCII.
+- Headless backend now handles `pending_reconfigure`, so SIGHUP / `--reconfigure` reloads configuration and emits the reconfigure notification.
+- The winit backend preserves and restores the outer `WAYLAND_DISPLAY`, `WAYLAND_SOCKET`, `DISPLAY`, and `XAUTHORITY` environment variables before creating its own event loop.
+
+## QA and tests
+
+- Added broad unit coverage for `rcxml`, `actions`, `keybind`, `mousebind`, `dockapps::layout`, `output::layout`, `view::placement`, `theme::color`, `input`, `view::ssd`, and `PZDCguard`/buffer-pool/ABI behavior.
+- Equivalent mutants are documented and excluded in `.cargo/mutants.toml`; the manual QA workflow now builds mutants reports in an always-running step with a bounded mutation timeout.
+- The manual QA workflow covers preflight, five fuzz targets, workspace coverage, ASan/LSan, Miri, runtime smoke tests (headless, Xwayland, D-Bus notification, winit under Xvfb), and cargo-mutants.
+- Local heavy checks such as `cargo mutants` are intentionally not run on developer machines; they are CI/QA workflow only.
 
 ## Install
 
@@ -44,6 +67,4 @@ The musl binaries are dynamically linked against musl and the usual seat, input,
 
 ## Not in this release
 
-The glitch protection does not include a live 1440p DRM starvation test or a sustained CPU-load soak; the new warnings only make page-flip timeouts and main-loop stalls visible in logs. There is no dumb-buffer or software-only compositor mode, and EGL is not loaded with `dlopen`. Portal screen capture (`ext-image-copy-capture-v1` / `zwlr_screencopy_v1`) is still shared memory; zero-copy DMA-BUF export is implemented for `zwlr_export_dmabuf_v1` on DRM/GBM. The cursor is still drawn by the compositor, not by a DRM cursor plane. libinput, udev, and libseat are still the C libraries. resvg, tiny-skia, drm, gbm, and glow are still the drawing and modesetting stack. `<resize><drawContents>` is parsed and a resize still paints the window contents.
-
-Manual release checks do not yet include `clippy -D warnings`, `shellcheck`/`py_compile` for `clients/`, or a `readelf` `NEEDED` whitelist and ELF size ceiling; `vkms`/`uinput` DRM runs and QEMU soak/golden-image gates are not part of this release.
+PZDCguard does not reserve or lock memory with `mlock`; it reuses already allocated buffers and disables optional rendering rather than forcing the kernel to keep pages resident. Automatic recovery is conservative and stays degraded while less than 256 MiB is available or allocations fail. Live DRM/OOM stress testing, a real notification-daemon round-trip, and geometry/rendering checks on physical multi-GPU hardware are not part of this release. The existing limitations from 1.0.29 remain: there is no dumb-buffer or software-only compositor mode, EGL is not loaded with `dlopen`, portal screen capture is shared-memory based (zero-copy DMA-BUF export is implemented for `zwlr_export_dmabuf_v1` on DRM/GBM), the cursor is drawn by the compositor, and libinput/udev/libseat are still C libraries. Manual release checks do not yet include `clippy -D warnings`, `shellcheck`/`py_compile` for `clients/`, or a `readelf` `NEEDED` whitelist and ELF size ceiling; `vkms`/`uinput` DRM runs and QEMU soak/golden-image gates are not part of this release.
